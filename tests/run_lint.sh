@@ -116,7 +116,19 @@ download_and_verify() {
 
 	l_tmp=$l_dest.tmp.$$
 	rm -f "$l_tmp"
-	curl -fsSL "$l_url" -o "$l_tmp"
+	l_curl_status=0
+	curl -fsSL --retry 3 --retry-delay 2 "$l_url" -o "$l_tmp" || l_curl_status=$?
+	if [ "$l_curl_status" -eq 16 ] || [ "$l_curl_status" -eq 92 ]; then
+		# Fall back to HTTP/1.1 when an upstream CDN resets an HTTP/2 redirect
+		# stream (seen with snapshot.debian.org 302 -> /file/... downloads).
+		rm -f "$l_tmp"
+		l_curl_status=0
+		curl --http1.1 -fsSL --retry 3 --retry-delay 2 "$l_url" -o "$l_tmp" || l_curl_status=$?
+	fi
+	if [ "$l_curl_status" -ne 0 ]; then
+		rm -f "$l_tmp"
+		return "$l_curl_status"
+	fi
 	l_actual_sha256=$(sha256_file "$l_tmp") || return 1
 	if [ "$l_actual_sha256" != "$l_expected_sha256" ]; then
 		rm -f "$l_tmp"
