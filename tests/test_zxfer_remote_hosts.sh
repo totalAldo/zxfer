@@ -916,5 +916,73 @@ test_zxfer_resolve_cli_command_safe_rejects_shell_quoting_before_any_remote_look
 		"status=1 compression command must use literal whitespace-delimited tokens only; shell quotes and backslash escapes are not supported." "$output"
 }
 
+test_dash_leading_remote_tool_is_rejected_without_calling_command_v() {
+	output=$(
+		(
+			g_option_O_origin_host="origin.example"
+			g_cmd_compress="-p foo"
+			g_option_z_compress=1
+			zxfer_get_remote_capability_requested_tools_for_host origin.example -p
+			printf 'scope=<%s>\n' "$g_zxfer_remote_capability_requested_tools_result"
+			g_zxfer_profile_remote_cli_tool_direct_probes=0
+			zxfer_resolve_cli_command_safe "origin.example" "-p foo" "compression command" source
+			printf 'status=%s probes=%s msg=%s\n' "$?" \
+				"$g_zxfer_profile_remote_cli_tool_direct_probes" \
+				"$g_zxfer_resolved_cli_command_result"
+		)
+	)
+	assertContains "$output" "scope=<zfs>"
+	assertContains "$output" 'status=1 probes=0 msg=Required dependency "compression command" not found'
+}
+
+test_preload_remote_host_capabilities_suppresses_probe_stderr_unless_verbose_without_silencing_throw_error() {
+	quiet_stderr=$TEST_TMPDIR/preload_quiet.err
+	verbose_stderr=$TEST_TMPDIR/preload_verbose.err
+	fatal_stderr=$TEST_TMPDIR/preload_fatal.err
+
+	quiet_status=0
+	(
+		g_option_v_verbose=0
+		g_option_V_very_verbose=0
+		zxfer_capture_remote_probe_output() {
+			g_zxfer_remote_probe_stdout=""
+			g_zxfer_remote_probe_stderr="ssh: ordinary probe stderr"
+			return 255
+		}
+		zxfer_preload_remote_host_capabilities origin.example source
+	) 2>"$quiet_stderr" || quiet_status=$?
+
+	verbose_status=0
+	(
+		g_option_v_verbose=1
+		g_option_V_very_verbose=0
+		zxfer_capture_remote_probe_output() {
+			g_zxfer_remote_probe_stdout=""
+			g_zxfer_remote_probe_stderr="ssh: ordinary probe stderr"
+			return 255
+		}
+		zxfer_preload_remote_host_capabilities origin.example source
+	) 2>"$verbose_stderr" || verbose_status=$?
+
+	fatal_status=0
+	(
+		g_option_v_verbose=0
+		g_option_V_very_verbose=0
+		zxfer_capture_remote_probe_output() {
+			zxfer_throw_error "Simulated capability staging failure." 9
+		}
+		zxfer_preload_remote_host_capabilities origin.example source
+	) 2>"$fatal_stderr" || fatal_status=$?
+
+	assertEquals "Quiet preload failure returns 1." 1 "$quiet_status"
+	assertEquals "Quiet preload suppresses ordinary probe failure stderr." "" "$(cat "$quiet_stderr")"
+	assertEquals "Verbose preload failure returns 1." 1 "$verbose_status"
+	assertEquals "Verbose preload preserves ordinary probe failure stderr." \
+		"ssh: ordinary probe stderr" "$(cat "$verbose_stderr")"
+	assertEquals "Fatal internal throw_error during preload preserves exit status." 9 "$fatal_status"
+	assertTrue "Fatal internal throw_error during preload still emits diagnostic stderr." \
+		"grep -Fq 'Simulated capability staging failure.' '$fatal_stderr'"
+}
+
 # shellcheck source=tests/shunit2/shunit2
 . "$SHUNIT2_BIN"

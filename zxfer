@@ -77,14 +77,18 @@ export PATH
 zxfer_prescan_help_flag() {
 	g_zxfer_profile_prescan=0
 	l_opt=""
+	l_invalid=0
 	OPTIND=1
 	while getopts ":bBc:dD:eFg:hI:j:kmnN:o:O:PR:sT:UvVwx:YzZ:" l_opt "$@"; do
 		case $l_opt in
 		h)
-			zxfer_usage
-			exit 0
+			if [ "$l_invalid" -eq 0 ]; then
+				zxfer_usage
+				exit 0
+			fi
 			;;
 		V) g_zxfer_profile_prescan=1 ;;
+		':' | '?') l_invalid=1 ;;
 		*) ;;
 		esac
 	done

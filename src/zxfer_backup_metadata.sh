@@ -44,7 +44,8 @@
 #   provenance memo g_zxfer_backup_forwarded_*, reusable read staging
 #   g_zxfer_backup_read_file, ZXFER_BACKUP_METADATA_VALIDATE_AWK, and the
 #   checked view results
-#   g_zxfer_backup_view_{dir,source_root,destination_root,index}_result.
+#   g_zxfer_backup_view_{dir,source_root,destination_root,index}_result, and
+#   g_zxfer_backup_dir_error_result.
 #   Row lookups publish g_zxfer_property_row_payload_result;
 #   dry-run previews publish quoting's g_zxfer_shell_command_result directly.
 # reads globals: backup options, source and destination roots, -O/-T host
@@ -217,6 +218,61 @@ END {
 	exit (row_count[expected_source_key] == 0) ? 8 : 0
 }'
 
+# Purpose: Normalize a backup directory path and check its lexical safety.
+# Usage: zxfer_validate_backup_dir_path PATH [dir|root]; strips trailing
+# slashes into g_zxfer_stripped_path_result and refuses empty paths, the
+# filesystem root, and '.'/'..' components with the operator message in
+# g_zxfer_backup_dir_error_result. When KIND is "root" (for ZXFER_BACKUP_DIR),
+# also requires a single-line absolute path.
+zxfer_validate_backup_dir_path() {
+	g_zxfer_backup_dir_error_result=""
+	g_zxfer_stripped_path_result=""
+	l_validate_dir_input=$1
+	l_validate_dir_kind=${2:-dir}
+	if [ "$l_validate_dir_kind" = root ]; then
+		zxfer_value_is_single_line "$l_validate_dir_input" || {
+			g_zxfer_backup_dir_error_result="Refusing to use ZXFER_BACKUP_DIR because the backup metadata root must be a single-line absolute path without control whitespace."
+			return 1
+		}
+		case $l_validate_dir_input in
+		/*) ;;
+		*)
+			g_zxfer_backup_dir_error_result="Refusing to use backup metadata root \"$l_validate_dir_input\" because ZXFER_BACKUP_DIR must be an absolute path."
+			return 1
+			;;
+		esac
+	fi
+	zxfer_strip_trailing_slashes "$l_validate_dir_input"
+	case $g_zxfer_stripped_path_result in
+	'')
+		g_zxfer_backup_dir_error_result="Refusing to use empty backup directory."
+		g_zxfer_stripped_path_result=""
+		return 1
+		;;
+	*[!/]*) ;;
+	*)
+		if [ "$l_validate_dir_kind" = root ]; then
+			g_zxfer_backup_dir_error_result="Refusing to use backup metadata root \"$l_validate_dir_input\" because ZXFER_BACKUP_DIR must not be the filesystem root."
+		else
+			g_zxfer_backup_dir_error_result="Refusing to use backup directory $l_validate_dir_input because it must not be the filesystem root."
+		fi
+		g_zxfer_stripped_path_result=""
+		return 1
+		;;
+	esac
+	case $g_zxfer_stripped_path_result in
+	'.' | '..' | ./* | ../* | */. | */.. | */./* | */../*)
+		if [ "$l_validate_dir_kind" = root ]; then
+			g_zxfer_backup_dir_error_result="Refusing to use backup metadata root \"$l_validate_dir_input\" because ZXFER_BACKUP_DIR must not contain '.' or '..' path components."
+		else
+			g_zxfer_backup_dir_error_result="Refusing to use backup directory $l_validate_dir_input because it must not contain '.' or '..' path components."
+		fi
+		g_zxfer_stripped_path_result=""
+		return 1
+		;;
+	esac
+}
+
 # Purpose: Validate ZXFER_BACKUP_DIR (default /var/db/zxfer) once per session
 # into g_backup_storage_root, ignoring any inherited internal value.
 # Usage: zxfer_init_backup_storage_root, from session bootstrap; throws unless
@@ -224,23 +280,8 @@ END {
 # components, and strips trailing slashes. A dataset's storage directory is
 # "$g_backup_storage_root/<dataset>".
 zxfer_init_backup_storage_root() {
-	l_init_backup_root=${ZXFER_BACKUP_DIR:-/var/db/zxfer}
-	zxfer_value_is_single_line "$l_init_backup_root" ||
-		zxfer_throw_error "Refusing to use ZXFER_BACKUP_DIR because the backup metadata root must be a single-line absolute path without control whitespace."
-	case $l_init_backup_root in
-	/*) ;;
-	*) zxfer_throw_error "Refusing to use backup metadata root \"$l_init_backup_root\" because ZXFER_BACKUP_DIR must be an absolute path." ;;
-	esac
-	zxfer_strip_trailing_slashes "$l_init_backup_root"
-	case $g_zxfer_stripped_path_result in
-	*[!/]*) ;;
-	*) zxfer_throw_error "Refusing to use backup metadata root \"$l_init_backup_root\" because ZXFER_BACKUP_DIR must not be the filesystem root." ;;
-	esac
-	case $g_zxfer_stripped_path_result in
-	'.' | '..' | ./* | ../* | */. | */.. | */./* | */../*)
-		zxfer_throw_error "Refusing to use backup metadata root \"$l_init_backup_root\" because ZXFER_BACKUP_DIR must not contain '.' or '..' path components."
-		;;
-	esac
+	zxfer_validate_backup_dir_path "${ZXFER_BACKUP_DIR:-/var/db/zxfer}" root ||
+		zxfer_throw_error "$g_zxfer_backup_dir_error_result"
 	g_backup_storage_root=$g_zxfer_stripped_path_result
 }
 
@@ -249,6 +290,7 @@ zxfer_init_backup_storage_root() {
 # Usage: zxfer_reset_backup_metadata_state, from session bootstrap.
 zxfer_reset_backup_metadata_state() {
 	g_backup_file_contents=""
+	g_zxfer_backup_dir_error_result=""
 	g_zxfer_backup_relative_key_result=""
 	g_zxfer_backup_restore_index=""
 	g_zxfer_backup_restore_source_root=""
@@ -835,10 +877,13 @@ zxfer_write_backup_properties() {
 		"#backup_date:$l_write_date" \
 		"$g_backup_file_contents")
 
+	l_write_primary_dir=${l_write_primary_path%/*}
+	l_write_forwarded_dir=${l_write_forwarded_path%/*}
 	l_write_status=0
 	if [ "$g_option_T_target_host" = "" ]; then
-		zxfer_ensure_local_backup_dir "${l_write_primary_path%/*}"
-		zxfer_ensure_local_backup_dir "${l_write_forwarded_path%/*}"
+		zxfer_ensure_local_backup_dir "$l_write_primary_dir"
+		[ "$l_write_forwarded_dir" = "$l_write_primary_dir" ] ||
+			zxfer_ensure_local_backup_dir "$l_write_forwarded_dir"
 		l_write_script=$(zxfer_build_backup_pair_write_cmd \
 			"$l_write_primary_path" "$l_write_forwarded_path" \
 			"$l_write_destination_root" cat) || return "$?"
@@ -853,7 +898,10 @@ EOF
 		# One program prepares both directories and then publishes the pair;
 		# the file contents travel on stdin.
 		l_write_script=$(
-			for l_write_dir in "${l_write_primary_path%/*}" "${l_write_forwarded_path%/*}"; do
+			set -- "$l_write_primary_dir"
+			[ "$l_write_forwarded_dir" = "$l_write_primary_dir" ] ||
+				set -- "$@" "$l_write_forwarded_dir"
+			for l_write_dir in "$@"; do
 				zxfer_build_remote_backup_dir_prepare_cmd "$l_write_dir" \
 					"$g_option_T_target_host" mktemp mv rm || exit
 			done
@@ -880,30 +928,11 @@ EOF
 # directories 0700 and re-applies 0700 so an operator-created directory is
 # private too.
 zxfer_ensure_local_backup_dir() {
-	zxfer_strip_trailing_slashes "$1"
+	zxfer_validate_backup_dir_path "$1" ||
+		zxfer_throw_error "$g_zxfer_backup_dir_error_result"
 	l_ensure_local_backup_dir=$g_zxfer_stripped_path_result
-	case $l_ensure_local_backup_dir in
-	'') zxfer_throw_error "Refusing to use empty backup directory." ;;
-	*[!/]*) ;;
-	*) zxfer_throw_error "Refusing to use backup directory $1 because it must not be the filesystem root." ;;
-	esac
-	case $l_ensure_local_backup_dir in
-	'.' | '..' | ./* | ../* | */. | */.. | */./* | */../*)
-		zxfer_throw_error "Refusing to use backup directory $1 because it must not contain '.' or '..' path components."
-		;;
-	esac
-	if l_ensure_local_backup_symlink=$(zxfer_find_symlink_path_component \
-		"$l_ensure_local_backup_dir"); then
-		if [ "$l_ensure_local_backup_symlink" = "$l_ensure_local_backup_dir" ]; then
-			zxfer_throw_error "Refusing to use backup directory $l_ensure_local_backup_dir because it is a symlink."
-		fi
-		zxfer_throw_error "Refusing to use backup directory $l_ensure_local_backup_dir because path component $l_ensure_local_backup_symlink is a symlink."
-	fi
-	# zxfer_find_symlink_path_component trusts top-level symlinks such as /var
-	# when traversed, so still refuse them when used directly as the target dir.
-	if [ -L "$l_ensure_local_backup_dir" ]; then
-		zxfer_throw_error "Refusing to use backup directory $l_ensure_local_backup_dir because it is a symlink."
-	fi
+	zxfer_check_path_without_symlinks "$l_ensure_local_backup_dir" "backup directory" ||
+		zxfer_throw_error "$g_zxfer_symlink_refusal_result"
 	if [ -e "$l_ensure_local_backup_dir" ] && [ ! -d "$l_ensure_local_backup_dir" ]; then
 		zxfer_throw_error "Refusing to use backup directory $l_ensure_local_backup_dir because it is not a directory."
 	fi
@@ -942,11 +971,9 @@ zxfer_read_local_backup_file() {
 	if ! l_read_local_error=$(zxfer_check_secure_backup_file "$l_read_local_path"); then
 		zxfer_throw_error "$l_read_local_error"
 	fi
-	case $l_read_local_path in
-	?*/*) l_read_local_parent=${l_read_local_path%/*} ;;
-	*) l_read_local_parent=/ ;;
-	esac
-	zxfer_validate_temp_root_candidate "$l_read_local_parent" >/dev/null ||
+	zxfer_get_path_parent_dir_into_result "$l_read_local_path"
+	l_read_local_parent=$g_zxfer_path_parent_dir_result
+	zxfer_validate_temp_root_candidate "$l_read_local_parent" ||
 		zxfer_throw_error "Refusing to use backup metadata $l_read_local_path because its directory $l_read_local_parent is not a private directory owned by root or the current user."
 	cat "$l_read_local_path" >|"$2"
 }
@@ -1133,25 +1160,11 @@ zxfer_build_remote_backup_script_prelude() {
 # path-component DIR (status 1 before rendering). The rendered program exits
 # 99 for a missing helper and 92 for any other refusal.
 zxfer_build_remote_backup_dir_prepare_cmd() {
-	zxfer_strip_trailing_slashes "$1"
+	zxfer_validate_backup_dir_path "$1" || {
+		printf '%s\n' "$g_zxfer_backup_dir_error_result" >&2
+		return 1
+	}
 	l_prepare_dir=$g_zxfer_stripped_path_result
-	case $l_prepare_dir in
-	'')
-		printf '%s\n' "Refusing to use empty backup directory." >&2
-		return 1
-		;;
-	*[!/]*) ;;
-	*)
-		printf '%s\n' "Refusing to use backup directory $1 because it must not be the filesystem root." >&2
-		return 1
-		;;
-	esac
-	case $l_prepare_dir in
-	'.' | '..' | ./* | ../* | */. | */.. | */./* | */../*)
-		printf '%s\n' "Refusing to use backup directory $1 because it must not contain '.' or '..' path components." >&2
-		return 1
-		;;
-	esac
 	l_prepare_host=$2
 	shift 2
 
@@ -1290,10 +1303,8 @@ zxfer_build_remote_backup_read_cmd() {
 	l_read_cmd_path=$1
 	l_read_cmd_host=$2
 
-	case $l_read_cmd_path in
-	?*/*) l_read_cmd_parent=${l_read_cmd_path%/*} ;;
-	*) l_read_cmd_parent=/ ;;
-	esac
+	zxfer_get_path_parent_dir_into_result "$l_read_cmd_path"
+	l_read_cmd_parent=$g_zxfer_path_parent_dir_result
 	# ls must not read a leading dash as an option.
 	l_read_cmd_ls_path=$l_read_cmd_path
 	case $l_read_cmd_path in

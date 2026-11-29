@@ -40,8 +40,8 @@
 # owns globals: g_zxfer_version, g_zxfer_local_os, g_backup_file_extension and
 #   the exit status zxfer_trap_exit builds, g_zxfer_trap_exit_status.
 # reads globals: parsed option state and replication context after
-#   initialization; zxfer_trap_exit also reads g_zxfer_run_umask and the
-#   quoting line constants.
+#   initialization; zxfer_trap_exit also reads g_zxfer_run_umask,
+#   g_zxfer_lc_all_c_active, and the quoting line constants.
 # writes dependency-owned globals: g_cmd_cat (-e), g_cmd_awk (gawk on SunOS)
 #   and endpoint codec defaults. Publishes g_origin_cmd_zfs, g_target_cmd_zfs,
 #   g_destination_operating_system and the endpoint-safe codecs directly.
@@ -67,6 +67,7 @@ zxfer_reset_session_state() {
 	# the launcher-captured original invocation.
 	zxfer_init_cli_option_defaults
 	zxfer_reset_failure_context "startup"
+	zxfer_reset_quoting_state
 	zxfer_reset_path_security_state
 	# Dropping the run-root handles first leaves the snapshot-discovery reset
 	# no owned cache path to remove.
@@ -131,6 +132,7 @@ zxfer_trap_exit() {
 	g_zxfer_trap_exit_status=$?
 	# A signal can land while zxfer_create_runtime_artifact_file holds umask
 	# 077 and noclobber, between zxfer_split_begin and zxfer_split_end, while
+	# zxfer_lc_all_c_begin holds LC_ALL=C, while
 	# monitor-mode spawning holds set -m, or while
 	# zxfer_run_zfs_cmd_capturing_stderr routes -V traces through FD 6. Put
 	# the run's shell modes and trace routing back before any cleanup or
@@ -138,6 +140,7 @@ zxfer_trap_exit() {
 	set +C +f
 	set +m 2>/dev/null || :
 	IFS=" $ZXFER_TAB$ZXFER_LF"
+	[ "${g_zxfer_lc_all_c_active:-0}" -eq 0 ] || zxfer_lc_all_c_end
 	g_zxfer_ssh_echoV_to_fd6=0
 	case ${g_zxfer_run_umask:-} in
 	'' | *[!01234567]*) ;;
@@ -272,8 +275,8 @@ zxfer_init_endpoint_execution_context() {
 # Side effects: Sets g_cmd_ssh, the role sockets and capability slots, and
 # refreshes the -O/-T zfs routing.
 zxfer_prepare_remote_host_connections() {
+	zxfer_refresh_remote_zfs_commands
 	if [ -z "$g_option_O_origin_host" ] && [ -z "$g_option_T_target_host" ]; then
-		zxfer_refresh_remote_zfs_commands
 		return
 	fi
 	zxfer_profile_start_timer
@@ -301,7 +304,6 @@ zxfer_prepare_remote_host_connections() {
 			zxfer_preload_remote_host_capabilities "$g_option_T_target_host" destination || :
 		fi
 	fi
-	zxfer_refresh_remote_zfs_commands
 	zxfer_profile_stop_timer "$l_ssh_setup_start_ms"
 	g_zxfer_profile_ssh_setup_ms=$((g_zxfer_profile_ssh_setup_ms + g_zxfer_profile_elapsed_ms))
 }
@@ -332,8 +334,9 @@ zxfer_init_variables() {
 		fi
 	fi
 	if [ "$g_zxfer_local_os" = "SunOS" ] &&
-		zxfer_find_tool_in_path gawk "$g_zxfer_secure_path"; then
-		g_cmd_awk=$g_zxfer_tool_path_result
+		zxfer_find_tool_in_path gawk "$g_zxfer_secure_path" &&
+		zxfer_validate_resolved_tool_path "$g_zxfer_tool_path_result" gawk; then
+		g_cmd_awk=$g_zxfer_required_tool_result
 	fi
 	zxfer_prepare_readonly_property_policy
 }

@@ -25,6 +25,19 @@ setUp() {
 	zxfer_test_property_fixture_setup
 }
 
+zxfer_property_plan_list() {
+	l_property_plan_list=""
+	{
+		while IFS="$ZXFER_TAB" read -r l_property_plan_list_verb l_property_plan_list_item; do
+			[ "$l_property_plan_list_verb" = "$2" ] || continue
+			l_property_plan_list_name=${l_property_plan_list_item%%=*}
+			l_property_plan_list_value=${l_property_plan_list_item#*=}
+			l_property_plan_list="$l_property_plan_list${l_property_plan_list:+,}$l_property_plan_list_name=${l_property_plan_list_value%%=*}"
+		done
+	} <"$1" || return "$?"
+	printf '%s\n' "$l_property_plan_list"
+}
+
 test_prepare_readonly_property_policy_uses_the_destination_platform_and_migration_mode() {
 	zxfer_prepare_readonly_property_policy
 	assertEquals "readonly,mountpoint" "$g_zxfer_property_readonly_policy"
@@ -674,8 +687,8 @@ test_property_plan_decodes_multiline_unsupported_warnings_in_single_dataset_mode
 	assertEquals "Plan file keeps the -U warning percent-encoded on one warn<TAB> line." \
 		"plan=warn${ZXFER_TAB}overlay=line1%0Aline2${ZXFER_LF}__ZXFER_PROPERTY_ACTIONS__" \
 		"$(cat "$TEST_TMPDIR/multiline_warn.stdout")"
-	assertEquals "Multiline %0A -U warning is decoded after read into one zxfer_warn_stderr call." \
-		"CALL1[Destination does not support property overlay=line1${ZXFER_LF}line2]" \
+	assertEquals "Multiline %0A -U warning is escaped after decode into one single-line zxfer_warn_stderr call." \
+		'CALL1[Destination does not support property overlay=line1\nline2]' \
 		"$(cat "$TEST_TMPDIR/multiline_warn.stderr")"
 
 	# Batch validation must still reject create<TAB> rows under the unified protocol.
@@ -1620,6 +1633,54 @@ test_run_destination_property_verb_display_preserves_target_quotes_and_gates_on_
 	assertEquals "Control-byte -T command display holds zero raw control bytes." \
 		0 "$(zxfer_property_test_count_control_bytes "$l_line2")"
 	assertContains "Control byte is escaped in -T display." "$l_line2" '\x1B'
+}
+
+test_parse_action_row_dash_inherit_and_c1_warning_escaping() {
+	# 1. Direct zxfer_parse_property_action_row validation & stale-clear check.
+	zxfer_parse_property_action_row "set${ZXFER_TAB}compression=lz4=override=gzip"
+	assertEquals 0 "$?"
+	assertEquals "set|compression|lz4|override" \
+		"$g_zxfer_property_action_verb_result|$g_zxfer_property_action_name_result|$g_zxfer_property_action_value_result|$g_zxfer_property_action_source_result"
+	for l_bad_row in "set${ZXFER_TAB}=lz4=local=" "set${ZXFER_TAB}compression=lz4=local" "set${ZXFER_TAB}a=b=c=d=e" "drop${ZXFER_TAB}a=b=c="; do
+		zxfer_parse_property_action_row "$l_bad_row"
+		assertEquals "Malformed action row [$l_bad_row] must return 1." 1 "$?"
+		assertEquals "Malformed action row [$l_bad_row] must clear action globals." "" \
+			"$g_zxfer_property_action_verb_result$g_zxfer_property_action_name_result$g_zxfer_property_action_value_result$g_zxfer_property_action_source_result"
+	done
+
+	# 2. inherit inserts -- only for dash-leading user property names.
+	l_inherit_calls=$(
+		(
+			g_option_v_verbose=0
+			zxfer_run_destination_zfs_cmd() { printf 'ZFS:%s\n' "$*"; }
+			zxfer_property_test_write_actions inherit '-x:y=1=inherited=' 'compression=lz4=inherited='
+			zxfer_execute_property_plan apply "$g_zxfer_property_plan_file" "" "" "backup/dst"
+		)
+	)
+	assertEquals "ZFS:inherit -- -x:y backup/dst
+ZFS:inherit compression backup/dst" "$l_inherit_calls"
+
+	# 3. C0 + UTF-8 C1 bytes in -U warning and -T verb display are escaped.
+	l_c1_warn=$(
+		(
+			g_option_v_verbose=1
+			zxfer_warn_stderr() { printf 'WARN:%s\n' "$*" >&2; }
+			zxfer_property_test_plan 1 "$(printf 'compression=lz4=local,overlay=x\033\302\233y=default')" "" \
+				1 filesystem "" "" "overlay" 'compression=lz4=local' >/dev/null
+		) 2>&1
+	)
+	assertContains "C0 and UTF-8 C1 in -U warning are escaped." "$l_c1_warn" 'WARN:Destination does not support property overlay=x\x1B\xC2\x9By'
+
+	l_c1_verb=$(
+		(
+			g_option_T_target_host="target.example"
+			g_target_cmd_zfs=/sbin/zfs
+			g_option_v_verbose=1
+			zxfer_run_destination_zfs_cmd() { return 0; }
+			zxfer_run_destination_property_verb set "err" "backup/dst" "$(printf 'user:c=a\302\233b')"
+		)
+	)
+	assertContains "UTF-8 C1 byte in -T verb display is escaped." "$l_c1_verb" '\xC2\x9B'
 }
 
 # shellcheck source=tests/shunit2/shunit2

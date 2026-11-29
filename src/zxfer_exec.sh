@@ -161,11 +161,11 @@ zxfer_spawn_background_shell() {
 		;;
 	esac
 	if [ -n "$l_spawn_shell_stdout" ] && [ -n "$l_spawn_shell_stderr" ]; then
-		"$@" </dev/null >"$l_spawn_shell_stdout" 2>"$l_spawn_shell_stderr" &
+		"$@" </dev/null >|"$l_spawn_shell_stdout" 2>|"$l_spawn_shell_stderr" &
 	elif [ -n "$l_spawn_shell_stdout" ]; then
-		"$@" </dev/null >"$l_spawn_shell_stdout" &
+		"$@" </dev/null >|"$l_spawn_shell_stdout" &
 	elif [ -n "$l_spawn_shell_stderr" ]; then
-		"$@" </dev/null 2>"$l_spawn_shell_stderr" &
+		"$@" </dev/null 2>|"$l_spawn_shell_stderr" &
 	else
 		"$@" </dev/null &
 	fi
@@ -232,20 +232,14 @@ zxfer_signal_background_shell() {
 		if kill -s 0 "$l_signal_shell_pid" 2>/dev/null &&
 			l_signal_shell_pgid=$(LC_ALL=C ps -o pgid= -p "$l_signal_shell_pid" 2>/dev/null) &&
 			l_signal_shell_own_pgid=$(LC_ALL=C ps -o pgid= -p "$$" 2>/dev/null); then
-			while :; do
-				case $l_signal_shell_pgid in
-				' '* | "$ZXFER_TAB"*) l_signal_shell_pgid=${l_signal_shell_pgid#?} ;;
-				*' ' | *"$ZXFER_TAB") l_signal_shell_pgid=${l_signal_shell_pgid%?} ;;
-				*) break ;;
-				esac
-			done
-			while :; do
-				case $l_signal_shell_own_pgid in
-				' '* | "$ZXFER_TAB"*) l_signal_shell_own_pgid=${l_signal_shell_own_pgid#?} ;;
-				*' ' | *"$ZXFER_TAB") l_signal_shell_own_pgid=${l_signal_shell_own_pgid%?} ;;
-				*) break ;;
-				esac
-			done
+			zxfer_split_begin
+			# shellcheck disable=SC2086 # Trim ps padding into one numeric token.
+			set -- $l_signal_shell_pgid
+			[ "$#" -eq 1 ] && l_signal_shell_pgid=$1 || l_signal_shell_pgid=""
+			# shellcheck disable=SC2086 # Trim ps padding into one numeric token.
+			set -- $l_signal_shell_own_pgid
+			[ "$#" -eq 1 ] && l_signal_shell_own_pgid=$1 || l_signal_shell_own_pgid=""
+			zxfer_split_end
 			if zxfer_is_uint "$l_signal_shell_own_pgid" &&
 				[ "$l_signal_shell_pgid" = "$l_signal_shell_own_pgid" ]; then
 				kill -s "$l_signal_shell_name" "$l_signal_shell_pid" 2>/dev/null || {

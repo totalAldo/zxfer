@@ -42,12 +42,12 @@
 #   g_zxfer_quoted_report_token_result, g_zxfer_quoted_command_argv_result,
 #   and g_zxfer_rendered_report_command_result.
 # reads globals: g_option_* verbosity, beep, host, and mode flags;
-#   g_zxfer_version; g_cmd_awk; ZXFER_UNSAFE_FAILURE_REPORT_COMMANDS;
+#   g_zxfer_version; g_zxfer_local_os; g_cmd_awk;
+#   g_zxfer_path_parent_dir_result; ZXFER_UNSAFE_FAILURE_REPORT_COMMANDS;
 #   ZXFER_ERROR_LOG.
 # mutates caches: none; zxfer_emit_failure_report appends each report to the
 #   ZXFER_ERROR_LOG file, creating that file when it is missing.
-# returns via stdout: escaped values, quoted commands, and rendered failure
-#   reports.
+# returns via stdout: rendered failure reports only.
 #
 # The failure context may be unset before zxfer_reset_session_state resets it, so
 # readers apply the defaults at the point of use (stage "startup", every other
@@ -115,16 +115,9 @@ esac
 zxfer_escape_or_quote_report_value() {
 	g_zxfer_escaped_report_value_result=""
 	[ "$2" -eq 0 ] || g_zxfer_quoted_report_token_result=""
-	l_report_escape_had_lc_all=0
-	if [ "${LC_ALL+set}" = set ]; then
-		l_report_escape_had_lc_all=1
-		l_report_escape_saved_lc_all=$LC_ALL
-	fi
 	l_report_escape_fast_ok=0
 	if [ "$g_zxfer_report_fast_path" = 1 ]; then
-		# Export LC_ALL so FreeBSD /bin/sh applies C even when LANG is exported.
-		LC_ALL=C
-		export LC_ALL
+		zxfer_lc_all_c_begin
 		# Printable ASCII without backslashes needs no escaping; bounded
 		# values containing only printable ASCII plus \, TAB, CR, or LF are
 		# escaped in-shell. Checking under LC_ALL=C keeps multibyte locales
@@ -156,11 +149,7 @@ zxfer_escape_or_quote_report_value() {
 		if [ "$l_report_escape_fast_ok" -eq 1 ] && [ "$2" -eq 1 ]; then
 			zxfer_replace_all_into_result "$l_report_escape_val" "'" "'\"'\"'"
 		fi
-		if [ "$l_report_escape_had_lc_all" -eq 1 ]; then
-			LC_ALL=$l_report_escape_saved_lc_all
-		else
-			unset LC_ALL
-		fi
+		zxfer_lc_all_c_end
 		if [ "$l_report_escape_fast_ok" -eq 1 ]; then
 			g_zxfer_escaped_report_value_result=$l_report_escape_val
 			[ "$2" -eq 0 ] || g_zxfer_quoted_report_token_result="'$g_zxfer_replace_all_result'"
@@ -175,40 +164,90 @@ zxfer_escape_or_quote_report_value() {
 	l_report_escape_val=$(printf '%s\n' "$1" | LC_ALL=C "${g_cmd_awk:-awk}" '
 BEGIN {
 	ORS = ""
-	for (i = 1; i < 32; i++) {
-		ctrl[sprintf("%c", i)] = sprintf("\\x%02X", i)
+	for (i = 1; i < 256; i++) {
+		ord[sprintf("%c", i)] = i
 	}
-	ctrl[sprintf("%c", 9)] = "\\t"
-	ctrl[sprintf("%c", 13)] = "\\r"
-	ctrl[sprintf("%c", 127)] = "\\x7F"
+	for (i = 1; i < 32; i++) {
+		ctrl[i] = sprintf("\\x%02X", i)
+	}
+	ctrl[9] = "\\t"
+	ctrl[13] = "\\r"
+	ctrl[127] = "\\x7F"
 }
 {
 	if (NR > 1) {
 		printf "\\n"
 	}
 	line = $0
-	for (i = 1; i <= length(line); i++) {
+	n = length(line)
+	i = 1
+	while (i <= n) {
 		c = substr(line, i, 1)
 		if (c == "\\") {
 			printf "\\\\"
-		} else if (c in ctrl) {
-			printf "%s", ctrl[c]
-		} else {
-			printf "%s", c
+			i++
+			continue
 		}
+		b = ord[c]
+		if (b in ctrl) {
+			printf "%s", ctrl[b]
+			i++
+			continue
+		}
+		if (b == 194 && i < n) {
+			b2 = ord[substr(line, i + 1, 1)]
+			if (b2 >= 128 && b2 <= 159) {
+				printf "\\xC2\\x%02X", b2
+				i += 2
+				continue
+			}
+			if (b2 >= 160 && b2 <= 191) {
+				printf "%s", substr(line, i, 2)
+				i += 2
+				continue
+			}
+		} else if (b >= 195 && b <= 223 && i < n) {
+			b2 = ord[substr(line, i + 1, 1)]
+			if (b2 >= 128 && b2 <= 191) {
+				printf "%s", substr(line, i, 2)
+				i += 2
+				continue
+			}
+		} else if (b >= 224 && b <= 239 && i + 1 < n) {
+			b2 = ord[substr(line, i + 1, 1)]
+			b3 = ord[substr(line, i + 2, 1)]
+			if (b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 &&
+				!(b == 224 && b2 < 160) && !(b == 237 && b2 >= 160)) {
+				printf "%s", substr(line, i, 3)
+				i += 3
+				continue
+			}
+		} else if (b >= 240 && b <= 244 && i + 2 < n) {
+			b2 = ord[substr(line, i + 1, 1)]
+			b3 = ord[substr(line, i + 2, 1)]
+			b4 = ord[substr(line, i + 3, 1)]
+			if (b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 &&
+				b4 >= 128 && b4 <= 191 && !(b == 240 && b2 < 144) && !(b == 244 && b2 >= 144)) {
+				printf "%s", substr(line, i, 4)
+				i += 4
+				continue
+			}
+		}
+		if (b >= 128 && b <= 159) {
+			printf "\\x%02X", b
+			i++
+			continue
+		}
+		printf "%s", c
+		i++
 	}
 }
 ') || return "$?"
 	g_zxfer_escaped_report_value_result=$l_report_escape_val
 	if [ "$2" -eq 1 ]; then
-		LC_ALL=C
-		export LC_ALL
+		zxfer_lc_all_c_begin
 		zxfer_replace_all_into_result "$l_report_escape_val" "'" "'\"'\"'"
-		if [ "$l_report_escape_had_lc_all" -eq 1 ]; then
-			LC_ALL=$l_report_escape_saved_lc_all
-		else
-			unset LC_ALL
-		fi
+		zxfer_lc_all_c_end
 		g_zxfer_quoted_report_token_result="'$g_zxfer_replace_all_result'"
 	fi
 }
@@ -221,26 +260,12 @@ zxfer_escape_report_value_into_result() {
 	zxfer_escape_or_quote_report_value "$1" 0
 }
 
-# Purpose: Print an escaped report value to stdout.
-# Usage: l_safe=$(zxfer_escape_report_value "$l_value")
-zxfer_escape_report_value() {
-	zxfer_escape_report_value_into_result "$1" || return
-	printf '%s' "$g_zxfer_escaped_report_value_result"
-}
-
 # Purpose: Render one token as an escaped, single-quoted report word in the
 # current shell without invoking sed.
 # Usage: zxfer_quote_report_token_into_result TOKEN; publishes
 # g_zxfer_quoted_report_token_result.
 zxfer_quote_report_token_into_result() {
 	zxfer_escape_or_quote_report_value "$1" 1
-}
-
-# Purpose: Render one token as an escaped, single-quoted report word.
-# Usage: l_word=$(zxfer_quote_token_for_report "$l_token")
-zxfer_quote_token_for_report() {
-	zxfer_quote_report_token_into_result "$1" || return
-	printf '%s' "$g_zxfer_quoted_report_token_result"
 }
 
 # Purpose: Render argv as space-separated report words in the current shell.
@@ -326,34 +351,10 @@ zxfer_render_command_for_report_into_result() {
 	fi
 }
 
-# Purpose: Render an optional shell-ready prefix plus quoted argv as one line,
-# the format of dry-run output and failure reports.
-# Usage: l_cmd=$(zxfer_render_command_for_report PREFIX [ARG...]); PREFIX may
-# be empty.
-zxfer_render_command_for_report() {
-	zxfer_render_command_for_report_into_result "$@" || return
-	printf '%s\n' "$g_zxfer_rendered_report_command_result"
-}
-
 # Purpose: Name the replication stage that a later failure report shows.
 # Usage: zxfer_set_failure_stage STAGE; an empty STAGE is ignored.
 zxfer_set_failure_stage() {
 	[ -z "${1:-}" ] || g_zxfer_failure_stage=$1
-}
-
-# Purpose: Set the failure class ahead of a throw whose category is more
-# specific than the runtime default.
-# Usage: zxfer_set_failure_class usage|dependency|runtime|""; returns 1 for any
-# other class.
-zxfer_set_failure_class() {
-	case ${1:-} in
-	usage | dependency | runtime | '')
-		g_zxfer_failure_class=${1:-}
-		;;
-	*)
-		return 1
-		;;
-	esac
 }
 
 # Purpose: Publish a cleanup failure unless an earlier failure message already
@@ -362,7 +363,10 @@ zxfer_set_failure_class() {
 # cleanup, where throwing is not allowed.
 zxfer_set_failure_context_if_empty() {
 	[ -z "${g_zxfer_failure_message:-}" ] || return 0
-	zxfer_set_failure_class "${1:-runtime}" || return 1
+	case ${1:-runtime} in
+	usage | dependency | runtime | '') g_zxfer_failure_class=${1:-runtime} ;;
+	*) return 1 ;;
+	esac
 	g_zxfer_failure_stage=${2:-trap cleanup}
 	g_zxfer_failure_message=${3:-}
 }
@@ -502,21 +506,25 @@ zxfer_validate_error_log_parent() {
 		return 1
 		;;
 	esac
+	case $l_errlog_target in
+	/. | /.. | /./* | /../* | */. | */.. | */./* | */../*)
+		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$l_errlog_target\" because it must not contain '.' or '..' path components."
+		return 1
+		;;
+	esac
 
 	if l_errlog_symlink_component=$(zxfer_find_symlink_path_component "$l_errlog_target"); then
 		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$l_errlog_target\" because path component \"$l_errlog_symlink_component\" is a symlink."
 		return 1
 	fi
 
-	case $l_errlog_target in
-	?*/*) l_errlog_parent=${l_errlog_target%/*} ;;
-	*) l_errlog_parent=/ ;;
-	esac
+	zxfer_get_path_parent_dir_into_result "$l_errlog_target"
+	l_errlog_parent=$g_zxfer_path_parent_dir_result
 	if [ ! -d "$l_errlog_parent" ]; then
 		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$l_errlog_target\" because parent directory \"$l_errlog_parent\" does not exist."
 		return 1
 	fi
-	if ! zxfer_validate_temp_root_candidate "$l_errlog_parent" >/dev/null; then
+	if ! zxfer_validate_temp_root_candidate "$l_errlog_parent"; then
 		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$l_errlog_target\" because parent directory \"$l_errlog_parent\" is not owned by root or the effective user, or is writable by others without sticky-bit protection."
 		return 1
 	fi
@@ -732,7 +740,7 @@ zxfer_echoV() {
 }
 
 # Purpose: Print "LABEL: VALUE" to stderr only under -V, with VALUE escaped as
-# zxfer_escape_report_value does, for values that may hold untrusted bytes.
+# zxfer_escape_report_value_into_result does, for values that may hold untrusted bytes.
 # Usage: zxfer_echoV_escaped LABEL VALUE
 zxfer_echoV_escaped() {
 	if [ "${g_option_V_very_verbose:-0}" -eq 1 ]; then
@@ -751,9 +759,13 @@ zxfer_beep() {
 	if [ "${g_option_b_beep_always:-0}" -ne 1 ] && [ "${g_option_B_beep_on_success:-0}" -ne 1 ]; then
 		return
 	fi
+	if [ "$l_beep_exit_status" -eq 0 ] && [ "${g_option_B_beep_on_success:-0}" -ne 1 ]; then
+		return
+	fi
 
 	# Speaker control is FreeBSD-specific; skip on other hosts so replication continues.
-	l_os=$(uname 2>/dev/null || echo "unknown")
+	l_os=${g_zxfer_local_os:-}
+	[ -n "$l_os" ] || l_os=$(uname 2>/dev/null || echo "unknown")
 	if [ "$l_os" != "FreeBSD" ]; then
 		zxfer_echoV "Beep requested but unsupported on $l_os; skipping."
 		return
@@ -770,22 +782,24 @@ zxfer_beep() {
 	fi
 
 	# load the speaker kernel module if not loaded already
-	l_speaker_km_loaded=$(kldstat | grep -c speaker.ko)
-	if [ "$l_speaker_km_loaded" = "0" ]; then
+	case $(kldstat 2>/dev/null) in
+	*speaker.ko*) ;;
+	*)
 		if ! kldload "speaker" >/dev/null 2>&1; then
 			zxfer_echoV "Unable to load speaker module; skipping beep."
 			return
 		fi
-	fi
+		;;
+	esac
 
 	# play the appropriate beep
 	if [ "$l_beep_exit_status" -eq 0 ]; then
 		if [ "$g_option_B_beep_on_success" -eq 1 ]; then
-			echo "T255CCMLEG~EG..." >/dev/speaker 2>/dev/null ||
+			printf '%s\n' "T255CCMLEG~EG..." >/dev/speaker 2>/dev/null ||
 				zxfer_echoV "Success beep failed; skipping."
 		fi
 	else
-		echo "T150A<C.." >/dev/speaker 2>/dev/null ||
+		printf '%s\n' "T150A<C.." >/dev/speaker 2>/dev/null ||
 			zxfer_echoV "Failure beep failed; skipping."
 	fi
 }

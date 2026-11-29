@@ -174,7 +174,9 @@ test_zxfer_read_path_metadata_reads_real_paths_with_odd_names() {
 				"$g_zxfer_path_owner_uid_result" "$g_zxfer_path_mode_result" \
 				"$inode_check"
 		done
-		printf 'owner=%s mode=%s\n' "$(zxfer_get_path_owner_uid -leading-dash)" \
+		zxfer_read_path_metadata -leading-dash
+		l_dash_owner=$g_zxfer_path_owner_uid_result
+		printf 'owner=%s mode=%s\n' "$l_dash_owner" \
 			"$(zxfer_get_path_mode_octal -dash-dir)"
 	)
 
@@ -188,7 +190,7 @@ test_zxfer_read_path_metadata_reads_real_paths_with_odd_names() {
 owner=$effective_uid mode=1700" "$output"
 }
 
-test_zxfer_get_path_owner_uid_and_mode_fail_closed_when_ls_fails_or_path_is_missing() {
+test_zxfer_read_path_metadata_and_mode_fail_closed_when_ls_fails_or_path_is_missing() {
 	owner_path="$TEST_TMPDIR/path-owner-unavailable"
 	: >"$owner_path"
 
@@ -196,8 +198,8 @@ test_zxfer_get_path_owner_uid_and_mode_fail_closed_when_ls_fails_or_path_is_miss
 		PATH="$TEST_TMPDIR/fake-bin:$PATH"
 		FAKE_LS_ANSWERS="*|FAIL"
 		export FAKE_LS_ANSWERS
-		zxfer_get_path_owner_uid "$TEST_TMPDIR/path-owner-unavailable"
-		printf "owner_status=%s\n" "$?"
+		zxfer_read_path_metadata "$TEST_TMPDIR/path-owner-unavailable"
+		printf "owner_status=%s owner=<%s>\n" "$?" "$g_zxfer_path_owner_uid_result"
 		zxfer_get_path_mode_octal "$TEST_TMPDIR/path-owner-unavailable"
 		printf "mode_status=%s\n" "$?"
 		FAKE_LS_ANSWERS="*|42 -rw-r-----x+ 1 0 0 0 Jan  1 00:00 f"
@@ -205,16 +207,16 @@ test_zxfer_get_path_owner_uid_and_mode_fail_closed_when_ls_fails_or_path_is_miss
 		printf "unparsed_mode_status=%s\n" "$?"
 	}
 	zxfer_test_capture_subshell capture_case
-	zxfer_get_path_owner_uid "$TEST_TMPDIR/does_not_exist" >/dev/null 2>&1
+	zxfer_read_path_metadata "$TEST_TMPDIR/does_not_exist" >/dev/null 2>&1
 	missing_owner_status=$?
 	zxfer_get_path_mode_octal "$TEST_TMPDIR/does_not_exist" >/dev/null 2>&1
 	missing_mode_status=$?
 
 	assertEquals "Owner and mode lookups must fail closed, printing nothing, when ls fails or its line does not parse." \
-		"owner_status=1
+		"owner_status=1 owner=<>
 mode_status=1
 unparsed_mode_status=1" "$ZXFER_TEST_CAPTURE_OUTPUT"
-	assertEquals "Owner lookups should fail for a missing path." 1 "$missing_owner_status"
+	assertEquals "Metadata lookups should fail for a missing path." 1 "$missing_owner_status"
 	assertEquals "Mode lookups should fail for a missing path." 1 "$missing_mode_status"
 }
 
@@ -250,8 +252,9 @@ test_path_mode_parent_and_backup_file_validation_share_one_boundary() {
 
 	assertEquals "Path mode lookup should recognize private backup metadata." \
 		"600" "$(zxfer_get_path_mode_octal "$secure_file")"
+	zxfer_get_path_parent_dir_into_result "$secure_file"
 	assertEquals "Parent lookup should preserve the containing directory." \
-		"$TEST_TMPDIR" "$(zxfer_get_path_parent_dir "$secure_file")"
+		"$TEST_TMPDIR" "$g_zxfer_path_parent_dir_result"
 	assertTrue "A private file owned by the effective user should pass validation." \
 		"zxfer_check_secure_backup_file \"$secure_file\" >/dev/null"
 
@@ -405,11 +408,13 @@ root (UID 0)
 root (UID 0)" "$result"
 }
 
-test_zxfer_get_path_parent_dir_handles_root_and_relative_inputs() {
+test_zxfer_get_path_parent_dir_into_result_handles_root_and_relative_inputs() {
+	zxfer_get_path_parent_dir_into_result "/var/log/zxfer.log"
 	assertEquals "Absolute paths should return their containing directory." \
-		"/var/log" "$(zxfer_get_path_parent_dir "/var/log/zxfer.log")"
+		"/var/log" "$g_zxfer_path_parent_dir_result"
+	zxfer_get_path_parent_dir_into_result "zxfer.log"
 	assertEquals "Paths without a slash should fall back to root for parent-dir validation." \
-		"/" "$(zxfer_get_path_parent_dir "zxfer.log")"
+		"/" "$g_zxfer_path_parent_dir_result"
 }
 
 # The first untrusted symlink component is reported as given, for absolute
@@ -627,6 +632,22 @@ test_zxfer_validate_temp_root_candidate_keeps_line_feeds_in_the_physical_path() 
 	assertEquals "A private directory whose name holds a line feed should validate." 0 "$status"
 	assertEquals "The physical path should keep its line feed; only the ls line is split off." \
 		"$expected" "$g_zxfer_temp_root_candidate_result"
+}
+
+test_find_symlink_reports_terminal_top_level_symlink_but_skips_traversed_one() {
+	case $TEST_TMPDIR in
+	/var/folders/*)
+		# macOS /var -> private/var is a root-owned top-level system symlink.
+		assertEquals "A terminal top-level symlink must still be reported." \
+			"/var" "$(zxfer_find_symlink_path_component /var)"
+		;;
+	*)
+		if [ -L /tmp ]; then
+			assertEquals "A terminal top-level symlink must still be reported." \
+				"/tmp" "$(zxfer_find_symlink_path_component /tmp)"
+		fi
+		;;
+	esac
 }
 
 # shellcheck source=tests/shunit2/shunit2

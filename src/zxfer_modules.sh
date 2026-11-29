@@ -75,14 +75,14 @@ zxfer_source_module() {
 # the current shell by sourcing an unintended prefix.
 zxfer_is_source_module_name() {
 	l_zxfer_source_module_candidate=${1:-}
-	[ -n "$l_zxfer_source_module_candidate" ] || return 1
-
-	while IFS= read -r l_zxfer_source_module_manifest_name; do
-		[ "$l_zxfer_source_module_manifest_name" = \
-			"$l_zxfer_source_module_candidate" ] && return 0
-	done <<EOF
-$ZXFER_SOURCE_MODULE_MANIFEST
-EOF
+	l_zxfer_module_nl='
+'
+	case $l_zxfer_source_module_candidate in
+	'' | *"$l_zxfer_module_nl"*) return 1 ;;
+	esac
+	case "$l_zxfer_module_nl$ZXFER_SOURCE_MODULE_MANIFEST$l_zxfer_module_nl" in
+	*"$l_zxfer_module_nl$l_zxfer_source_module_candidate$l_zxfer_module_nl"*) return 0 ;;
+	esac
 
 	return 1
 }

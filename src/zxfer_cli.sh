@@ -90,12 +90,10 @@ zxfer_refresh_compression_commands() {
 
 	zxfer_check_literal_token_string "$g_cmd_compress" "Compression command (-Z)" ||
 		zxfer_throw_usage_error "$g_zxfer_literal_token_error_result" 2
-	zxfer_split_tokens_into_result "$g_cmd_compress"
 	[ -n "$g_zxfer_split_tokens_result" ] ||
 		zxfer_throw_usage_error "Compression command (-Z) cannot be empty." 2
 	zxfer_check_literal_token_string "$g_cmd_decompress" "Decompression command" ||
 		zxfer_throw_error "$g_zxfer_literal_token_error_result"
-	zxfer_split_tokens_into_result "$g_cmd_decompress"
 	[ -n "$g_zxfer_split_tokens_result" ] ||
 		zxfer_throw_error "Compression requested but decompression command missing."
 	zxfer_resolve_cli_command_safe "" "$g_cmd_compress" "compression command" ||

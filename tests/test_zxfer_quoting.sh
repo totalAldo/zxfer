@@ -234,18 +234,52 @@ test_check_literal_token_string_publishes_only_the_rejection_message() {
 	assertEquals "A literal token string should pass the check." 0 "$?"
 	assertEquals "An accepted token string should publish no message." \
 		"" "$g_zxfer_literal_token_error_result"
+	assertEquals "An accepted token string should publish its split tokens." \
+		"zstd${ZXFER_LF}-3" "$g_zxfer_split_tokens_result"
 
 	for l_value in 'zstd -T0\ -3' 'a "b"' "a 'b'"; do
 		zxfer_check_literal_token_string "$l_value" "compression command" >"$TEST_TMPDIR/check.out" 2>&1
 		assertEquals "Quotes and backslashes should fail the check: [$l_value]." 1 "$?"
 		assertEquals "The check should publish the rejection message." \
 			"compression command $QUOTING_TEST_REJECTION_SUFFIX" "$g_zxfer_literal_token_error_result"
+		assertEquals "Rejected strings should clear split tokens." \
+			"" "$g_zxfer_split_tokens_result"
 		assertFalse "The check should print nothing." "[ -s '$TEST_TMPDIR/check.out' ]"
 	done
 
 	zxfer_check_literal_token_string 'a\b'
 	assertEquals "The check should default its label to command." \
 		"command $QUOTING_TEST_REJECTION_SUFFIX" "$g_zxfer_literal_token_error_result"
+}
+
+test_lc_all_c_begin_and_end_preserve_unset_and_exported_locale_state() {
+	l_lc_state_output=$(
+		(
+			unset LC_ALL
+			zxfer_lc_all_c_begin
+			printf 'unset_inside=%s child=%s active=%s\n' "${LC_ALL-unset}" \
+				"$(sh -c 'printf "%s" "${LC_ALL-unset}"')" "$g_zxfer_lc_all_c_active"
+			zxfer_lc_all_c_end
+			printf 'unset_after=%s child=%s active=%s\n' "${LC_ALL-unset}" \
+				"$(sh -c 'printf "%s" "${LC_ALL-unset}"')" "$g_zxfer_lc_all_c_active"
+			LC_ALL=POSIX
+			export LC_ALL
+			zxfer_lc_all_c_begin
+			printf 'set_inside=%s child=%s active=%s\n' "${LC_ALL-unset}" \
+				"$(sh -c 'printf "%s" "${LC_ALL-unset}"')" "$g_zxfer_lc_all_c_active"
+			zxfer_lc_all_c_end
+			printf 'set_after=%s child=%s active=%s\n' "${LC_ALL-unset}" \
+				"$(sh -c 'printf "%s" "${LC_ALL-unset}"')" "$g_zxfer_lc_all_c_active"
+			zxfer_lc_all_c_begin
+			zxfer_reset_quoting_state
+			printf 'reset_active=%s\n' "$g_zxfer_lc_all_c_active"
+		)
+	)
+	assertEquals "unset_inside=C child=C active=1
+unset_after=unset child=unset active=0
+set_inside=C child=C active=1
+set_after=POSIX child=POSIX active=0
+reset_active=0" "$l_lc_state_output"
 }
 
 test_quote_cli_tokens_quotes_each_literal_token_and_rejects_shell_quoting() {

@@ -106,7 +106,7 @@ zxfer_get_live_destination_record_file() {
 	l_live_record_status=0
 	zxfer_run_zfs_cmd_capturing_stderr destination merge \
 		list -H -d 1 -o name,guid -t snapshot "$l_live_record_dest" \
-		>"$g_zxfer_live_destination_listing_file" || l_live_record_status=$?
+		>|"$g_zxfer_live_destination_listing_file" || l_live_record_status=$?
 	if [ "$l_live_record_status" -ne 0 ]; then
 		zxfer_read_runtime_artifact_file_trimmed "$g_zxfer_live_destination_listing_file" || :
 		g_zxfer_live_destination_record_file_error=${g_zxfer_runtime_artifact_read_result:-}
@@ -200,12 +200,8 @@ zxfer_seed_destination_existence_cache_from_recursive_list() {
 # Usage: zxfer_mark_destination_root_missing_in_cache ROOT, after discovery
 # proved the root absent; the destination dataset inventory is left empty.
 zxfer_mark_destination_root_missing_in_cache() {
-	l_root_dataset=$1
-
-	zxfer_reset_destination_existence_cache
-	g_destination_existence_cache_root=$l_root_dataset
-	g_destination_existence_cache_root_complete=1
-	[ -n "$l_root_dataset" ] && zxfer_set_destination_existence_cache_entry "$l_root_dataset" 0
+	zxfer_seed_destination_existence_cache_from_recursive_list "$1" ""
+	[ -z "$1" ] || zxfer_set_destination_existence_cache_entry "$1" 0
 }
 
 # Purpose: Mark a destination dataset and its ancestors as existing.
@@ -238,12 +234,8 @@ zxfer_note_destination_dataset_exists() {
 
 	zxfer_mark_destination_hierarchy_exists "$l_note_destination_dataset_exists_dataset"
 
-	case "
-${g_recursive_dest_list:-}
-" in
-	*"
-$l_note_destination_dataset_exists_dataset
-"*) ;;
+	case "$ZXFER_LF${g_recursive_dest_list:-}$ZXFER_LF" in
+	*"$ZXFER_LF$l_note_destination_dataset_exists_dataset$ZXFER_LF"*) ;;
 	*)
 		g_recursive_dest_list=${g_recursive_dest_list:+$g_recursive_dest_list$ZXFER_LF}$l_note_destination_dataset_exists_dataset
 		;;
@@ -289,10 +281,8 @@ zxfer_destination_probe_reports_missing() {
 # Usage: Called after failed destination ZFS probes when an empty diagnostic
 # may require the SunOS ancestor-listing fallback.
 zxfer_destination_probe_is_ambiguous() {
-	l_probe_err=$1
-
-	case "$l_probe_err" in
-	*[![:space:]]*)
+	case $1 in
+	*[!" $ZXFER_TAB$ZXFER_CR$ZXFER_LF"]*)
 		return 1
 		;;
 	esac

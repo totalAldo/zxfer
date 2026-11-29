@@ -815,6 +815,21 @@ zxfer_ensure_runtime_artifact_file() {
 	zxfer_create_runtime_artifact_file "$2"
 }
 
+# Purpose: Normalize redirection-open exit statuses across POSIX /bin/sh shells.
+# Usage: zxfer_normalize_redirection_write_status STATUS; returns 1 for 1 or 2,
+# otherwise returns STATUS unchanged.
+zxfer_normalize_redirection_write_status() {
+	case "$1" in
+	1 | 2)
+		# dash reports redirection-open failures as status 2 while other
+		# supported /bin/sh implementations collapse the same failure to 1.
+		return 1
+		;;
+	esac
+
+	return "$1"
+}
+
 # Purpose: Replace a runtime artifact file's contents with a payload.
 # Usage: zxfer_write_runtime_artifact_file PATH PAYLOAD; silent, returning 1
 # when PATH cannot be opened and any other writer status unchanged.
@@ -825,16 +840,27 @@ zxfer_write_runtime_artifact_file() {
 	# instead of exiting the shell; the brace group silences its message.
 	# >| overwrites even when a signal trap inherits the allocator's set -C.
 	{ printf '%s' "$2" >|"$1"; } 2>/dev/null || l_runtime_write_status=$?
+	zxfer_normalize_redirection_write_status "$l_runtime_write_status"
+}
 
-	case "$l_runtime_write_status" in
-	1 | 2)
-		# dash reports redirection-open failures as status 2 while other
-		# supported /bin/sh implementations collapse the same failure to 1.
-		return 1
-		;;
-	esac
-
-	return "$l_runtime_write_status"
+# Purpose: Replace a runtime artifact file with one line per argument.
+# Usage: zxfer_write_runtime_artifact_lines PATH [LINE...]; silent, returning 1
+# when PATH cannot be opened and any other writer status unchanged.
+zxfer_write_runtime_artifact_lines() {
+	l_runtime_lines_path=${1:-}
+	[ -n "$l_runtime_lines_path" ] || return 1
+	shift
+	if [ "$#" -eq 0 ]; then
+		# Delegate empty truncation to zxfer_write_runtime_artifact_file, which uses
+		# regular builtin printf rather than special builtin ':' (whose failed
+		# redirections abort non-interactive POSIX /bin/sh shells).
+		zxfer_write_runtime_artifact_file "$l_runtime_lines_path" ""
+		return "$?"
+	fi
+	l_runtime_lines_status=0
+	{ printf '%s\n' "$@" >|"$l_runtime_lines_path"; } 2>/dev/null ||
+		l_runtime_lines_status=$?
+	zxfer_normalize_redirection_write_status "$l_runtime_lines_status"
 }
 
 # Purpose: Read a runtime artifact file into the current shell, trailing

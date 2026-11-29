@@ -66,12 +66,14 @@ test_prepare_zfs_mode_roots_validates_the_source_and_destination_operands() {
 tank/src///||backup/target//||0|0|roots=tank/src|backup/target|1
 tank/src||backup/target||0|0|roots=tank/src|backup/target|0
 tank/app.v1||backup/target||0|0|roots=tank/app.v1|backup/target|0
+tank/my [src]||backup/target||0|0|roots=tank/my [src]|backup/target|0
 /tank/src||backup/target||0|2|Source and destination must not begin with "/". Note the example.
 tank/src||/backup/target||0|2|Source and destination must not begin with "/". Note the example.
 |tank/src\ntank/other|backup/target||0|2|Source and destination must not contain control characters.
 tank/src\n/tank/other||backup/target||0|2|Source and destination must not contain control characters.
 tank/src||backup/target\nbackup/other||0|2|Source and destination must not contain control characters.
 tank/src||backup/tar\tget||0|2|Source and destination must not contain control characters.
+tank/src||backup/tar\033get||0|2|Source and destination must not contain control characters.
 tank/src@snap1||backup/target||0|1|Snapshots are not allowed as a source.
 tank/src||backup/target|svc:/network/nfs/server|0|1|When using -c, -m needs to be specified as well.
 tank/src||backup/target|svc:/network/nfs/server|1|2|The -c service-management option requires Solaris/illumos SMF (svcadm).
@@ -899,6 +901,44 @@ tank/src/b"
 		"ERR|src=tank/src/a|dst=backup/src/a|stage=divergence reconciliation" "$l_case3_out"
 	assertEquals "Row 1's lazy batch should have issued exactly one zfs get creation." \
 		1 "$(grep -c '^get ' "$l_zfs_log")"
+}
+
+test_grandfather_verbose_and_unsupported_scan_after_newsnap() {
+	l_gf_out=$(
+		g_option_v_verbose=1
+		g_option_g_grandfather_protection=7
+		g_option_d_delete_destination_snapshots=0
+		g_recursive_source_list=""
+		g_recursive_destination_extra_dataset_list=""
+		zxfer_perform_grandfather_protection_checks
+	)
+	assertEquals "Empty -g preflight under -v still confirms Grandfather check passed." \
+		"Grandfather check passed." "$l_gf_out"
+
+	l_order_out=$(
+		(
+			g_option_m_migrate=0
+			g_option_s_make_snapshot=1
+			g_option_n_dryrun=0
+			g_option_U_skip_unsupported_properties=1
+			g_option_P_transfer_property=1
+			g_zxfer_new_snapshot_taken=0
+			zxfer_prepare_zfs_mode_roots() { g_initial_source="tank/src"; }
+			zxfer_check_backup_storage_dir_if_needed() { :; }
+			zxfer_initialize_replication_context() { printf 'init_context\n'; }
+			zxfer_maybe_capture_preflight_snapshot() { printf 'preflight_snap\n'; }
+			zxfer_prepare_migration_services() { printf 'migration_prep\n'; }
+			zxfer_calculate_unsupported_properties() { printf 'unsupported_scan\n'; }
+			zxfer_copy_filesystems() { printf 'copy_filesystems\n'; }
+			zxfer_run_zfs_mode
+		)
+	)
+	assertEquals "-U scan runs after -s/-m snapshot capture and before zxfer_copy_filesystems." \
+		"init_context
+preflight_snap
+migration_prep
+unsupported_scan
+copy_filesystems" "$l_order_out"
 }
 
 # shellcheck source=tests/shunit2/shunit2

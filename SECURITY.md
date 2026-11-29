@@ -116,23 +116,23 @@ mirror, so routine logs and wrappers do not capture raw command lines. If an
 operator explicitly wants verbatim command text during local debugging, they
 can set `ZXFER_UNSAFE_FAILURE_REPORT_COMMANDS=1`; doing so is unsafe because
 wrapper arguments, hook strings, or other command-line fragments may then be
-written to `stderr` and `ZXFER_ERROR_LOG`. Raw ASCII control bytes in
-structured failure-report values are escaped before output so terminal and
-pager control sequences cannot execute from report fields. The `-v`/`-V`
-property lines (the `Property set list`/`Property inherit list` lines, the
+written to `stderr` and `ZXFER_ERROR_LOG`. Raw ASCII control bytes (C0 and DEL) and C1 control characters (`0x80`-`0x9F`
+raw or UTF-8 `C2 80`-`C2 9F`) in structured failure-report values are escaped
+before output (preserving valid non-C1 UTF-8) so terminal and pager control
+sequences cannot execute from report fields. The `-v`/`-V` property lines (the
+`Property set list`/`Property inherit list` lines, the
 `zxfer_transfer_properties` list dumps, and the rendered `zfs set` or
-`zfs inherit` line, locally and over `-T`) escape property values the same way,
-and verbose output is printed with `printf`, so no shell's `echo` can turn an
-escaped `\033` or `\c` back into a control byte. Two gaps remain (see
-[KNOWN_ISSUES.md](./KNOWN_ISSUES.md)): C1 control characters (bytes
-0x80-0x9F, raw or UTF-8 encoded) pass through this escaping, and the `-U`
-unsupported-property warning prints its value raw.
+`zfs inherit` line, locally and over `-T`) and `-U` unsupported-property
+warnings escape property values the same way, and verbose output is printed
+with `printf`, so no shell's `echo` can turn an escaped `\033` or `\c` back
+into a control byte.
 
 `ZXFER_ERROR_LOG` mirroring checks the path before every append: the path is
-absolute with no symlinked component (except a root-owned link directly
-under `/`, such as macOS `/tmp`), the parent is owned by root or the
-effective user and not writable by others unless it is sticky, and the log is
-a regular 0600 file with a single link, owned by root or the effective user.
+absolute without `.` or `..` components or symlinked components (including
+terminal top-level symlinks, while allowing a traversed root-owned link directly
+under `/` such as macOS `/tmp`), the parent is owned by root or the effective
+user and not writable by others unless it is sticky, and the log is a regular
+0600 file with a single link, owned by root or the effective user.
 The single-link rule refuses a root-owned 0600 file that another user
 hard-linked into a shared parent. A missing log is created under umask 077
 with noclobber, so zxfer never truncates or replaces an existing file, and is

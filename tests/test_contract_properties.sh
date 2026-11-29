@@ -1068,6 +1068,97 @@ MUTATE set dedup=on $l_dst/child2" "$(blackbox_properties_mutations)"
 		"$(grep '^get -Hpo property,value,source [^ ]* ' "$ZFS_LOG" | grep -v ' all ')"
 }
 
+# On a no-op recursive pass (nothing to send), -U still scans the full source
+# dataset inventory so a volume child with unsupported dedup is probed and
+# skipped while filesystems receive dedup=on.
+test_skip_unsupported_scans_volume_with_no_snapshots_to_send() {
+	planning_setup_env
+	planning_clone_state "$FIXTURE_DIR/noop" unsupported_noop_volume
+	l_rows=$(planning_property_default_rows)
+	l_src_fs=$(printf '%s\ndedup\ton\tlocal' "$l_rows")
+	l_dst_fs=$(printf '%s\ndedup\toff\tlocal' "$l_rows")
+	planning_add_property_fixtures_for_rows "$l_src_fs" "$l_src_fs" "$l_dst_fs" "$l_dst_fs"
+	l_volume=$(printf '%s\t%s\t%s\n' type volume - volsize 1073741824 local compression lz4 local)
+	blackbox_properties_use_rows src "$ZXFER_MOCKBIN_SOURCE_ROOT/child1" \
+		"$(printf '%s\ndedup\ton\tlocal' "$l_volume")"
+	blackbox_properties_use_rows dst "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1" "$l_volume"
+	printf '%s\tfilesystem\n%s\tvolume\n%s\tfilesystem\n' "$ZXFER_MOCKBIN_SOURCE_ROOT" \
+		"$ZXFER_MOCKBIN_SOURCE_ROOT/child1" "$ZXFER_MOCKBIN_SOURCE_ROOT/child2" \
+		>"$STATE_DIR/src_types.list" || fail "Unable to write the source types."
+	printf 'volume\n' >"$STATE_DIR/type_volume.list" || fail "Unable to write the volume type."
+	for l_names in src_fs:"$l_src_fs" dst_fs:"$l_dst_fs" src_volume:"$(printf '%s\ndedup' "$l_volume")" \
+		dst_volume:"$l_volume"; do
+		printf '%s\n' "${l_names#*:}" | cut -f1 >"$STATE_DIR/names_${l_names%%:*}.list" ||
+			fail "Unable to write the ${l_names%%:*} property names."
+	done
+	printf "bad property list: invalid property 'dedup'\n" >"$STATE_DIR/dedup_unknown.list" ||
+		fail "Unable to write the dedup answer."
+	l_src=$ZXFER_MOCKBIN_SOURCE_ROOT
+	l_dst=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
+	blackbox_prepend_manifest_rule \
+		"get -Hpo name,value type $l_src*	src_types.list	0" \
+		"get -Hpo property all $l_src	names_src_fs.list	0" \
+		"get -Hpo property all $l_src/child1	names_src_volume.list	0" \
+		"get -Hpo value type $l_dst/child1	type_volume.list	0" \
+		"get -Hpo property all $l_dst	names_dst_fs.list	0" \
+		"get -Hpo property all $l_dst/child1	names_dst_volume.list	0" \
+		"get -Hpo property,value,source dedup $l_dst/child1	dedup_unknown.list	1"
+
+	planning_run_property_pass -U -P
+	assertEquals "dedup is set on the filesystems only" \
+		"MUTATE set dedup=on $l_dst
+MUTATE set dedup=on $l_dst/child2" "$(blackbox_properties_mutations)"
+	assertEquals "dedup is probed on the no-send destination volume" \
+		"get -Hpo property,value,source dedup $l_dst/child1" \
+		"$(grep '^get -Hpo property,value,source [^ ]* ' "$ZFS_LOG" | grep -v ' all ')"
+}
+
+# With -R -d -U -P when source child1 is a volume with zero snapshots (and
+# extra snapshots on the destination child1), -U still scans child1 from the
+# source dataset / -d extra dataset list, probes dedup on destination child1,
+# and skips setting dedup=on on the volume.
+test_skip_unsupported_scans_extra_delete_volume_under_R_d_U_P() {
+	planning_setup_env
+	planning_clone_state "$FIXTURE_DIR/noop" unsupported_RdUP_volume
+	l_dst=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
+	l_src=$ZXFER_MOCKBIN_SOURCE_ROOT
+	printf '%s@extra\t999\n' "$l_dst/child1" >>"$STATE_DIR/dest_snaps.list" ||
+		fail "Unable to append destination extra snapshot."
+	l_rows=$(planning_property_default_rows)
+	l_src_fs=$(printf '%s\ndedup\ton\tlocal' "$l_rows")
+	l_dst_fs=$(printf '%s\ndedup\toff\tlocal' "$l_rows")
+	planning_add_property_fixtures_for_rows "$l_src_fs" "$l_src_fs" "$l_dst_fs" "$l_dst_fs"
+	l_volume=$(printf '%s\t%s\t%s\n' type volume - volsize 1073741824 local compression lz4 local)
+	blackbox_properties_use_rows src "$l_src/child1" "$(printf '%s\ndedup\ton\tlocal' "$l_volume")"
+	blackbox_properties_use_rows dst "$l_dst/child1" "$l_volume"
+	printf '%s\tfilesystem\n%s\tvolume\n%s\tfilesystem\n' "$l_src" "$l_src/child1" "$l_src/child2" \
+		>"$STATE_DIR/src_types.list" || fail "Unable to write source types."
+	printf 'volume\n' >"$STATE_DIR/type_volume.list" || fail "Unable to write volume type."
+	for l_names in src_fs:"$l_src_fs" dst_fs:"$l_dst_fs" src_volume:"$(printf '%s\ndedup' "$l_volume")" \
+		dst_volume:"$l_volume"; do
+		printf '%s\n' "${l_names#*:}" | cut -f1 >"$STATE_DIR/names_${l_names%%:*}.list" ||
+			fail "Unable to write property names."
+	done
+	printf "bad property list: invalid property 'dedup'\n" >"$STATE_DIR/dedup_unknown.list" ||
+		fail "Unable to write dedup answer."
+	blackbox_prepend_manifest_rule \
+		"get -Hpo name,value type $l_src*	src_types.list	0" \
+		"get -Hpo property all $l_src	names_src_fs.list	0" \
+		"get -Hpo property all $l_src/child1	names_src_volume.list	0" \
+		"get -Hpo value type $l_dst/child1	type_volume.list	0" \
+		"get -Hpo property all $l_dst	names_dst_fs.list	0" \
+		"get -Hpo property all $l_dst/child1	names_dst_volume.list	0" \
+		"get -Hpo property,value,source dedup $l_dst/child1	dedup_unknown.list	1"
+
+	planning_run_property_pass -d -U -P
+	assertEquals "dedup is set only on filesystems, not on the -d extra volume" \
+		"MUTATE set dedup=on $l_dst
+MUTATE set dedup=on $l_dst/child2" "$(blackbox_properties_mutations)"
+	assertEquals "dedup is probed once on the destination volume" \
+		"get -Hpo property,value,source dedup $l_dst/child1" \
+		"$(grep '^get -Hpo property,value,source [^ ]* ' "$ZFS_LOG" | grep -v ' all ')"
+}
+
 # zxfer reads the destination's platform from uname (on the local host
 # here). On FreeBSD, aclmode is one of the properties zxfer never sets; on
 # another platform it is set like any differing local property.

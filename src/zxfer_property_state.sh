@@ -100,15 +100,10 @@ zxfer_reset_property_iteration_caches() {
 	g_zxfer_property_row_payload_result=""
 	g_zxfer_property_row_count=0
 	g_zxfer_source_property_table=""
-	g_zxfer_destination_property_table=""
 	g_zxfer_source_property_tree_prefetch_root=""
 	g_zxfer_source_property_tree_prefetch_state=0
 	g_zxfer_destination_property_tree_prefetch_root=""
-	g_zxfer_destination_property_tree_prefetch_state=0
-	g_zxfer_property_batch_plan_state=0
-	g_zxfer_property_batch_plan_index=""
-	g_zxfer_property_batch_plan_context=""
-	g_zxfer_property_batch_plan_file_result=""
+	zxfer_reset_destination_property_iteration_cache
 }
 
 # Purpose: Reset all property read scratch, row store handles, and iteration
@@ -444,10 +439,12 @@ zxfer_decode_property_value() {
 # g_zxfer_property_display_list_result.
 zxfer_decode_serialized_property_list_for_display() {
 	g_zxfer_property_display_list_result=""
-	l_display_rest=$1,
-	while [ -n "$l_display_rest" ]; do
-		l_display_item=${l_display_rest%%,*}
-		l_display_rest=${l_display_rest#*,}
+	[ -n "$1" ] || return 0
+	zxfer_split_begin ,
+	# shellcheck disable=SC2086 # Comma-separated encoded list; noglob active.
+	set -- $1
+	zxfer_split_end
+	for l_display_item in "$@"; do
 		[ -n "$l_display_item" ] || continue
 		# Values are encoded, so an item holds at most two "=": the value
 		# sits between the name and an optional source.
@@ -633,23 +630,19 @@ zxfer_invalidate_destination_property_mutation_cache() {
 	if [ "${2:-subtree}" != exact ]; then
 		case $l_invalidate_index in
 		*"$ZXFER_TAB$1/"*)
-			# The dataset travels through the environment: awk -v would
-			# reinterpret backslash escapes in hostile dataset names.
-			# shellcheck disable=SC2016
-			g_zxfer_destination_property_table=$(
-				ZXFER_AWK_STRIP_DATASET=$1 "${g_cmd_awk:-awk}" -F "$ZXFER_TAB" '
-BEGIN {
-	dataset = ENVIRON["ZXFER_AWK_STRIP_DATASET"]
-	prefix = dataset "/"
-}
-$0 == "" || $2 == dataset || substr($2, 1, length(prefix)) == prefix { next }
-{ print }
-' <<EOF
-$l_invalidate_index
-EOF
-			) || g_zxfer_destination_property_table=""
-			[ -z "$g_zxfer_destination_property_table" ] ||
-				g_zxfer_destination_property_table=$ZXFER_LF$g_zxfer_destination_property_table$ZXFER_LF
+			l_invalidate_dataset=$1
+			l_invalidate_kept=""
+			zxfer_split_begin "$ZXFER_LF"
+			# shellcheck disable=SC2086 # Tab-indexed lines; noglob active.
+			set -- $l_invalidate_index
+			zxfer_split_end
+			for l_invalidate_entry in "$@"; do
+				case $l_invalidate_entry in
+				"" | *"$ZXFER_TAB$l_invalidate_dataset" | *"$ZXFER_TAB$l_invalidate_dataset/"*) continue ;;
+				esac
+				l_invalidate_kept=$l_invalidate_kept$ZXFER_LF$l_invalidate_entry
+			done
+			g_zxfer_destination_property_table=${l_invalidate_kept:+$l_invalidate_kept$ZXFER_LF}
 			return 0
 			;;
 		esac
@@ -707,6 +700,24 @@ zxfer_read_one_property() {
 	return 1
 }
 
+# Purpose: Update one endpoint's recursive property-prefetch state.
+# Usage: zxfer_set_property_tree_prefetch_state source|destination STATE
+zxfer_set_property_tree_prefetch_state() {
+	case $1 in
+	source) g_zxfer_source_property_tree_prefetch_state=$2 ;;
+	destination) g_zxfer_destination_property_tree_prefetch_state=$2 ;;
+	esac
+}
+
+# Purpose: Increment one endpoint's normalized property-read counter.
+# Usage: zxfer_count_normalized_property_read source|destination
+zxfer_count_normalized_property_read() {
+	case $1 in
+	source) g_zxfer_profile_normalized_property_reads_source=$((g_zxfer_profile_normalized_property_reads_source + 1)) ;;
+	destination) g_zxfer_profile_normalized_property_reads_destination=$((g_zxfer_profile_normalized_property_reads_destination + 1)) ;;
+	esac
+}
+
 # Purpose: Read one side's whole recursive property tree with three
 # `zfs get -r` calls (machine and human views, then the skeleton) and load
 # each wanted dataset whose records are all known into that side's table:
@@ -740,37 +751,32 @@ zxfer_prefetch_recursive_normalized_properties() {
 	esac
 
 	# Mark the side failed first; only a complete publish flips it to done.
-	case $l_prefetch_side in
-	source) g_zxfer_source_property_tree_prefetch_state=2 ;;
-	destination) g_zxfer_destination_property_tree_prefetch_state=2 ;;
-	esac
+	zxfer_set_property_tree_prefetch_state "$l_prefetch_side" 2
 	[ -n "$l_prefetch_root" ] || return 1
 	case $l_prefetch_datasets in
-	*[![:space:]]*) ;;
+	*[!" $ZXFER_TAB$ZXFER_CR$ZXFER_LF"]*) ;;
 	*) return 1 ;;
 	esac
 
 	zxfer_prepare_property_read_files || return "$?"
 	# The dataset lists hold one dataset per line.
-	printf '%s\n' "$l_prefetch_datasets" >"$g_zxfer_property_read_workspace.wanted" || return 1
+	zxfer_write_runtime_artifact_lines "$g_zxfer_property_read_workspace.wanted" "$l_prefetch_datasets" ||
+		return 1
 
-	case $l_prefetch_side in
-	source) g_zxfer_profile_normalized_property_reads_source=$((g_zxfer_profile_normalized_property_reads_source + 1)) ;;
-	destination) g_zxfer_profile_normalized_property_reads_destination=$((g_zxfer_profile_normalized_property_reads_destination + 1)) ;;
-	esac
+	zxfer_count_normalized_property_read "$l_prefetch_side"
 	# -t keeps snapshots, whose rows the filter would drop anyway, out of the
 	# recursive listing. The skeleton comes last, so a dataset destroyed
 	# before it is not listed and no value can pass for its records.
 	l_prefetch_status=0
 	zxfer_run_zfs_cmd_for_role "$l_prefetch_side" get -r -t filesystem,volume \
 		-Hpo name,property,value,source all "$l_prefetch_root" \
-		>"$g_zxfer_property_read_workspace.machine" 2>/dev/null </dev/null &&
+		>|"$g_zxfer_property_read_workspace.machine" 2>/dev/null </dev/null &&
 		zxfer_run_zfs_cmd_for_role "$l_prefetch_side" get -r -t filesystem,volume \
 			-Ho name,property,value,source all "$l_prefetch_root" \
-			>"$g_zxfer_property_read_workspace.human" 2>/dev/null </dev/null &&
+			>|"$g_zxfer_property_read_workspace.human" 2>/dev/null </dev/null &&
 		zxfer_run_zfs_cmd_for_role "$l_prefetch_side" get -r -t filesystem,volume \
 			-Ho name,property all "$l_prefetch_root" \
-			>"$g_zxfer_property_read_workspace" 2>/dev/null </dev/null &&
+			>|"$g_zxfer_property_read_workspace" 2>/dev/null </dev/null &&
 		l_prefetch_index=$(zxfer_parse_property_views store "$g_zxfer_property_read_workspace.wanted" \
 			"$g_zxfer_property_read_workspace" "$g_zxfer_property_read_workspace.machine" \
 			"$g_zxfer_property_read_workspace.human") ||
@@ -789,10 +795,7 @@ zxfer_prefetch_recursive_normalized_properties() {
 		g_zxfer_property_row_count=${l_prefetch_last#p}
 		zxfer_property_table_prepend "$l_prefetch_side" "$ZXFER_LF$l_prefetch_index"
 	fi
-	case $l_prefetch_side in
-	source) g_zxfer_source_property_tree_prefetch_state=1 ;;
-	destination) g_zxfer_destination_property_tree_prefetch_state=1 ;;
-	esac
+	zxfer_set_property_tree_prefetch_state "$l_prefetch_side" 1
 }
 
 # Purpose: Read one dataset's properties live: the machine (-p) and human
@@ -809,13 +812,13 @@ zxfer_read_live_dataset_properties() {
 	l_live_status=0
 	zxfer_run_zfs_cmd_capturing_stderr "$l_live_side" "$g_zxfer_property_read_workspace.error" \
 		get -Hpo property,value,source all "$l_live_dataset" \
-		>"$g_zxfer_property_read_workspace.machine" </dev/null &&
+		>|"$g_zxfer_property_read_workspace.machine" </dev/null &&
 		zxfer_run_zfs_cmd_capturing_stderr "$l_live_side" "$g_zxfer_property_read_workspace.error" \
 			get -Ho property,value,source all "$l_live_dataset" \
-			>"$g_zxfer_property_read_workspace.human" </dev/null &&
+			>|"$g_zxfer_property_read_workspace.human" </dev/null &&
 		zxfer_run_zfs_cmd_capturing_stderr "$l_live_side" "$g_zxfer_property_read_workspace.error" \
 			get -Ho property all "$l_live_dataset" \
-			>"$g_zxfer_property_read_workspace" </dev/null ||
+			>|"$g_zxfer_property_read_workspace" </dev/null ||
 		l_live_status=$?
 	if [ "$l_live_status" -ne 0 ]; then
 		zxfer_read_runtime_artifact_file_trimmed "$g_zxfer_property_read_workspace.error" || :
@@ -838,10 +841,11 @@ zxfer_read_live_dataset_properties() {
 	fi
 	zxfer_echoV "Reading properties [$l_live_reread] of [$l_live_dataset] one at a time: their zfs get records are ambiguous."
 	g_zxfer_normalized_dataset_properties=""
-	l_live_rest=$l_live_payload,
-	while [ -n "$l_live_rest" ]; do
-		l_live_item=${l_live_rest%%,*}
-		l_live_rest=${l_live_rest#*,}
+	zxfer_split_begin ,
+	# shellcheck disable=SC2086 # Comma-separated normalized items; noglob active.
+	set -- $l_live_payload
+	zxfer_split_end
+	for l_live_item in "$@"; do
 		case $l_live_item in
 		*=* | "") ;;
 		*)
@@ -903,10 +907,7 @@ zxfer_load_normalized_dataset_properties() {
 		g_zxfer_normalized_dataset_properties_cache_hit=1
 		return 0
 	fi
-	case $l_load_side in
-	source) g_zxfer_profile_normalized_property_reads_source=$((g_zxfer_profile_normalized_property_reads_source + 1)) ;;
-	destination) g_zxfer_profile_normalized_property_reads_destination=$((g_zxfer_profile_normalized_property_reads_destination + 1)) ;;
-	esac
+	zxfer_count_normalized_property_read "$l_load_side"
 	zxfer_read_live_dataset_properties "$l_load_dataset" "$l_load_side" || return "$?"
 
 	[ -n "$g_zxfer_normalized_dataset_properties" ] || return 0

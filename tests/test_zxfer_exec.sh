@@ -377,5 +377,26 @@ test_spawn_background_shell_preserves_preexisting_monitor_mode() {
 		"from_off=off from_on=on" "$l_out"
 }
 
+test_spawn_background_shell_overwrites_preexisting_logs_under_noclobber() {
+	zxfer_test_send_job_fixture_setup
+	l_stdout_file="$TEST_TMPDIR/spawn_noclobber.stdout"
+	l_stderr_file="$TEST_TMPDIR/spawn_noclobber.stderr"
+	printf 'stale\n' >"$l_stdout_file"
+	printf 'stale\n' >"$l_stderr_file"
+
+	l_err=$(
+		(
+			set -C
+			zxfer_spawn_background_shell 'printf out; printf err >&2' \
+				"$l_stdout_file" "$l_stderr_file" || exit 9
+			wait "$g_last_background_pid" 2>/dev/null || :
+		) 2>&1
+	)
+	assertEquals "Background spawn must overwrite pre-allocated stdout/stderr files under set -C." 0 "$?"
+	assertEquals "No noclobber error reaches caller stderr." "" "$l_err"
+	assertEquals "out" "$(cat "$l_stdout_file")"
+	assertEquals "err" "$(cat "$l_stderr_file")"
+}
+
 # shellcheck source=tests/shunit2/shunit2
 . "$SHUNIT2_BIN"

@@ -163,42 +163,54 @@ unsafe_last=<'zfs' 'get'>" "$output"
 
 test_report_escape_preserves_each_newline_and_returns_awk_status() {
 	l_ctrl=$(printf '\001')
-	assertEquals 'one\ntwo\n\n\n' \
-		"$(zxfer_escape_report_value "one${ZXFER_LF}two${ZXFER_LF}${ZXFER_LF}${ZXFER_LF}")"
-	assertEquals '\n\n' "$(zxfer_escape_report_value "$ZXFER_LF$ZXFER_LF")"
+	zxfer_escape_report_value_into_result "one${ZXFER_LF}two${ZXFER_LF}${ZXFER_LF}${ZXFER_LF}"
+	assertEquals 'one\ntwo\n\n\n' "$g_zxfer_escaped_report_value_result"
+	zxfer_escape_report_value_into_result "$ZXFER_LF$ZXFER_LF"
+	assertEquals '\n\n' "$g_zxfer_escaped_report_value_result"
 	(
 		g_cmd_awk=false
-		zxfer_escape_report_value "$l_ctrl"
+		zxfer_escape_report_value_into_result "$l_ctrl"
 	)
 	assertEquals "A failed escape must return the awk status." 1 "$?"
 }
 
 test_quote_token_for_report_escapes_multibyte_trail_quotes_and_preserves_lc_all() {
+	l_byte_a1=$(printf '\241')
 	l_byte_81=$(printf '\201')
+	l_byte_9b=$(printf '\233')
+	l_utf8_csi=$(printf '\302\233')
+	l_utf8_euro=$(printf '\342\202\254')
 	l_byte_01=$(printf '\001')
-	l_lead_quote="${l_byte_81}'c"
-	l_ctrl_lead_quote="${l_byte_01}${l_byte_81}'c"
-	l_lead_backslash="${l_byte_81}\\c"
-	l_expected_quote="'${l_byte_81}'\"'\"'c'"
-	l_expected_ctrl_quote="'\\x01${l_byte_81}'\"'\"'c'"
-	l_expected_backslash="'${l_byte_81}\\\\c'"
+	l_lead_quote="${l_byte_a1}'c"
+	l_ctrl_lead_quote="${l_byte_01}${l_byte_a1}'c"
+	l_lead_backslash="${l_byte_a1}\\c"
+	l_expected_quote="'${l_byte_a1}'\"'\"'c'"
+	l_expected_ctrl_quote="'\\x01${l_byte_a1}'\"'\"'c'"
+	l_expected_backslash="'${l_byte_a1}\\\\c'"
 
 	l_lc_output=$(
 		LC_ALL=POSIX
-		l_q1=$(zxfer_quote_token_for_report "$l_lead_quote")
-		l_q2=$(zxfer_quote_token_for_report "$l_ctrl_lead_quote")
-		l_q3=$(zxfer_quote_token_for_report "$l_lead_backslash")
-		printf 'set=%s\nq1=%s\nq2=%s\nq3=%s\n' "${LC_ALL-unset}" "$l_q1" "$l_q2" "$l_q3"
+		zxfer_quote_report_token_into_result "$l_lead_quote"
+		l_q1=$g_zxfer_quoted_report_token_result
+		zxfer_quote_report_token_into_result "$l_ctrl_lead_quote"
+		l_q2=$g_zxfer_quoted_report_token_result
+		zxfer_quote_report_token_into_result "$l_lead_backslash"
+		l_q3=$g_zxfer_quoted_report_token_result
+		zxfer_escape_report_value_into_result "${l_byte_81}|${l_byte_9b}|${l_utf8_csi}|${l_utf8_euro}"
+		l_c1=$g_zxfer_escaped_report_value_result
+		printf 'set=%s\nq1=%s\nq2=%s\nq3=%s\nc1=%s\n' "${LC_ALL-unset}" "$l_q1" "$l_q2" "$l_q3" "$l_c1"
 		unset LC_ALL
-		l_q4=$(zxfer_quote_token_for_report "it's")
+		zxfer_quote_report_token_into_result "it's"
+		l_q4=$g_zxfer_quoted_report_token_result
 		printf 'unset=%s\nq4=%s\n' "${LC_ALL-unset}" "$l_q4"
 	)
 
-	assertEquals "Report quoting must byte-escape 0x27 and 0x5C after high bytes and preserve LC_ALL state." \
+	assertEquals "Report quoting must byte-escape 0x27, 0x5C, raw C1 and UTF-8 C1 while keeping valid UTF-8 and LC_ALL state." \
 		"set=POSIX
 q1=$l_expected_quote
 q2=$l_expected_ctrl_quote
 q3=$l_expected_backslash
+c1=\x81|\x9B|\xC2\x9B|${l_utf8_euro}
 unset=unset
 q4='it'\"'\"'s'" "$l_lc_output"
 }
@@ -267,7 +279,7 @@ test_throw_helpers_exit_with_the_requested_status_and_keep_an_earlier_class() {
 	stderr_file="$TEST_TMPDIR/throw.stderr"
 
 	capture_case() {
-		zxfer_set_failure_class dependency
+		g_zxfer_failure_class=dependency
 		trap "printf \"class=%s message=%s\n\" \"\$g_zxfer_failure_class\" \"\$g_zxfer_failure_message\" >&2" EXIT
 		zxfer_throw_error "missing tool" 3
 	}
@@ -350,14 +362,19 @@ test_zxfer_report_quoting_skips_awk_and_sed_for_plain_tokens() {
 				printf '%s\n' sed >>"$helper_log"
 				command sed "$@"
 			}
-			printf 'escape=<%s>\n' "$(zxfer_escape_report_value 'tank/src@snap 1')"
-			printf 'quote=<%s>\n' "$(zxfer_quote_token_for_report 'tank/src@snap')"
+			zxfer_escape_report_value_into_result 'tank/src@snap 1'
+			printf 'escape=<%s>\n' "$g_zxfer_escaped_report_value_result"
+			zxfer_quote_report_token_into_result 'tank/src@snap'
+			printf 'quote=<%s>\n' "$g_zxfer_quoted_report_token_result"
 			zxfer_quote_command_argv_into_result zfs list 'a b'
 			printf 'argv=<%s>\n' "$g_zxfer_quoted_command_argv_result"
-			printf 'fast_bs=<%s>\n' "$(zxfer_escape_report_value 'back\slash')"
+			zxfer_escape_report_value_into_result 'back\slash'
+			printf 'fast_bs=<%s>\n' "$g_zxfer_escaped_report_value_result"
 			printf 'plain_helpers=<%s>\n' "$(cat "$helper_log" 2>/dev/null)"
-			printf 'slow_quote=<%s>\n' "$(zxfer_quote_token_for_report "$quote_input")"
-			printf 'slow_escape=<%s>\n' "$(zxfer_escape_report_value "$ctrl_input")"
+			zxfer_quote_report_token_into_result "$quote_input"
+			printf 'slow_quote=<%s>\n' "$g_zxfer_quoted_report_token_result"
+			zxfer_escape_report_value_into_result "$ctrl_input"
+			printf 'slow_escape=<%s>\n' "$g_zxfer_escaped_report_value_result"
 		)
 	)
 
@@ -543,8 +560,10 @@ test_zxfer_report_quoting_takes_the_slow_path_without_print_class_support() {
 				printf '%s\n' sed >>"$helper_log"
 				command sed "$@"
 			}
-			printf 'escape=<%s>\n' "$(zxfer_escape_report_value 'tank/src')"
-			printf 'quote=<%s>\n' "$(zxfer_quote_token_for_report 'tank/src')"
+			zxfer_escape_report_value_into_result 'tank/src'
+			printf 'escape=<%s>\n' "$g_zxfer_escaped_report_value_result"
+			zxfer_quote_report_token_into_result 'tank/src'
+			printf 'quote=<%s>\n' "$g_zxfer_quoted_report_token_result"
 			zxfer_quote_command_argv_into_result zfs 'a b'
 			printf 'argv=<%s>\n' "$g_zxfer_quoted_command_argv_result"
 		)
@@ -577,7 +596,8 @@ test_zxfer_report_quoting_renders_invalid_multibyte_bytes_under_utf8() {
 	quote_output=$(
 		LC_ALL=$utf8_locale
 		export LC_ALL
-		zxfer_quote_token_for_report "$slow_token" 2>"$stderr_log"
+		zxfer_quote_report_token_into_result "$slow_token" 2>"$stderr_log"
+		printf '%s\n' "$g_zxfer_quoted_report_token_result"
 	)
 	quote_stderr=$(cat "$stderr_log")
 	argv_output=$(
@@ -590,7 +610,8 @@ test_zxfer_report_quoting_renders_invalid_multibyte_bytes_under_utf8() {
 	fast_output=$(
 		LC_ALL=$utf8_locale
 		export LC_ALL
-		zxfer_quote_token_for_report "$fast_token" 2>"$stderr_log"
+		zxfer_quote_report_token_into_result "$fast_token" 2>"$stderr_log"
+		printf '%s\n' "$g_zxfer_quoted_report_token_result"
 	)
 	fast_stderr=$(cat "$stderr_log")
 	mb_awk_log="$TEST_TMPDIR/report-quoting-utf8-mb-awk.log"
@@ -698,13 +719,30 @@ UNAME
 				}
 				zxfer_beep 1
 			)
+			(
+				uname() {
+					printf 'unexpected-uname\n' >&2
+					return 1
+				}
+				g_zxfer_local_os=FreeBSD
+				zxfer_beep 0
+			)
+			(
+				uname() {
+					printf 'unexpected-uname\n' >&2
+					return 1
+				}
+				g_zxfer_local_os=SunOS
+				zxfer_beep 1
+			)
 		) 2>&1
 	)
 
-	assertEquals "A non-FreeBSD host, missing speaker tools and a missing /dev/speaker should each skip with a -V note." \
+	assertEquals "A non-FreeBSD host, missing speaker tools, missing /dev/speaker, and cached-OS skips behave as documented; -b exits 0 silently." \
 		"Beep requested but unsupported on Linux; skipping.
 Beep requested but speaker tools are missing; skipping.
-Beep requested but /dev/speaker missing; skipping." "$output"
+Beep requested but /dev/speaker missing; skipping.
+Beep requested but unsupported on SunOS; skipping." "$output"
 }
 
 test_zxfer_report_command_rendering_quotes_each_argument_on_one_line() {
@@ -715,15 +753,18 @@ test_zxfer_report_command_rendering_quotes_each_argument_on_one_line() {
 
 	assertEquals "Quoted argv should remain one-line and shell-safe for reports." \
 		"'./zxfer' 'value with space' 'line1\\nline2' 'apost'\"'\"'rophe'" "$result"
+	zxfer_render_command_for_report_into_result "/usr/bin/ssh 'host' /sbin/zfs" "create" "-o" "compression=lz4"
 	assertEquals "Report rendering should keep a shell-ready prefix and quote the argv after it." \
 		"/usr/bin/ssh 'host' /sbin/zfs 'create' '-o' 'compression=lz4'" \
-		"$(zxfer_render_command_for_report "/usr/bin/ssh 'host' /sbin/zfs" "create" "-o" "compression=lz4")"
+		"$g_zxfer_rendered_report_command_result"
+	zxfer_render_command_for_report_into_result "/usr/bin/ssh 'host' /sbin/zfs"
 	assertEquals "Report rendering should return a prefix without argv unchanged." \
 		"/usr/bin/ssh 'host' /sbin/zfs" \
-		"$(zxfer_render_command_for_report "/usr/bin/ssh 'host' /sbin/zfs")"
+		"$g_zxfer_rendered_report_command_result"
+	zxfer_render_command_for_report_into_result "" "zfs" "list" "tank/src"
 	assertEquals "Report rendering should quote the argv when the prefix is empty." \
 		"'zfs' 'list' 'tank/src'" \
-		"$(zxfer_render_command_for_report "" "zfs" "list" "tank/src")"
+		"$g_zxfer_rendered_report_command_result"
 }
 
 # The exit status picks the class and message when none was recorded: 2 is a
@@ -1043,10 +1084,6 @@ test_error_log_parent_and_created_mode_checks_work_in_shell() {
 	parent_output=$(
 		(
 			zxfer_find_symlink_path_component() { return 1; }
-			zxfer_get_path_parent_dir() {
-				printf 'unexpected-parent-helper\n'
-				return 99
-			}
 			zxfer_validate_temp_root_candidate() {
 				printf 'parent=%s\n' "$1" >&2
 				return 0
@@ -1064,10 +1101,6 @@ parent=$physical_tmpdir" "$parent_output"
 	mode_output=$(
 		(
 			l_meta_calls=0
-			zxfer_get_path_mode_octal() {
-				printf 'unexpected-mode-helper\n' >&2
-				return 99
-			}
 			zxfer_read_path_metadata() {
 				l_meta_calls=$((l_meta_calls + 1))
 				if [ "$l_meta_calls" -eq 1 ]; then
@@ -1085,8 +1118,10 @@ parent=$physical_tmpdir" "$parent_output"
 		"$mode_output" "because its permissions could not be determined."
 	assertContains "Created-log post-chmod metadata failure should return 1." \
 		"$mode_output" "status=1"
-	assertNotContains "Created-log post-chmod verification should not call zxfer_get_path_mode_octal." \
-		"$mode_output" "unexpected-mode-helper"
+
+	dot_err=$(zxfer_validate_error_log_parent "$physical_tmpdir/../sub.log" 2>&1)
+	assertEquals "Error-log validation should refuse '.' and '..' path components." 1 "$?"
+	assertContains "$dot_err" "must not contain '.' or '..' path components"
 }
 
 # Opening a FIFO for writing blocks until someone reads it, which would hang

@@ -521,5 +521,12 @@ EOF
 		3 "$(grep -c -F "Running remote command [target: target.example]: '$l_fake_ssh'" "$l_caller_err")"
 }
 
+test_destination_probe_is_ambiguous_requires_whitespace_only_without_posix_classes() {
+	zxfer_destination_probe_is_ambiguous "permission denied"
+	assertEquals "Operational stderr without brackets must never look ambiguous." 1 "$?"
+	zxfer_destination_probe_is_ambiguous " ${ZXFER_TAB}${ZXFER_LF}"
+	assertEquals "Whitespace-only stderr still counts as ambiguous." 0 "$?"
+}
+
 # shellcheck source=tests/shunit2/shunit2
 . "$TESTS_DIR/shunit2/shunit2"

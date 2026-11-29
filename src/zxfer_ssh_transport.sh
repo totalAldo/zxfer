@@ -210,7 +210,6 @@ zxfer_parse_ssh_host_spec() {
 		g_zxfer_ssh_shell_context_error_result=$g_zxfer_literal_token_error_result
 		return 1
 	fi
-	zxfer_split_tokens_into_result "$1"
 	g_zxfer_ssh_host_spec_tokens_result=$g_zxfer_split_tokens_result
 
 	zxfer_split_begin "$ZXFER_LF"
@@ -425,14 +424,9 @@ zxfer_invoke_ssh_shell_command_for_host() {
 # 1020-byte lexical buffer.
 zxfer_build_remote_sh_c_command() {
 	l_shc_script=$1
-	l_shc_lc_all_set=${LC_ALL+1}
-	l_shc_lc_all=${LC_ALL-}
 	# In the C locale each `?` in ZXFER_SSH_SH_C_*_PATTERN matches exactly
-	# one byte, and every quote byte is escaped. Export LC_ALL so FreeBSD
-	# /bin/sh applies C even when LANG is exported; no external command runs
-	# before LC_ALL is restored.
-	LC_ALL=C
-	export LC_ALL
+	# one byte, and every quote byte is escaped.
+	zxfer_lc_all_c_begin
 	l_shc_chunked=1
 
 	case $l_shc_script in
@@ -487,11 +481,7 @@ zxfer_build_remote_sh_c_command() {
 		g_zxfer_shell_command_result=$l_shc_rendered
 	fi
 
-	if [ -n "$l_shc_lc_all_set" ]; then
-		LC_ALL=$l_shc_lc_all
-	else
-		unset LC_ALL
-	fi
+	zxfer_lc_all_c_end
 	return 0
 }
 
@@ -581,11 +571,7 @@ zxfer_zfs_command_for_role() {
 	*)
 		# illumos csh rejects any single word past its 1020-byte lexical limit;
 		# only inspect individual arguments when the full command exceeds 768 bytes.
-		l_zfs_dispatch_lc_all_set=${LC_ALL+1}
-		l_zfs_dispatch_lc_all=${LC_ALL-}
-		# Export LC_ALL so FreeBSD /bin/sh matches bytes even when LANG is exported.
-		LC_ALL=C
-		export LC_ALL
+		zxfer_lc_all_c_begin
 		case $g_zxfer_shell_command_result in
 		$ZXFER_SSH_SH_C_PLAIN_PATTERN?*)
 			for l_zfs_dispatch_arg in "$l_zfs_dispatch_zfs" "$@"; do
@@ -604,11 +590,7 @@ zxfer_zfs_command_for_role() {
 			done
 			;;
 		esac
-		if [ -n "$l_zfs_dispatch_lc_all_set" ]; then
-			LC_ALL=$l_zfs_dispatch_lc_all
-		else
-			unset LC_ALL
-		fi
+		zxfer_lc_all_c_end
 		;;
 	esac
 	[ "$l_zfs_dispatch_use_sh_c" -eq 0 ] ||
@@ -661,19 +643,9 @@ zxfer_run_zfs_cmd_capturing_stderr() {
 	shift 2
 
 	case $l_capture_role in
-	source)
-		l_capture_host=${g_option_O_origin_host:-}
-		l_capture_runner=zxfer_run_source_zfs_cmd
-		;;
-	destination)
-		l_capture_host=${g_option_T_target_host:-}
-		l_capture_runner=zxfer_run_destination_zfs_cmd
-		;;
-	local)
-		l_capture_host=""
-		l_capture_runner=zxfer_run_zfs_cmd_for_role
-		set -- local "$@"
-		;;
+	source) l_capture_host=${g_option_O_origin_host:-} ;;
+	destination) l_capture_host=${g_option_T_target_host:-} ;;
+	local) l_capture_host="" ;;
 	*)
 		printf 'zxfer: unknown zfs command role [%s].\n' "$l_capture_role" >&2
 		return 1
@@ -693,17 +665,23 @@ zxfer_run_zfs_cmd_capturing_stderr() {
 		return "$l_capture_status"
 	fi
 
+	case $l_capture_role in
+	source) set -- zxfer_run_source_zfs_cmd "$@" ;;
+	destination) set -- zxfer_run_destination_zfs_cmd "$@" ;;
+	local) set -- zxfer_run_zfs_cmd_for_role local "$@" ;;
+	esac
+
 	case $l_capture_stderr in
-	merge) "$l_capture_runner" "$@" 2>&1 ;;
+	merge) "$@" 2>&1 ;;
 	stderr-only)
 		# shellcheck disable=SC2069 # Capture stderr on stdout and discard stdout.
-		"$l_capture_runner" "$@" 2>&1 >/dev/null
+		"$@" 2>&1 >/dev/null
 		;;
 	*)
 		# Pre-open via a regular builtin so a bad path returns 1 instead of
 		# aborting FreeBSD /bin/sh on a function redirection failure.
 		printf '' >|"$l_capture_stderr" || return 1
-		"$l_capture_runner" "$@" 2>|"$l_capture_stderr"
+		"$@" 2>|"$l_capture_stderr"
 		;;
 	esac
 }
@@ -743,20 +721,12 @@ zxfer_trace_zfs_command_for_role() {
 # Usage: zxfer_is_ssh_control_socket_path_short_enough PATH.
 zxfer_is_ssh_control_socket_path_short_enough() {
 	l_socket_temp_listener_path="$1$ZXFER_SSH_CONTROL_SOCKET_TEMP_SUFFIX_SAMPLE"
-	l_socket_path_lc_all_set=${LC_ALL+1}
-	l_socket_path_lc_all=${LC_ALL-}
 	# Measure bytes rather than locale characters against sun_path's 104-byte limit.
-	# Export LC_ALL so FreeBSD /bin/sh applies C even when LANG is exported.
-	LC_ALL=C
-	export LC_ALL
+	zxfer_lc_all_c_begin
 	l_socket_path_status=0
 	[ "${#l_socket_temp_listener_path}" -lt "$ZXFER_SSH_CONTROL_SOCKET_PATH_MAX" ] ||
 		l_socket_path_status=1
-	if [ -n "$l_socket_path_lc_all_set" ]; then
-		LC_ALL=$l_socket_path_lc_all
-	else
-		unset LC_ALL
-	fi
+	zxfer_lc_all_c_end
 	return "$l_socket_path_status"
 }
 

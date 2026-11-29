@@ -49,11 +49,11 @@
 #   (g_zxfer_snapshot_delete_plans, g_zxfer_snapshot_delete_creation_cache_key,
 #   g_zxfer_snapshot_delete_creation_verdicts), and the divergence contract
 #   (g_zxfer_diverged_snapshot_count, g_zxfer_diverged_snapshot_examples,
+#   g_zxfer_diverged_snapshot_examples_result,
 #   g_zxfer_diverged_converged_datasets,
 #   g_zxfer_diverged_converged_marker_source).
 # reads globals: g_actual_dest (the dataset being planned), g_cmd_awk,
-#   g_initial_source, g_zxfer_run_umask (restored after the slices are
-#   written), g_option_d_delete_destination_snapshots,
+#   g_initial_source, g_option_d_delete_destination_snapshots,
 #   g_option_F_force_rollback, g_option_g_grandfather_protection, verbosity, and
 #   discovery's snapshot record files.
 # mutates caches: pass-scoped delete creation verdicts (cleared with slices and
@@ -105,6 +105,7 @@ zxfer_reset_snapshot_plan_session_state() {
 	# converged this run" markers read by post-receive verification.
 	g_zxfer_diverged_snapshot_count=0
 	g_zxfer_diverged_snapshot_examples=""
+	g_zxfer_diverged_snapshot_examples_result=""
 	g_zxfer_diverged_converged_datasets=""
 	g_zxfer_diverged_converged_marker_source=""
 }
@@ -257,17 +258,13 @@ EOF
 		l_split_status=$?
 	l_split_delete_plans=""
 	if [ "$l_split_status" -eq 0 ]; then
-		# Never restore an empty umask: ksh reads it as 0777.
-		l_split_umask=${g_zxfer_run_umask:-}
-		case $l_split_umask in
-		'' | *[!01234567]*) l_split_umask=$(umask) ;;
-		esac
-		umask 077
-		l_split_delete_plans=$(ZXFER_AWK_SLICE_BASE=$g_zxfer_snapshot_slice_base \
-			ZXFER_AWK_PLAN_VERBOSE=${g_option_v_verbose:-0} \
-			"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_PLAN_AWK$ZXFER_SNAPSHOT_GROUP_PLAN_AWK" \
-			"$g_zxfer_snapshot_slice_base") || l_split_status=$?
-		umask "$l_split_umask"
+		l_split_delete_plans=$(
+			umask 077 &&
+				ZXFER_AWK_SLICE_BASE=$g_zxfer_snapshot_slice_base \
+					ZXFER_AWK_PLAN_VERBOSE=${g_option_v_verbose:-0} \
+					"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_PLAN_AWK$ZXFER_SNAPSHOT_GROUP_PLAN_AWK" \
+					"$g_zxfer_snapshot_slice_base"
+		) || l_split_status=$?
 	fi
 	[ "$l_split_status" -eq 0 ] || return "$l_split_status"
 	# The keyed copy is spent; a memory-backed temp root need not hold it.
@@ -583,13 +580,9 @@ zxfer_all_destination_snapshot_delete_is_safe() {
 zxfer_format_snapshot_creation_epoch_for_display() {
 	zxfer_is_uint "$1" || return 1
 
-	if l_creation_display=$(date -r "$1" 2>/dev/null); then
-		printf '%s\n' "$l_creation_display"
-	elif l_creation_display=$(date -d "@$1" 2>/dev/null); then
-		printf '%s\n' "$l_creation_display"
-	else
+	date -r "$1" 2>/dev/null ||
+		date -d "@$1" 2>/dev/null ||
 		printf '%s\n' "$1 (unix epoch)"
-	fi
 }
 
 # Purpose: Refuse to delete a destination snapshot that -g protects.
@@ -878,23 +871,28 @@ zxfer_unmark_diverged_converged_dataset() {
 	return 0
 }
 
-# Purpose: Render the recorded divergence examples as operator-facing lines
-# naming the destination snapshot and both guids.
-# Usage: Called while building the divergence warning and the fail-closed
-# divergence error so both surfaces show identical evidence.
+# Purpose: Publish recorded divergence examples as formatted lines in
+# g_zxfer_diverged_snapshot_examples_result without spawning a subshell.
+# Usage: zxfer_render_diverged_snapshot_example_lines DEST_DATASET
 zxfer_render_diverged_snapshot_example_lines() {
 	l_example_dest_dataset=$1
-	l_example_lines=""
+	g_zxfer_diverged_snapshot_examples_result=""
+	[ -n "${g_zxfer_diverged_snapshot_examples:-}" ] || return 0
 
-	while IFS="$ZXFER_TAB" read -r l_example_name l_example_src_guid l_example_dst_guid; do
+	zxfer_split_begin "$ZXFER_LF"
+	# shellcheck disable=SC2086 # Tab-delimited example rows; noglob active.
+	set -- $g_zxfer_diverged_snapshot_examples
+	zxfer_split_end
+	for l_example_row in "$@"; do
+		[ -n "$l_example_row" ] || continue
+		l_example_name=${l_example_row%%"$ZXFER_TAB"*}
 		[ -n "$l_example_name" ] || continue
+		l_example_guids=${l_example_row#*"$ZXFER_TAB"}
+		l_example_src_guid=${l_example_guids%%"$ZXFER_TAB"*}
+		l_example_dst_guid=${l_example_guids#*"$ZXFER_TAB"}
 		l_example_line="  $l_example_dest_dataset@$l_example_name: source guid $l_example_src_guid vs destination guid $l_example_dst_guid"
-		l_example_lines=${l_example_lines:+$l_example_lines$ZXFER_LF}$l_example_line
-	done <<-EOF
-		${g_zxfer_diverged_snapshot_examples:-}
-	EOF
-
-	printf '%s\n' "$l_example_lines"
+		g_zxfer_diverged_snapshot_examples_result=${g_zxfer_diverged_snapshot_examples_result:+$g_zxfer_diverged_snapshot_examples_result$ZXFER_LF}$l_example_line
+	done
 }
 
 # Purpose: Enforce the destination divergence contract for the current dataset
@@ -920,7 +918,8 @@ zxfer_enforce_destination_divergence_contract() {
 	fi
 
 	g_zxfer_profile_diverged_snapshot_warnings=$((g_zxfer_profile_diverged_snapshot_warnings + 1))
-	l_diverged_example_lines=$(zxfer_render_diverged_snapshot_example_lines "$g_actual_dest")
+	zxfer_render_diverged_snapshot_example_lines "$g_actual_dest"
+	l_diverged_example_lines=$g_zxfer_diverged_snapshot_examples_result
 
 	if [ "${g_option_d_delete_destination_snapshots:-0}" -eq 1 ] &&
 		[ "${g_option_F_force_rollback:-}" != "" ]; then
@@ -953,14 +952,14 @@ zxfer_verify_converged_destination_after_receive() {
 	fi
 	l_verify_source=$g_zxfer_diverged_converged_marker_source
 
-	if ! zxfer_get_live_destination_record_file "$l_verify_dest"; then
+	zxfer_get_live_destination_record_file "$l_verify_dest" ||
 		zxfer_throw_error "Failed to retrieve live destination snapshots for [$l_verify_dest] during post-receive divergence verification: ${g_zxfer_live_destination_record_file_error:-}"
-	fi
 	zxfer_plan_dataset_snapshots "$l_verify_source" "$l_verify_dest" \
 		"$g_zxfer_live_destination_listing_file"
 
 	if [ "$g_zxfer_diverged_snapshot_count" -gt 0 ]; then
-		l_verify_example_lines=$(zxfer_render_diverged_snapshot_example_lines "$l_verify_dest")
+		zxfer_render_diverged_snapshot_example_lines "$l_verify_dest"
+		l_verify_example_lines=$g_zxfer_diverged_snapshot_examples_result
 		zxfer_set_failure_stage "post-receive divergence verification"
 		zxfer_throw_error "Destination dataset [$l_verify_dest] re-diverged after convergence: ${g_zxfer_diverged_snapshot_count} destination snapshot(s) still share a source snapshot name from [$l_verify_source] with a different guid, e.g.:
 $l_verify_example_lines

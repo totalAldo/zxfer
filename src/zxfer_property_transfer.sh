@@ -38,7 +38,7 @@
 
 # Module contract:
 # owns globals: the readonly, noninheritable and required-creation property
-#   constants, the filter, plan core, single/batch plan and child AWK programs,
+#   constants, the filter, unified single/batch plan and child AWK programs,
 #   the run-wide unsupported-property lists (g_zxfer_unsupported_*_properties),
 #   the prepared g_zxfer_property_readonly_policy/g_zxfer_property_override_policy,
 #   reusable planner input, action, parent-work and batch-plan files
@@ -48,8 +48,9 @@
 #   g_zxfer_property_batch_plan_context_result,
 #   g_zxfer_property_batch_plan_file_result,
 #   and the small g_zxfer_property_plan_summary_result (action and override
-#   counts), cleared before planning. It also writes the property state module's
-#   failure text g_zxfer_property_error_result.
+#   counts), cleared before planning, plus the parsed action-row fields
+#   g_zxfer_property_action_{verb,name,value,source}_result. It also writes
+#   the property state module's failure text g_zxfer_property_error_result.
 # reads globals: the property CLI options, the destination platform and -m
 #   state, g_initial_source, g_actual_dest, the recursive
 #   source and destination lists, the property tables and row directory, the
@@ -59,8 +60,8 @@
 #   destination/iteration cache resets), destination property rows
 #   (dropped by the state module's invalidation after every create, set and
 #   inherit), and the destination existence cache through probes.
-# returns via stdout: diagnostic plan lists (zxfer_property_plan_list).
-#   Property values remain encoded until command construction.
+# returns via stdout: none; property values remain encoded until command
+#   construction.
 #
 # Per dataset, zxfer_transfer_properties reads the source, checks the -o
 # properties against the initial source, decides whether the destination
@@ -100,6 +101,10 @@ zxfer_reset_property_runtime_state() {
 	g_zxfer_property_batch_plan_context=""
 	g_zxfer_property_batch_plan_context_result=""
 	g_zxfer_property_batch_plan_file_result=""
+	g_zxfer_property_action_verb_result=""
+	g_zxfer_property_action_name_result=""
+	g_zxfer_property_action_value_result=""
+	g_zxfer_property_action_source_result=""
 }
 
 # Purpose: Resolve the readonly property list for the destination platform,
@@ -274,25 +279,30 @@ EOF
 	[ "$l_type_probe_status" -eq 0 ] ||
 		zxfer_throw_error "Failed to retrieve destination property list for dataset [$l_type_probe_dest]: $l_type_probe_dest_names" "$l_type_probe_status"
 
-	# shellcheck disable=SC2016
-	l_type_probe_candidates=$(
-		ZXFER_AWK_DESTINATION_PROPERTIES=$l_type_probe_dest_names
-		export ZXFER_AWK_DESTINATION_PROPERTIES
-		"${g_cmd_awk:-awk}" '
-BEGIN {
-	count = split(ENVIRON["ZXFER_AWK_DESTINATION_PROPERTIES"], names, "\n")
-	for (i = 1; i <= count; i++)
-		supported[names[i]] = 1
-}
-$0 != "" && !($0 in supported) && index($0, ":") == 0 && !seen[$0]++ { print }
-' <<EOF
-$l_type_probe_source_names
-EOF
-	) || zxfer_throw_error "Failed to compare source and destination property inventories for [$l_type_probe_dest]."
+	l_type_probe_candidates=""
+	l_type_probe_seen=""
+	zxfer_split_begin "$ZXFER_LF"
+	# shellcheck disable=SC2086 # Newline-delimited property names; noglob active.
+	set -- $l_type_probe_source_names
+	zxfer_split_end
+	for l_type_probe_property in "$@"; do
+		case $l_type_probe_property in
+		"" | *:*) continue ;;
+		esac
+		case "$ZXFER_LF$l_type_probe_dest_names$ZXFER_LF$l_type_probe_seen$ZXFER_LF" in
+		*"$ZXFER_LF$l_type_probe_property$ZXFER_LF"*) continue ;;
+		esac
+		l_type_probe_seen=${l_type_probe_seen:+$l_type_probe_seen$ZXFER_LF}$l_type_probe_property
+		l_type_probe_candidates=${l_type_probe_candidates:+$l_type_probe_candidates$ZXFER_LF}$l_type_probe_property
+	done
 
 	# zfs reports "does not apply" for a property of another dataset type,
 	# so that answer only counts when the probe has the source's type.
-	while IFS= read -r l_type_probe_property; do
+	zxfer_split_begin "$ZXFER_LF"
+	# shellcheck disable=SC2086 # Validated newline-delimited property names; noglob active.
+	set -- $l_type_probe_candidates
+	zxfer_split_end
+	for l_type_probe_property in "$@"; do
 		[ -n "$l_type_probe_property" ] || continue
 		l_type_probe_status=0
 		l_type_probe_output=$(zxfer_run_zfs_cmd_capturing_stderr destination merge \
@@ -314,9 +324,7 @@ EOF
 			l_type_probe_output="probe exited nonzero without stdout/stderr"
 		fi
 		zxfer_throw_error "Failed to probe destination support for property [$l_type_probe_property] on [$l_type_probe_dest]: $l_type_probe_output" "$l_type_probe_status"
-	done <<EOF
-$l_type_probe_candidates
-EOF
+	done
 }
 
 # Purpose: Record, per source dataset type, the source properties the
@@ -330,7 +338,21 @@ EOF
 zxfer_calculate_unsupported_properties() {
 	g_zxfer_unsupported_filesystem_properties=""
 	g_zxfer_unsupported_volume_properties=""
-	l_scan_sources=${g_recursive_source_list:-$g_initial_source}
+	l_scan_sources=${g_recursive_source_dataset_list:-${g_recursive_source_list:-${g_initial_source:-}}}
+	if [ -n "${g_option_R_recursive:-}" ] &&
+		[ "${g_option_d_delete_destination_snapshots:-0}" -eq 1 ] &&
+		zxfer_property_pass_is_enabled &&
+		[ -n "${g_recursive_destination_extra_dataset_list:-}" ]; then
+		while IFS= read -r l_scan_extra; do
+			[ -n "$l_scan_extra" ] || continue
+			case "$ZXFER_LF$l_scan_sources$ZXFER_LF" in
+			*"$ZXFER_LF$l_scan_extra$ZXFER_LF"*) ;;
+			*) l_scan_sources=${l_scan_sources:+$l_scan_sources$ZXFER_LF}$l_scan_extra ;;
+			esac
+		done <<EOF
+$g_recursive_destination_extra_dataset_list
+EOF
+	fi
 	[ -n "$l_scan_sources" ] || return 0
 
 	l_scan_types=""
@@ -450,14 +472,7 @@ zxfer_get_validated_source_dataset_create_metadata() {
 zxfer_stage_property_inputs() {
 	zxfer_ensure_runtime_artifact_file "${g_zxfer_property_input_file:-}" property-input || return "$?"
 	g_zxfer_property_input_file=$g_zxfer_runtime_artifact_path_result
-	l_property_input_status=0
-	# A builtin's failed redirection returns instead of exiting the shell.
-	{ printf '%s\n' "$@" '__ZXFER_PROPERTY_INPUT__' >|"$g_zxfer_property_input_file"; } 2>/dev/null ||
-		l_property_input_status=$?
-	case $l_property_input_status in
-	1 | 2) return 1 ;;
-	*) return "$l_property_input_status" ;;
-	esac
+	zxfer_write_runtime_artifact_lines "$g_zxfer_property_input_file" "$@" '__ZXFER_PROPERTY_INPUT__'
 }
 
 # Read complete KEY<TAB>LIST rows literally, without awk -v escape handling
@@ -540,14 +555,14 @@ BEGIN {
 }
 '
 
-# Shared property planner core for single-dataset and batch planning. Each
-# plan file holds selected create/set/inherit actions (with encoded values and
-# first-source/override provenance for late parent reconciliation), optional
-# -V diagnostic CSV views, -U warnings (warn<TAB>NAME=VAL), or a creation-time
-# mismatch (error<TAB>3<TAB>PROPERTY), closed with __ZXFER_PROPERTY_ACTIONS__
-# and a checked close().
+# Unified property planner for single-dataset and batch planning (batch when
+# ZXFER_AWK_PLAN_BASE is set). Each plan file holds selected create/set/inherit
+# actions (with encoded values and first-source/override provenance for late
+# parent reconciliation), optional -V diagnostic CSV views, -U warnings
+# (warn<TAB>NAME=VAL), or a creation-time mismatch (error<TAB>3<TAB>PROPERTY),
+# closed with __ZXFER_PROPERTY_ACTIONS__ and a checked close().
 # shellcheck disable=SC2016  # AWK field references must remain literal.
-ZXFER_PROPERTY_PLAN_CORE_AWK='
+ZXFER_PROPERTY_PLAN_AWK='
 function emit_action(verb, property, value, source, desired) {
 	print verb "\t" property "=" value "=" source "=" (source == "override" ? desired : "") > output_path
 }
@@ -731,25 +746,7 @@ function plan_one_dataset(ds_is_initial, ds_has_dest, ds_type, ds_source_pvs, ds
 	print "__ZXFER_PROPERTY_ACTIONS__" > output_path
 	if (close(output_path) != 0) exit 1
 	return 0
-}'
-
-# Single-dataset driver sharing plan_one_dataset; preserves direct-AWK callers.
-# shellcheck disable=SC2016  # AWK field references must remain literal.
-ZXFER_PROPERTY_PLAN_AWK=$ZXFER_PROPERTY_PLAN_CORE_AWK'
-BEGIN {
-	init_override_plan_state()
-	plan_one_dataset(is_initial, has_destination, source_dstype,
-		property_input["source"], property_input["destination"],
-		ENVIRON["ZXFER_PROPERTY_PLAN_FILE"])
-}'
-
-# Batch driver for existing prefetched (source_row, dest_row) pairs. Reads the
-# staged manifest in BEGIN, closes it, then opens/closes each source row, dest
-# row, and output plan file inside the loop (<= 1 FD open at a time for
-# illumos/BSD awk). Datasets missing valid type or required creation properties
-# are skipped so they fall through to live backfill and single-dataset planning.
-# shellcheck disable=SC2016  # AWK field references must remain literal.
-ZXFER_PROPERTY_BATCH_PLAN_AWK='
+}
 function valid_row_name(name) {
 	return name ~ /^[abcdefghijklmnopqrstuvwxyz][0123456789]+$/
 }
@@ -797,11 +794,18 @@ function has_all_required_creation(list,    k) {
 	return 1
 }
 BEGIN {
-	row_dir = ENVIRON["ZXFER_AWK_ROW_DIR"]
 	plan_base = ENVIRON["ZXFER_AWK_PLAN_BASE"]
+	if (plan_base == "") {
+		init_override_plan_state()
+		plan_one_dataset(is_initial, has_destination, source_dstype,
+			property_input["source"], property_input["destination"],
+			ENVIRON["ZXFER_PROPERTY_PLAN_FILE"])
+		exit 0
+	}
+	row_dir = ENVIRON["ZXFER_AWK_ROW_DIR"]
 	initial_source = ENVIRON["ZXFER_AWK_INITIAL_SOURCE"]
 	dest_root = ENVIRON["ZXFER_AWK_DESTINATION_ROOT"]
-	if (row_dir == "" || plan_base == "" || initial_source == "" || dest_root == "")
+	if (row_dir == "" || initial_source == "" || dest_root == "")
 		exit 1
 	use_typed_unsupported = (skip_unsupported == 1)
 	csv_to_set(ENVIRON["ZXFER_AWK_UNSUPPORTED_FILESYSTEM_LIST"], unsupported_filesystem_property)
@@ -882,6 +886,35 @@ BEGIN {
 	print "__ZXFER_PROPERTY_BATCH_PLAN__"
 }'
 
+# Purpose: Validate and split one property-plan action row in the current shell.
+# Usage: zxfer_parse_property_action_row ROW; publishes
+# g_zxfer_property_action_{verb,name,value,source}_result on success, or clears
+# them and returns 1 on malformed fields.
+zxfer_parse_property_action_row() {
+	g_zxfer_property_action_verb_result=""
+	g_zxfer_property_action_name_result=""
+	g_zxfer_property_action_value_result=""
+	g_zxfer_property_action_source_result=""
+	case ${1:-} in
+	create"$ZXFER_TAB"?*=*=*=* | set"$ZXFER_TAB"?*=*=*=* | inherit"$ZXFER_TAB"?*=*=*=*) ;;
+	*) return 1 ;;
+	esac
+	l_action_row_item=${1#*"$ZXFER_TAB"}
+	case $l_action_row_item in
+	*"$ZXFER_TAB"*) return 1 ;;
+	esac
+	l_action_row_rest=${l_action_row_item#*=}
+	l_action_row_value=${l_action_row_rest%%=*}
+	l_action_row_rest=${l_action_row_rest#*=}
+	case ${l_action_row_rest#*=} in
+	*'='*) return 1 ;;
+	esac
+	g_zxfer_property_action_verb_result=${1%%"$ZXFER_TAB"*}
+	g_zxfer_property_action_name_result=${l_action_row_item%%=*}
+	g_zxfer_property_action_value_result=$l_action_row_value
+	g_zxfer_property_action_source_result=${l_action_row_rest%%=*}
+}
+
 # Purpose: Validate a complete action file before any property mutation.
 # Usage: zxfer_validate_property_plan FILE [batch]; returns 1 on read failure,
 # unknown records, a missing final marker or data after it. In "batch" mode,
@@ -903,23 +936,13 @@ zxfer_validate_property_plan() {
 			"__ZXFER_PROPERTY_ACTIONS__") l_val_plan_complete=1 ;;
 			create"$ZXFER_TAB"?*=*=*=* | set"$ZXFER_TAB"?*=*=*=* | inherit"$ZXFER_TAB"?*=*=*=*)
 				[ -z "$l_val_plan_error_prop" ] || return 1
-				if [ "$l_val_plan_mode" = batch ]; then
-					case $l_val_plan_row in
-					create"$ZXFER_TAB"*) return 1 ;;
-					esac
-				fi
+				zxfer_parse_property_action_row "$l_val_plan_row" || return 1
+				[ "$l_val_plan_mode" != batch ] ||
+					[ "$g_zxfer_property_action_verb_result" != create ] ||
+					return 1
 				l_val_plan_actions=$((l_val_plan_actions + 1))
-				l_val_plan_source=${l_val_plan_row#*"$ZXFER_TAB"}
-				case $l_val_plan_source in
-				*"$ZXFER_TAB"*) return 1 ;;
-				esac
-				l_val_plan_source=${l_val_plan_source#*=}
-				l_val_plan_source=${l_val_plan_source#*=}
-				l_val_plan_desired=${l_val_plan_source#*=}
-				case $l_val_plan_desired in *'='*) return 1 ;; esac
-				case $l_val_plan_source in
-				override=*) l_val_plan_overrides=$((l_val_plan_overrides + 1)) ;;
-				esac
+				[ "$g_zxfer_property_action_source_result" != override ] ||
+					l_val_plan_overrides=$((l_val_plan_overrides + 1))
 				;;
 			view"$ZXFER_TAB"?*=*)
 				[ -z "$l_val_plan_error_prop" ] || return 1
@@ -952,7 +975,8 @@ zxfer_validate_property_plan() {
 		while IFS= read -r l_val_plan_warn_item; do
 			[ -n "$l_val_plan_warn_item" ] || continue
 			zxfer_decode_property_value "${l_val_plan_warn_item#*=}"
-			zxfer_warn_stderr "Destination does not support property ${l_val_plan_warn_item%%=*}=$g_zxfer_decoded_property_value"
+			zxfer_escape_report_value_into_result "$g_zxfer_decoded_property_value" || return 1
+			zxfer_warn_stderr "Destination does not support property ${l_val_plan_warn_item%%=*}=$g_zxfer_escaped_report_value_result"
 		done <<EOF
 $l_val_plan_warnings
 EOF
@@ -1022,12 +1046,11 @@ zxfer_prepare_batch_property_plans() {
 	zxfer_stage_property_inputs "override$ZXFER_TAB$g_zxfer_property_override_policy" || return "$?"
 	zxfer_ensure_runtime_artifact_file "${g_zxfer_property_batch_plan_base:-}" property-batch-plan || return "$?"
 	g_zxfer_property_batch_plan_base=$g_zxfer_runtime_artifact_path_result
-	{
-		printf '%s\n' '__ZXFER_BATCH_SOURCE__' "$g_zxfer_source_property_table" \
-			'__ZXFER_BATCH_DEST__' "$g_zxfer_destination_property_table" \
-			'__ZXFER_BATCH_DEST_LIST__' "$g_recursive_dest_list" \
-			'__ZXFER_BATCH_END__' >|"$g_zxfer_property_batch_plan_base"
-	} 2>/dev/null || return 1
+	zxfer_write_runtime_artifact_lines "$g_zxfer_property_batch_plan_base" \
+		'__ZXFER_BATCH_SOURCE__' "$g_zxfer_source_property_table" \
+		'__ZXFER_BATCH_DEST__' "$g_zxfer_destination_property_table" \
+		'__ZXFER_BATCH_DEST_LIST__' "$g_recursive_dest_list" \
+		'__ZXFER_BATCH_END__' || return 1
 
 	# Create batch plan files 0600 inside the subshell so the parent shell's
 	# umask is never mutated.
@@ -1050,7 +1073,7 @@ zxfer_prepare_batch_property_plans() {
 				-v noninheritable_properties="$ZXFER_NONINHERITABLE_PROPERTIES" \
 				-v verbose="${g_option_v_verbose:-0}" \
 				-v very_verbose="${g_option_V_very_verbose:-0}" \
-				"$ZXFER_PROPERTY_INPUT_AWK$ZXFER_PROPERTY_AWK_LIB$ZXFER_PROPERTY_RULES_AWK$ZXFER_PROPERTY_PLAN_CORE_AWK$ZXFER_PROPERTY_BATCH_PLAN_AWK"
+				"$ZXFER_PROPERTY_INPUT_AWK$ZXFER_PROPERTY_AWK_LIB$ZXFER_PROPERTY_RULES_AWK$ZXFER_PROPERTY_PLAN_AWK"
 	) || l_batch_prep_status=$?
 	zxfer_write_runtime_artifact_file "$g_zxfer_property_batch_plan_base" "" || :
 	[ "$l_batch_prep_status" -eq 0 ] || return "$l_batch_prep_status"
@@ -1166,26 +1189,33 @@ zxfer_plan_property_changes() {
 		zxfer_throw_error "Failed to plan dataset properties."
 }
 
-# Purpose: Read one diagnostic action list without retaining normal-run CSVs.
-# Usage: zxfer_property_plan_list FILE VERB; prints name=value items in order.
-# The complete file has already been validated by its producer.
-zxfer_property_plan_list() {
-	l_property_plan_list=""
-	{
-		while IFS="$ZXFER_TAB" read -r l_property_plan_list_verb l_property_plan_list_item; do
-			[ "$l_property_plan_list_verb" = "$2" ] || continue
-			l_property_plan_list_name=${l_property_plan_list_item%%=*}
-			l_property_plan_list_value=${l_property_plan_list_item#*=}
-			l_property_plan_list="$l_property_plan_list${l_property_plan_list:+,}$l_property_plan_list_name=${l_property_plan_list_value%%=*}"
-		done
-	} <"$1" || return "$?"
-	printf '%s\n' "$l_property_plan_list"
-}
-
-# Purpose: Display the planner views only under -V, before parent resolution.
-# Usage: zxfer_show_property_plan FILE; values remain encoded and escaped.
+# Purpose: Display planner views or parent-adjusted child actions under -V.
+# Usage: zxfer_show_property_plan FILE [adjusted]; values remain encoded and
+# escaped.
 zxfer_show_property_plan() {
 	[ "${g_option_V_very_verbose:-0}" -eq 1 ] || return 0
+	if [ "${2:-}" = adjusted ]; then
+		l_show_property_plan_set=""
+		l_show_property_plan_inherit=""
+		{
+			while IFS="$ZXFER_TAB" read -r l_show_property_plan_kind l_show_property_plan_view; do
+				case $l_show_property_plan_kind in
+				set | inherit)
+					l_show_property_plan_value=${l_show_property_plan_view#*=}
+					l_show_property_plan_pair=${l_show_property_plan_view%%=*}=${l_show_property_plan_value%%=*}
+					if [ "$l_show_property_plan_kind" = set ]; then
+						l_show_property_plan_set=${l_show_property_plan_set:+$l_show_property_plan_set,}$l_show_property_plan_pair
+					else
+						l_show_property_plan_inherit=${l_show_property_plan_inherit:+$l_show_property_plan_inherit,}$l_show_property_plan_pair
+					fi
+					;;
+				esac
+			done
+		} <"$1" || zxfer_throw_error "Failed to read dataset property plan." "$?"
+		zxfer_echoV_escaped "zxfer_transfer_properties adjusted child_set" "$l_show_property_plan_set"
+		zxfer_echoV_escaped "zxfer_transfer_properties adjusted inherit" "$l_show_property_plan_inherit"
+		return 0
+	fi
 	{
 		while IFS="$ZXFER_TAB" read -r l_show_property_plan_kind l_show_property_plan_view; do
 			[ "$l_show_property_plan_kind" = view ] || continue
@@ -1291,10 +1321,12 @@ zxfer_run_destination_property_verb() {
 			# inside rendered -T commands is not double-escaped.
 			l_verb_needs_escape=1
 			if [ "${g_zxfer_report_fast_path:-0}" = 1 ]; then
+				zxfer_lc_all_c_begin
 				case $l_verb_display in
-				*[[:cntrl:]]*) ;;
+				*[![:print:]]*) ;;
 				*) l_verb_needs_escape=0 ;;
 				esac
+				zxfer_lc_all_c_end
 			fi
 			if [ "$l_verb_needs_escape" -eq 1 ]; then
 				if zxfer_escape_report_value_into_result "$l_verb_display"; then
@@ -1429,17 +1461,10 @@ zxfer_execute_property_plan() {
 					;;
 				view"$ZXFER_TAB"?*=* | warn"$ZXFER_TAB"?*=*) ;;
 				create"$ZXFER_TAB"?*=*=*=* | set"$ZXFER_TAB"?*=*=*=* | inherit"$ZXFER_TAB"?*=*=*=*)
-					l_exec_plan_verb=${l_exec_plan_row%%"$ZXFER_TAB"*}
-					l_exec_plan_item=${l_exec_plan_row#*"$ZXFER_TAB"}
-					case $l_exec_plan_item in
-					*"$ZXFER_TAB"*) return 1 ;;
-					esac
-					l_exec_plan_rest=${l_exec_plan_item#*=}
-					l_exec_plan_value=${l_exec_plan_rest%%=*}
-					l_exec_plan_rest=${l_exec_plan_rest#*=}
-					case ${l_exec_plan_rest#*=} in *'='*) return 1 ;; esac
-					l_exec_plan_name=${l_exec_plan_item%%=*}
-					case $l_exec_plan_mode,$l_exec_plan_verb in
+					zxfer_parse_property_action_row "$l_exec_plan_row" || return 1
+					l_exec_plan_name=$g_zxfer_property_action_name_result
+					l_exec_plan_value=$g_zxfer_property_action_value_result
+					case $l_exec_plan_mode,$g_zxfer_property_action_verb_result in
 					create,create)
 						[ "$l_exec_plan_parents" != yes ] || return 1
 						zxfer_decode_property_value "$l_exec_plan_value"
@@ -1490,9 +1515,13 @@ zxfer_execute_property_plan() {
 	[ -n "$l_exec_plan_inherits" ] || return 0
 	while IFS= read -r l_exec_plan_inherit_name; do
 		[ -n "$l_exec_plan_inherit_name" ] || continue
+		case $l_exec_plan_inherit_name in
+		-*) set -- -- "$l_exec_plan_inherit_name" ;;
+		*) set -- "$l_exec_plan_inherit_name" ;;
+		esac
 		zxfer_run_destination_property_verb inherit \
 			"Error when inheriting properties on destination filesystem." \
-			"$l_exec_plan_dest" "$l_exec_plan_inherit_name" </dev/null
+			"$l_exec_plan_dest" "$@" </dev/null
 	done <<EOF
 $l_exec_plan_inherits
 EOF
@@ -1609,7 +1638,6 @@ zxfer_transfer_properties() {
 		zxfer_capture_backup_metadata_for_completed_transfer "$l_transfer_source" "$l_transfer_raw_pvs"
 		return 0
 	fi
-	l_transfer_parent_reconciled=0
 	if [ "$l_transfer_is_initial_source" -eq 0 ] && [ "$l_transfer_action_count" -ne 0 ]; then
 		l_transfer_parent=${g_actual_dest%/*}
 		if [ "$l_transfer_parent" != "$g_actual_dest" ] &&
@@ -1622,32 +1650,11 @@ zxfer_transfer_properties() {
 			zxfer_resolve_parent_property_plan "$l_transfer_plan_file" "$g_zxfer_normalized_dataset_properties" "$g_zxfer_property_readonly_policy" apply ||
 				zxfer_throw_error "Failed to reconcile inherited child properties for destination [$g_actual_dest]." "$?"
 			l_transfer_plan_file=$g_zxfer_property_parent_plan_file
-			l_transfer_parent_reconciled=1
+			l_transfer_action_count=${g_zxfer_property_plan_summary_result%% *}
 		fi
-		if [ "${g_option_V_very_verbose:-0}" -eq 1 ]; then
-			l_transfer_adjusted_set=""
-			l_transfer_adjusted_inherit=""
-			{
-				while IFS="$ZXFER_TAB" read -r l_transfer_adj_verb l_transfer_adj_item; do
-					case $l_transfer_adj_verb in
-					set | inherit)
-						l_transfer_adj_name=${l_transfer_adj_item%%=*}
-						l_transfer_adj_value=${l_transfer_adj_item#*=}
-						l_transfer_adj_pair=$l_transfer_adj_name=${l_transfer_adj_value%%=*}
-						if [ "$l_transfer_adj_verb" = set ]; then
-							l_transfer_adjusted_set=${l_transfer_adjusted_set:+$l_transfer_adjusted_set,}$l_transfer_adj_pair
-						else
-							l_transfer_adjusted_inherit=${l_transfer_adjusted_inherit:+$l_transfer_adjusted_inherit,}$l_transfer_adj_pair
-						fi
-						;;
-					esac
-				done
-			} <"$l_transfer_plan_file" || zxfer_throw_error "Failed to read dataset property plan." "$?"
-			zxfer_echoV_escaped "zxfer_transfer_properties adjusted child_set" "$l_transfer_adjusted_set"
-			zxfer_echoV_escaped "zxfer_transfer_properties adjusted inherit" "$l_transfer_adjusted_inherit"
-		fi
+		zxfer_show_property_plan "$l_transfer_plan_file" adjusted
 	fi
-	if [ "$l_transfer_action_count" -eq 0 ] && [ "$l_transfer_parent_reconciled" -eq 0 ]; then
+	if [ "$l_transfer_action_count" -eq 0 ]; then
 		if [ ! -f "$l_transfer_plan_file" ] || [ ! -r "$l_transfer_plan_file" ]; then
 			zxfer_throw_error "Failed to read dataset property plan." 1
 		fi

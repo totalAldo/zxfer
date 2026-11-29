@@ -1467,6 +1467,34 @@ test_zxfer_write_runtime_artifact_file_preserves_non_redirection_failure_status(
 		"$output" "status=7"
 }
 
+test_zxfer_write_runtime_artifact_lines_writes_truncates_and_normalizes_under_noclobber() {
+	artifact_path="$TEST_TMPDIR/runtime-lines-noclobber"
+
+	out=$(
+		(
+			set -C
+			zxfer_write_runtime_artifact_lines "$artifact_path" "alpha" "beta" || exit 10
+			first=$(cat "$artifact_path")
+			zxfer_write_runtime_artifact_lines "$artifact_path" || exit 11
+			empty_size=0
+			[ ! -s "$artifact_path" ] || empty_size=1
+			zxfer_write_runtime_artifact_lines "$TEST_TMPDIR/missing-dir/lines" "gamma" 2>"$TEST_TMPDIR/lines.err"
+			missing_status=$?
+			zxfer_write_runtime_artifact_lines "$TEST_TMPDIR/missing-dir/empty" 2>"$TEST_TMPDIR/empty.err"
+			missing_empty_status=$?
+			printf 'first=<%s> empty=%s missing=%s missing_empty=%s err=<%s>\n' \
+				"$first" "$empty_size" "$missing_status" "$missing_empty_status" \
+				"$(cat "$TEST_TMPDIR/lines.err")$(cat "$TEST_TMPDIR/empty.err")"
+		)
+	)
+	run_status=$?
+
+	assertEquals "Line writer should overwrite and truncate under set -C." 0 "$run_status"
+	assertEquals "Line writer output and silent missing-dir normalization should match." \
+		"first=<alpha
+beta> empty=0 missing=1 missing_empty=1 err=<>" "$out"
+}
+
 test_runtime_artifact_cleanup_takes_only_direct_run_root_children() {
 	child_statuses=$(
 		(

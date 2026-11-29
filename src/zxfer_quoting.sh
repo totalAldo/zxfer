@@ -38,14 +38,17 @@
 
 # Module contract:
 # owns globals: the load-time constants ZXFER_TAB, ZXFER_LF and ZXFER_CR;
-#   the zxfer_split_begin saves g_zxfer_split_saved_*; and the result globals
-#   g_zxfer_split_tokens_result, g_zxfer_escaped_single_quotes_result,
-#   g_zxfer_replace_all_result, g_zxfer_literal_token_error_result,
-#   g_zxfer_shell_command_result and g_zxfer_stripped_path_result.
+#   the zxfer_split_begin saves g_zxfer_split_saved_*; the zxfer_lc_all_c_begin
+#   state g_zxfer_lc_all_c_active and saves g_zxfer_lc_all_saved_*; and the
+#   result globals g_zxfer_split_tokens_result,
+#   g_zxfer_escaped_single_quotes_result, g_zxfer_replace_all_result,
+#   g_zxfer_literal_token_error_result, g_zxfer_shell_command_result and
+#   g_zxfer_stripped_path_result.
 # reads globals: none. Each render bumps the -V counter
 #   g_zxfer_profile_command_render_calls, which zxfer_profile.sh owns.
 # mutates caches: none. zxfer_split_begin changes IFS and noglob until
-#   zxfer_split_end restores them.
+#   zxfer_split_end restores them; zxfer_lc_all_c_begin sets and exports
+#   LC_ALL=C until zxfer_lc_all_c_end restores it.
 # returns via stdout: none.
 # No helper uses a command substitution, pipe, or subshell.
 
@@ -56,6 +59,26 @@ ZXFER_TAB='	'
 ZXFER_LF='
 '
 ZXFER_CR=$(printf '\r')
+g_zxfer_lc_all_c_active=0
+g_zxfer_lc_all_saved_set=0
+g_zxfer_lc_all_saved=""
+
+# Purpose: Reset quoting, split-state, and LC_ALL save/restore globals cleanly.
+# Usage: Called by zxfer_reset_session_state at session startup.
+zxfer_reset_quoting_state() {
+	g_zxfer_lc_all_c_active=0
+	g_zxfer_lc_all_saved_set=0
+	g_zxfer_lc_all_saved=""
+	g_zxfer_split_saved_ifs_set=0
+	g_zxfer_split_saved_ifs=""
+	g_zxfer_split_saved_noglob=0
+	g_zxfer_split_tokens_result=""
+	g_zxfer_escaped_single_quotes_result=""
+	g_zxfer_replace_all_result=""
+	g_zxfer_literal_token_error_result=""
+	g_zxfer_shell_command_result=""
+	g_zxfer_stripped_path_result=""
+}
 
 # Purpose: Check that a value holds no tab, carriage return, or newline byte.
 # Usage: zxfer_value_is_single_line VALUE; returns 1 on such a byte, prints
@@ -104,6 +127,36 @@ zxfer_split_end() {
 		unset IFS
 	fi
 	[ "$g_zxfer_split_saved_noglob" -eq 1 ] || set +f
+}
+
+# Purpose: Save the caller's LC_ALL state, then set and export LC_ALL=C for
+# byte-wise pattern matching and byte-length checks.
+# Usage: zxfer_lc_all_c_begin, work in C locale, then zxfer_lc_all_c_end.
+# Not reentrant: there is one saved state, so never nest pairs or call an
+# external command or helper that uses zxfer_lc_all_c_begin before ending it.
+zxfer_lc_all_c_begin() {
+	if [ "${LC_ALL+set}" = set ]; then
+		g_zxfer_lc_all_saved_set=1
+		g_zxfer_lc_all_saved=$LC_ALL
+	else
+		g_zxfer_lc_all_saved_set=0
+		g_zxfer_lc_all_saved=""
+	fi
+	g_zxfer_lc_all_c_active=1
+	# Export LC_ALL so FreeBSD /bin/sh applies C even when LANG is exported.
+	LC_ALL=C
+	export LC_ALL
+}
+
+# Purpose: Restore the LC_ALL state saved by zxfer_lc_all_c_begin.
+# Usage: zxfer_lc_all_c_end, once after each zxfer_lc_all_c_begin.
+zxfer_lc_all_c_end() {
+	if [ "${g_zxfer_lc_all_saved_set:-0}" -eq 1 ]; then
+		LC_ALL=$g_zxfer_lc_all_saved
+	else
+		unset LC_ALL
+	fi
+	g_zxfer_lc_all_c_active=0
 }
 
 # Purpose: Escape a value for reinsertion into a single-quoted shell string:
@@ -173,17 +226,21 @@ zxfer_split_tokens_into_result() {
 	zxfer_split_end
 }
 
-# Purpose: Reject token strings that would need shell quote or escape parsing.
-# Usage: zxfer_check_literal_token_string STRING [LABEL]; on rejection returns
-# 1 with the operator message in g_zxfer_literal_token_error_result.
+# Purpose: Reject token strings that would need shell quote or escape parsing,
+# and split accepted strings into newline-joined literal tokens.
+# Usage: zxfer_check_literal_token_string STRING [LABEL]; publishes
+# g_zxfer_split_tokens_result on acceptance, or returns 1 with an empty token
+# result and the operator message in g_zxfer_literal_token_error_result.
 zxfer_check_literal_token_string() {
 	g_zxfer_literal_token_error_result=""
+	g_zxfer_split_tokens_result=""
 	case $1 in
 	*\\* | *\"* | *\'*)
 		g_zxfer_literal_token_error_result="${2:-command} must use literal whitespace-delimited tokens only; shell quotes and backslash escapes are not supported."
 		return 1
 		;;
 	esac
+	zxfer_split_tokens_into_result "$1"
 }
 
 # Purpose: Render arguments as one shell command, each argument single-quoted.
@@ -208,7 +265,6 @@ zxfer_render_shell_command_from_argv() {
 zxfer_quote_cli_tokens() {
 	g_zxfer_shell_command_result=""
 	zxfer_check_literal_token_string "$1" "${2:-CLI command}" || return 1
-	zxfer_split_tokens_into_result "$1"
 	[ -n "$g_zxfer_split_tokens_result" ] || return 0
 	zxfer_split_begin "$ZXFER_LF"
 	# shellcheck disable=SC2086 # One checked token per line.

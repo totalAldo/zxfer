@@ -424,16 +424,17 @@ test_invalidate_destination_property_mutation_cache_drops_what_a_change_may_have
 		zxfer_property_test_table_add destination "backup/dst" "compression=gzip=local"
 		zxfer_property_table_find_dataset destination backup/dst
 		printf 'after=%s\n' "$g_zxfer_property_row_payload_result"
-		# A strip that cannot run empties the table.
+		zxfer_property_test_table_add destination "backup/other" "compression=off=local"
+		# Subtree invalidation runs in-shell without needing awk.
 		zxfer_invalidate_destination_property_mutation_cache "backup/dst" 2>/dev/null
-		printf 'failed strip=<%s>\n' "${g_zxfer_destination_property_table:-}"
+		printf 'in-shell strip=<%s>\n' "$(zxfer_property_test_table_dump destination)"
 	) >"$TEST_TMPDIR/tombstone.out" 2>&1
 	assertEquals "backup/dst/child	-
 backup/dst	-
 backup/dst/child	compression=lz4=inherited
 backup/dst	compression=lz4=local
 after=compression=gzip=local
-failed strip=<>" "$(cat "$TEST_TMPDIR/tombstone.out")"
+in-shell strip=<backup/other	compression=off=local>" "$(cat "$TEST_TMPDIR/tombstone.out")"
 
 	zxfer_property_test_table_add source "tank/src" "compression=lz4=local"
 	g_zxfer_destination_property_tree_prefetch_state=1
@@ -1118,6 +1119,41 @@ one_fail=2 err=<cannot open 'backup/missing': dataset does not exist>" \
 		"$(cat "$TEST_TMPDIR/prop_state_v_remote.stderr")" "Running remote command [origin: origin.example]:"
 	assertContains "Target -V remote command trace must remain on stderr." \
 		"$(cat "$TEST_TMPDIR/prop_state_v_remote.stderr")" "Running remote command [target: target.example]:"
+}
+
+test_property_reads_overwrite_reused_workspace_under_noclobber() {
+	ROLE_LOG="$TEST_TMPDIR/prop_noclobber.log"
+	: >"$ROLE_LOG"
+	(
+		set -C
+		ZXFER_TEST_PROPERTY_ROWS=$(printf '%s\t%s\t%s\t%s\n' \
+			tank/src compression lz4 local \
+			tank/src/child compression gzip local)
+		g_zxfer_source_property_tree_prefetch_root="tank/src"
+		g_recursive_source_dataset_list="tank/src
+tank/src/child"
+		zxfer_run_zfs_cmd_for_role() { zxfer_property_test_model_zfs "$@"; }
+
+		zxfer_prefetch_recursive_normalized_properties source
+		prefetch_status=$?
+		ZXFER_TEST_PROPERTY_ROWS=$(printf '%s\t%s\t%s\t%s\n' \
+			tank/src compression zstd local)
+		zxfer_read_live_dataset_properties "tank/src" source
+		live1_status=$?
+		live1=$g_zxfer_normalized_dataset_properties
+		ZXFER_TEST_PROPERTY_ROWS=$(printf '%s\t%s\t%s\t%s\n' \
+			tank/src/child compression off local)
+		zxfer_read_live_dataset_properties "tank/src/child" source
+		live2_status=$?
+		live2=$g_zxfer_normalized_dataset_properties
+		printf 'prefetch=%s live1=%s:%s live2=%s:%s\n' \
+			"$prefetch_status" "$live1_status" "$live1" "$live2_status" "$live2"
+	) >"$TEST_TMPDIR/prop_noclobber.out" 2>"$TEST_TMPDIR/prop_noclobber.err"
+	assertEquals "Property reads must overwrite workspace files cleanly under set -C." 0 "$?"
+	assertEquals "No noclobber errors on stderr." "" "$(cat "$TEST_TMPDIR/prop_noclobber.err")"
+	assertEquals "Prefetch and consecutive live reads publish updated property payloads." \
+		"prefetch=0 live1=0:compression=zstd=local live2=0:compression=off=local" \
+		"$(cat "$TEST_TMPDIR/prop_noclobber.out")"
 }
 
 # shellcheck source=tests/shunit2/shunit2

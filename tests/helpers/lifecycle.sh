@@ -127,6 +127,14 @@ zxfer_usage() {
 	:
 }
 
+# Test-only permission helper moved from src/zxfer_path_security.sh (no production callers).
+zxfer_get_path_mode_octal() {
+	[ -e "$1" ] || return 1
+	zxfer_read_path_metadata "$1" || return 1
+	# shellcheck disable=SC2154 # Assigned by zxfer_read_path_metadata.
+	printf '%s\n' "$g_zxfer_path_mode_result"
+}
+
 oneTimeSetUp() {
 	:
 }

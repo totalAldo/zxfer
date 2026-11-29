@@ -132,7 +132,6 @@ zxfer_get_remote_capability_requested_tools_for_host() {
 			l_scope_candidates="$l_scope_candidates cat"
 		if [ "${g_option_z_compress:-0}" -eq 1 ] && [ -n "${g_cmd_compress:-}" ] &&
 			zxfer_check_literal_token_string "$g_cmd_compress"; then
-			zxfer_split_tokens_into_result "$g_cmd_compress"
 			l_scope_candidates="$l_scope_candidates ${g_zxfer_split_tokens_result%%"$ZXFER_LF"*}"
 		fi
 	fi
@@ -141,7 +140,6 @@ zxfer_get_remote_capability_requested_tools_for_host() {
 			l_scope_candidates="$l_scope_candidates cat"
 		if [ "${g_option_z_compress:-0}" -eq 1 ] && [ -n "${g_cmd_decompress:-}" ] &&
 			zxfer_check_literal_token_string "$g_cmd_decompress"; then
-			zxfer_split_tokens_into_result "$g_cmd_decompress"
 			l_scope_candidates="$l_scope_candidates ${g_zxfer_split_tokens_result%%"$ZXFER_LF"*}"
 		fi
 	fi
@@ -152,12 +150,17 @@ zxfer_get_remote_capability_requested_tools_for_host() {
 
 	g_zxfer_remote_capability_requested_tools_result=zfs
 	for l_scope_candidate in "$@"; do
+		case $l_scope_candidate in
+		'' | -*) continue ;;
+		esac
 		case " $g_zxfer_remote_capability_requested_tools_result " in
 		*" $l_scope_candidate "*) ;;
 		*) g_zxfer_remote_capability_requested_tools_result="$g_zxfer_remote_capability_requested_tools_result $l_scope_candidate" ;;
 		esac
 	done
-	[ -n "$l_scope_tool" ] || return 0
+	case $l_scope_tool in
+	'' | -*) return 0 ;;
+	esac
 	case " $g_zxfer_remote_capability_requested_tools_result " in
 	*" $l_scope_tool "*) ;;
 	*) g_zxfer_remote_capability_requested_tools_result="zfs $l_scope_tool" ;;
@@ -404,16 +407,16 @@ zxfer_run_remote_probe_script() {
 }
 
 # Purpose: Probe a host live for its capabilities and parse the answer.
-# Usage: zxfer_fetch_remote_host_capabilities_live HOST_SPEC PROFILE_SIDE TOOLS;
-# publishes validated parser scratch OS and tool records.
-# A failed probe prints its stderr and returns 1; a malformed response returns
-# 1 silently.
+# Usage: zxfer_fetch_remote_host_capabilities_live HOST_SPEC PROFILE_SIDE TOOLS
+# [QUIET]; publishes validated parser scratch OS and tool records.
+# A failed probe prints its stderr unless QUIET is 1, and returns 1; a
+# malformed response returns 1 silently.
 zxfer_fetch_remote_host_capabilities_live() {
 	zxfer_build_remote_capability_probe_script "$3" >/dev/null || return 1
 	zxfer_build_remote_sh_c_command \
 		"$g_zxfer_remote_capability_probe_script_result"
 	if ! zxfer_capture_remote_probe_output "$1" "$g_zxfer_shell_command_result" "$2"; then
-		zxfer_emit_remote_probe_failure_message >&2
+		[ "${4:-0}" -eq 1 ] || zxfer_emit_remote_probe_failure_message >&2
 		return 1
 	fi
 	zxfer_parse_remote_capability_response "$g_zxfer_remote_probe_stdout" "$3" ||
@@ -444,11 +447,12 @@ zxfer_load_remote_capability_slot() {
 # Purpose: Select validated host capabilities, probing the host
 # at most once per host and tool scope.
 # Usage: zxfer_ensure_remote_host_capabilities HOST_SPEC [source|destination]
-# [TOOL]; without a side the host's -O/-T role picks the slot, and the scope
-# comes from zxfer_get_remote_capability_requested_tools_for_host. Publishes
-# g_zxfer_remote_capability_slot_result only for a validated cache. Returns
-# non-zero when probing or validation fails, so callers can probe directly.
-# Capability slots retain no raw wire output or duplicate active cache fields.
+# [TOOL [QUIET]]; without a side the host's -O/-T role picks the slot, and the
+# scope comes from zxfer_get_remote_capability_requested_tools_for_host.
+# Publishes g_zxfer_remote_capability_slot_result only for a validated cache.
+# Returns non-zero when probing or validation fails, so callers can probe
+# directly. Capability slots retain no raw wire output or duplicate active
+# cache fields.
 zxfer_ensure_remote_host_capabilities() {
 	l_caps_host=$1
 	l_caps_side=${2:-}
@@ -480,7 +484,7 @@ zxfer_ensure_remote_host_capabilities() {
 	fi
 
 	zxfer_fetch_remote_host_capabilities_live "$l_caps_host" "$l_caps_side" \
-		"$l_caps_tools" || return
+		"$l_caps_tools" "${4:-0}" || return
 	if [ "$l_caps_role" = origin ]; then
 		g_origin_remote_capabilities_host=$l_caps_host
 		g_origin_remote_capabilities_tools=$l_caps_tools
@@ -502,13 +506,14 @@ zxfer_ensure_remote_host_capabilities() {
 
 # Purpose: Probe a configured -O or -T host's capabilities during startup.
 # Usage: zxfer_preload_remote_host_capabilities HOST_SPEC source|destination;
-# probe stderr reaches the operator only under -v or -V.
+# ordinary probe stderr reaches the operator only under -v or -V, while fatal
+# internal errors always reach stderr and traps.
 zxfer_preload_remote_host_capabilities() {
+	l_preload_quiet=1
 	if [ "${g_option_v_verbose:-0}" -eq 1 ] || [ "${g_option_V_very_verbose:-0}" -eq 1 ]; then
-		zxfer_ensure_remote_host_capabilities "$1" "${2:-}" >/dev/null
-		return
+		l_preload_quiet=0
 	fi
-	zxfer_ensure_remote_host_capabilities "$1" "${2:-}" >/dev/null 2>&1
+	zxfer_ensure_remote_host_capabilities "$1" "${2:-}" "" "$l_preload_quiet"
 }
 
 ################################################################################
@@ -524,7 +529,7 @@ zxfer_get_os() {
 	g_zxfer_os_result=""
 	if [ -z "$1" ]; then
 		g_zxfer_os_result=$(uname) || return
-	elif zxfer_ensure_remote_host_capabilities "$1" "${2:-}" >/dev/null; then
+	elif zxfer_ensure_remote_host_capabilities "$1" "${2:-}"; then
 		case $g_zxfer_remote_capability_slot_result in
 		origin) g_zxfer_os_result=$g_origin_remote_capabilities_os ;;
 		target) g_zxfer_os_result=$g_target_remote_capabilities_os ;;
@@ -552,7 +557,6 @@ zxfer_resolve_cli_command_safe() {
 		g_zxfer_resolved_cli_command_result=$g_zxfer_literal_token_error_result
 		return 1
 	fi
-	zxfer_split_tokens_into_result "$2"
 	l_cli_tokens=$g_zxfer_split_tokens_result
 	if [ -z "$l_cli_tokens" ]; then
 		g_zxfer_resolved_cli_command_result="Required dependency \"$l_cli_label\" must not be empty or whitespace-only."
@@ -592,7 +596,7 @@ zxfer_resolve_remote_required_tool() {
 
 	l_tool_found_in_cache=0
 	if zxfer_ensure_remote_host_capabilities "$l_tool_host" "$l_tool_side" \
-		"$l_tool_name" >/dev/null; then
+		"$l_tool_name"; then
 		l_tool_slot_records=""
 		case $g_zxfer_remote_capability_slot_result in
 		origin) l_tool_slot_records=$g_origin_remote_capabilities_tool_records ;;
@@ -606,25 +610,30 @@ zxfer_resolve_remote_required_tool() {
 		fi
 	fi
 	if [ "$l_tool_found_in_cache" -eq 0 ]; then
-		g_zxfer_profile_remote_cli_tool_direct_probes=$((g_zxfer_profile_remote_cli_tool_direct_probes + 1))
-		zxfer_escape_single_quotes_into_result "$l_tool_name"
-		l_tool_probe_cmd="l_path=\$(command -v '$g_zxfer_escaped_single_quotes_result' 2>/dev/null); l_status=\$?;"
-		l_tool_probe_cmd="$l_tool_probe_cmd if [ \"\$l_status\" -eq 0 ]; then printf '%s\n' \"\$l_path\";"
-		l_tool_probe_cmd="$l_tool_probe_cmd elif [ \"\$l_status\" -eq 1 ]; then exit 10; else exit \"\$l_status\"; fi"
-		zxfer_run_remote_probe_script "$l_tool_host" "$l_tool_side" "$l_tool_probe_cmd"
-		case $? in
-		0)
-			zxfer_validate_resolved_tool_path "$g_zxfer_remote_probe_stdout" \
-				"$l_tool_label" "host $l_tool_host"
-			return
-			;;
-		10) l_tool_status=1 ;;
+		case $l_tool_name in
+		'' | -*) l_tool_status=1 ;;
 		*)
-			if [ -n "${g_zxfer_remote_probe_stderr:-}" ]; then
-				g_zxfer_required_tool_result=$g_zxfer_remote_probe_stderr
-				return 1
-			fi
-			l_tool_status=2
+			g_zxfer_profile_remote_cli_tool_direct_probes=$((g_zxfer_profile_remote_cli_tool_direct_probes + 1))
+			zxfer_escape_single_quotes_into_result "$l_tool_name"
+			l_tool_probe_cmd="l_path=\$(command -v '$g_zxfer_escaped_single_quotes_result' 2>/dev/null); l_status=\$?;"
+			l_tool_probe_cmd="$l_tool_probe_cmd if [ \"\$l_status\" -eq 0 ]; then printf '%s\n' \"\$l_path\";"
+			l_tool_probe_cmd="$l_tool_probe_cmd elif [ \"\$l_status\" -eq 1 ]; then exit 10; else exit \"\$l_status\"; fi"
+			zxfer_run_remote_probe_script "$l_tool_host" "$l_tool_side" "$l_tool_probe_cmd"
+			case $? in
+			0)
+				zxfer_validate_resolved_tool_path "$g_zxfer_remote_probe_stdout" \
+					"$l_tool_label" "host $l_tool_host"
+				return
+				;;
+			10) l_tool_status=1 ;;
+			*)
+				if [ -n "${g_zxfer_remote_probe_stderr:-}" ]; then
+					g_zxfer_required_tool_result=$g_zxfer_remote_probe_stderr
+					return 1
+				fi
+				l_tool_status=2
+				;;
+			esac
 			;;
 		esac
 	fi

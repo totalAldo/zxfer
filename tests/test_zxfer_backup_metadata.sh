@@ -2007,6 +2007,31 @@ test_read_remote_backup_file_classifies_missing_remote_cat_as_dependency_when_g_
 	)
 	assertEquals "'set' '--' '/secure/bin:/usr/bin' 'origin.example' '$file' 'metadata' '98' 'id' 'ls' 'awk';" \
 		"$l_resolved_first_line"
+
+	# zxfer_validate_backup_dir_path clears g_zxfer_stripped_path_result on failure,
+	# and write_backup_properties prepares the directory once when forwarded dir == primary dir.
+	(
+		g_zxfer_stripped_path_result=stale
+		zxfer_validate_backup_dir_path "/bad/../dir" && exit 1
+		[ -z "$g_zxfer_stripped_path_result" ] || exit 2
+		l_prep_log="$TEST_TMPDIR/same_dir_prep.log"
+		: >"$l_prep_log"
+		g_backup_storage_root="$TEST_TMPDIR_PHYSICAL/same_dir_store"
+		g_backup_file_extension=".zxfer_backup_info"
+		g_option_T_target_host="target.example"
+		g_initial_source="tank/src"
+		g_initial_source_had_trailing_slash=1
+		g_destination="tank/src"
+		g_backup_file_contents="child1	compression=lz4"
+		zxfer_resolve_cli_command_safe() { g_zxfer_resolved_cli_command_result="cat"; }
+		zxfer_build_remote_backup_dir_prepare_cmd() { printf '%s\n' "$1" >>"$l_prep_log"; }
+		zxfer_build_backup_pair_write_cmd() { printf 'ok'; }
+		zxfer_run_remote_backup_script() { printf 'calls=%s\n' "$(wc -l <"$l_prep_log" | tr -d ' ')"; }
+		zxfer_write_backup_properties
+	) >"$TEST_TMPDIR/same_dir_write.out"
+	assertEquals 0 "$?"
+	assertEquals "Identical primary/forwarded dir prepares remote directory once." \
+		"calls=1" "$(cat "$TEST_TMPDIR/same_dir_write.out")"
 }
 
 # shellcheck source=tests/shunit2/shunit2

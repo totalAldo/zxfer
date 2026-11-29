@@ -1534,7 +1534,7 @@ EOF
 		)
 	)
 	assertEquals "Fallback retains its raw and pre-sorted listings and releases reaped proof resources despite helper scratch changes." \
-		"status=1 timers=1,2,4
+		"status=1 timers=1,1,3
 raw retained
 sorted retained
 producer records=<>" "$output"
@@ -1655,15 +1655,13 @@ test_fast_noop_fallback_reuses_sorted_destination_only_when_unfiltered_and_clean
 			"proof=1 raw=1 sorted_global=<> sorted_exists=0" "$skip_output"
 	done
 
-	# Reset clears the pre-sorted handoff, delta count result, and deferred cleanup state.
+	# Reset clears the pre-sorted handoff and delta count result.
 	g_zxfer_snapshot_discovery_destination_sorted_file="/tmp/stale.sorted"
 	g_zxfer_snapshot_delta_counts_result="3 4"
-	g_zxfer_snapshot_discovery_defer_delta_cleanup=1
-	g_zxfer_snapshot_discovery_deferred_paths="/tmp/stale.delta"
 	zxfer_reset_snapshot_discovery_state
-	assertEquals "Discovery reset should clear pre-sorted handoff, delta counts, and deferred cleanup state." \
-		"||0|" \
-		"$g_zxfer_snapshot_discovery_destination_sorted_file|$g_zxfer_snapshot_delta_counts_result|$g_zxfer_snapshot_discovery_defer_delta_cleanup|$g_zxfer_snapshot_discovery_deferred_paths"
+	assertEquals "Discovery reset should clear pre-sorted handoff and delta counts." \
+		"|" \
+		"$g_zxfer_snapshot_discovery_destination_sorted_file|$g_zxfer_snapshot_delta_counts_result"
 }
 
 # A destination/setup failure can reach release before source wait. Keep the
@@ -1717,7 +1715,7 @@ test_full_discovery_keeps_owned_paths_across_helper_scratch_mutation() {
 				g_zxfer_runtime_artifact_path_result=clobbered
 			}
 			zxfer_set_g_recursive_source_list() {
-				[ "$#" -eq 2 ] && [ "$1" = "$sorted_seen" ] && [ "$2" = "$destination_sorted_seen" ] || return 73
+				[ "$#" -eq 3 ] && [ "$1" = "$sorted_seen" ] && [ "$2" = "$destination_sorted_seen" ] && [ "$3" = defer ] || return 73
 				g_recursive_source_list=""
 				g_recursive_source_dataset_list=""
 			}
@@ -1935,8 +1933,8 @@ test_recursive_delta_workspace_allocates_filter_files_only_for_exclusions() {
 	for g_option_x_exclude_datasets in '' 'excluded$'; do
 		before_files=${g_zxfer_profile_runtime_artifact_files_created:-0}
 		zxfer_set_g_recursive_source_list "$source_tmp" "$source_tmp"
-		expected_files=3
-		[ -z "$g_option_x_exclude_datasets" ] || expected_files=5
+		expected_files=4
+		[ -z "$g_option_x_exclude_datasets" ] || expected_files=6
 		assertEquals "Delta workspace allocation with exclude [$g_option_x_exclude_datasets]." \
 			"$expected_files" "$((g_zxfer_profile_runtime_artifact_files_created - before_files))"
 	done
@@ -1985,7 +1983,7 @@ test_set_g_recursive_source_list_reports_snapshot_compare_failures() {
 	set +e
 	output=$(
 		(
-			cmp() {
+			comm() {
 				return 2
 			}
 			zxfer_throw_error() {
@@ -1997,19 +1995,18 @@ test_set_g_recursive_source_list_reports_snapshot_compare_failures() {
 	)
 	status=$?
 
-	assertEquals "Recursive delta planning should fail closed when the snapshot list comparison itself fails." \
+	assertEquals "Recursive delta planning should fail closed when the snapshot list diff itself fails." \
 		1 "$status"
-	assertContains "Recursive delta planning should report the snapshot comparison failure context." \
-		"$output" "Failed to compare source and destination snapshots for recursive delta planning."
+	assertContains "Recursive delta planning should report the snapshot diff failure context." \
+		"$output" "Failed to diff source and destination snapshots for recursive delta planning."
 }
 
 # Every staging file discovery allocates is checked: a failed allocation stops
 # discovery with its own status wherever it happens. zxfer_get_temp_file
 # throws on its own failures, so only a stub reaches these ladders.
 test_get_zfs_list_keeps_the_status_of_each_failed_temp_file_allocation() {
-	# call:status for all five workspace files, five delta files with -x, the
-	# delta rows scratch file, and the source record cache. No failed sibling
-	# can be ignored.
+	# call:status for all five workspace files, six delta files with -x, and
+	# the source record cache. No failed sibling can be ignored.
 	for l_temp_case in 1:9 2:11 3:12 4:13 5:23 6:24 7:25 8:26 9:27 10:28 11:29 12:38; do
 		(
 			g_option_x_exclude_datasets='excluded$'
@@ -2489,7 +2486,7 @@ test_source_snapshot_producers_keep_the_status_of_a_failed_setup() {
 
 	output=$(
 		(
-			zxfer_create_runtime_artifact_workspace() {
+			zxfer_get_temp_file() {
 				return 14
 			}
 			zxfer_start_source_snapshot_producer full "printf x" \

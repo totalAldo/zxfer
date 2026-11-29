@@ -332,11 +332,11 @@ $l_cleanup_wrapper_extend_new_records"
 # or 125 when a teardown step cannot be verified. Refresh is best effort: a
 # helper that forks and exits during the grace window can escape a snapshot.
 zxfer_cleanup_child_wrapper_on_signal() {
-	l_cleanup_wrapper_snapshot_status=0
+	l_cleanup_wrapper_initial_status=0
 	l_cleanup_wrapper_signal_records=$(zxfer_cleanup_child_wrapper_list_descendants) ||
-		l_cleanup_wrapper_snapshot_status=$?
-	l_cleanup_wrapper_term_status=$l_cleanup_wrapper_snapshot_status
-	if [ "$l_cleanup_wrapper_snapshot_status" -eq 0 ]; then
+		l_cleanup_wrapper_initial_status=$?
+	l_cleanup_wrapper_term_status=$l_cleanup_wrapper_initial_status
+	if [ "$l_cleanup_wrapper_initial_status" -eq 0 ]; then
 		zxfer_cleanup_child_wrapper_signal_descendant_records \
 			"$l_cleanup_wrapper_signal_records" TERM >/dev/null 2>&1 ||
 			l_cleanup_wrapper_term_status=$?
@@ -347,7 +347,7 @@ zxfer_cleanup_child_wrapper_on_signal() {
 	fi
 
 	zxfer_cleanup_child_wrapper_abort_grace_wait
-	l_cleanup_wrapper_teardown_status=$l_cleanup_wrapper_snapshot_status
+	l_cleanup_wrapper_teardown_status=$l_cleanup_wrapper_initial_status
 	# STOP the direct child before the refreshed ancestry snapshots. A failed
 	# STOP counts only while that un-waited child is still alive.
 	if [ -n "${l_cleanup_wrapper_child_pid:-}" ] &&

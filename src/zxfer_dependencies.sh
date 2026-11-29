@@ -102,7 +102,7 @@ zxfer_apply_secure_path() {
 zxfer_find_tool_in_path() {
 	g_zxfer_tool_path_result=""
 	case $1 in
-	'') return 1 ;;
+	'' | -*) return 1 ;;
 	*/*)
 		[ -f "$1" ] && [ -x "$1" ] || return 1
 		g_zxfer_tool_path_result=$1
@@ -146,11 +146,8 @@ zxfer_validate_resolved_tool_path() {
 			;;
 		esac
 	done
-	while :; do
-		case $l_validated_tool_path in
-		*"$ZXFER_LF") l_validated_tool_path=${l_validated_tool_path%"$ZXFER_LF"} ;;
-		*) break ;;
-		esac
+	while [ "${l_validated_tool_path%"$ZXFER_LF"}" != "$l_validated_tool_path" ]; do
+		l_validated_tool_path=${l_validated_tool_path%"$ZXFER_LF"}
 	done
 
 	l_validated_tool_problem=""

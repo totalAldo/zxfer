@@ -43,9 +43,7 @@
 #   g_zxfer_snapshot_discovery_destination_sorted_file), the destination
 #   listing stderr scratch file, the staged snapshot record files
 #   (g_zxfer_source_snapshot_record_cache_file,
-#   g_zxfer_destination_snapshot_record_cache_file), the deferred full-discovery
-#   delta cleanup state (g_zxfer_snapshot_discovery_defer_delta_cleanup,
-#   g_zxfer_snapshot_discovery_deferred_paths), the recursive work lists
+#   g_zxfer_destination_snapshot_record_cache_file), the recursive work lists
 #   (g_recursive_source_list, g_recursive_source_dataset_list,
 #   g_recursive_destination_extra_dataset_list), and the in-shell results
 #   g_zxfer_parallel_source_job_check_result,
@@ -337,33 +335,31 @@ zxfer_start_source_snapshot_producer() {
 	l_producer_mode=$1
 	l_producer_sorted=$3
 	l_producer_error=${4:-}
-	if [ "$l_producer_mode" = full ]; then
-		zxfer_create_runtime_artifact_workspace discovery-producer tee-status || return "$?"
-		l_producer_workspace=$g_zxfer_runtime_artifact_path_result
-		l_producer_purpose="background source snapshot discovery helper"
-	else
-		zxfer_get_temp_file || return "$?"
-		l_producer_purpose="background source snapshot no-op proof helper"
-	fi
+	zxfer_get_temp_file || return "$?"
 	zxfer_escape_single_quotes_into_result "$g_zxfer_runtime_artifact_path_result"
 	l_producer_quoted_path="'$g_zxfer_escaped_single_quotes_result'"
 	l_producer_status_files=$l_producer_quoted_path
-	l_producer_command="{ ( $2 ); printf '%s\n' \"\$?\" > $l_producer_quoted_path; }"
+	l_producer_command="{ ( $2 ); printf '%s\n' \"\$?\" >| $l_producer_quoted_path; }"
+	l_producer_stage_cmd=""
 	if [ "$l_producer_mode" = full ]; then
-		zxfer_escape_single_quotes_into_result "$l_producer_workspace.tee-status"
-		l_producer_stage_status="'$g_zxfer_escaped_single_quotes_result'"
-		l_producer_status_files="$l_producer_status_files $l_producer_stage_status"
+		l_producer_purpose="background source snapshot discovery helper"
 		zxfer_escape_single_quotes_into_result "$5"
-		l_producer_command="$l_producer_command | { tee '$g_zxfer_escaped_single_quotes_result'; printf '%s\n' \"\$?\" > $l_producer_stage_status; }"
-	elif [ -n "${g_option_x_exclude_datasets:-}" ]; then
+		l_producer_stage_cmd="tee '$g_zxfer_escaped_single_quotes_result'"
+	else
+		l_producer_purpose="background source snapshot no-op proof helper"
+		if [ -n "${g_option_x_exclude_datasets:-}" ]; then
+			zxfer_escape_single_quotes_into_result "$g_option_x_exclude_datasets"
+			l_producer_exclude_env="ZXFER_AWK_DESTINATION_DATASET='' ZXFER_AWK_INITIAL_SOURCE='' ZXFER_AWK_EXCLUDE_PATTERN='$g_zxfer_escaped_single_quotes_result'"
+			zxfer_render_shell_command_from_argv "${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_RECORD_AWK"
+			l_producer_stage_cmd="$l_producer_exclude_env $g_zxfer_shell_command_result"
+		fi
+	fi
+	if [ -n "$l_producer_stage_cmd" ]; then
 		zxfer_get_temp_file || return "$?"
 		zxfer_escape_single_quotes_into_result "$g_zxfer_runtime_artifact_path_result"
 		l_producer_stage_status="'$g_zxfer_escaped_single_quotes_result'"
 		l_producer_status_files="$l_producer_status_files $l_producer_stage_status"
-		zxfer_escape_single_quotes_into_result "$g_option_x_exclude_datasets"
-		l_producer_exclude_env="ZXFER_AWK_DESTINATION_DATASET='' ZXFER_AWK_INITIAL_SOURCE='' ZXFER_AWK_EXCLUDE_PATTERN='$g_zxfer_escaped_single_quotes_result'"
-		zxfer_render_shell_command_from_argv "${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_RECORD_AWK"
-		l_producer_command="$l_producer_command | { $l_producer_exclude_env $g_zxfer_shell_command_result; printf '%s\n' \"\$?\" > $l_producer_stage_status; }"
+		l_producer_command="$l_producer_command | { $l_producer_stage_cmd; printf '%s\n' \"\$?\" >| $l_producer_stage_status; }"
 	fi
 	zxfer_escape_single_quotes_into_result "$l_producer_sorted"
 	l_producer_status_check="l_sort_status=\$?
@@ -380,7 +376,7 @@ for l_status_file in $l_producer_status_files; do
 done
 [ \"\$l_failed_status\" -eq 0 ] || exit \"\$l_failed_status\"
 exit \"\$l_sort_status\""
-	l_producer_command="$l_producer_command | LC_ALL=C sort > '$g_zxfer_escaped_single_quotes_result'
+	l_producer_command="$l_producer_command | LC_ALL=C sort >| '$g_zxfer_escaped_single_quotes_result'
 $l_producer_status_check"
 
 	zxfer_echoV "Executing command in the background: $l_producer_command"
@@ -507,7 +503,7 @@ zxfer_normalize_destination_snapshot_list() {
 	ZXFER_AWK_DESTINATION_DATASET=$1 \
 		ZXFER_AWK_INITIAL_SOURCE=$g_initial_source \
 		ZXFER_AWK_EXCLUDE_PATTERN=${4:-} \
-		"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_RECORD_AWK" "$2" >"$3" || return "$?"
+		"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_RECORD_AWK" "$2" >|"$3" || return "$?"
 	# POSIX lets sort -o name one of its own input files.
 	LC_ALL=C sort -o "$3" "$3"
 }
@@ -580,7 +576,7 @@ zxfer_write_destination_snapshot_list_to_files() {
 		list -Hr -o name,guid -t snapshot "$l_dest_list_dataset"
 	if zxfer_run_zfs_cmd_capturing_stderr destination "$g_zxfer_destination_listing_error_file" \
 		list -Hr -o name,guid -t snapshot "$l_dest_list_dataset" \
-		>"$l_dest_list_raw_file"; then
+		>|"$l_dest_list_raw_file"; then
 		zxfer_set_destination_existence_cache_entry "$l_dest_list_dataset" 1
 		# Pass on any warnings of a successful listing.
 		if [ -s "$g_zxfer_destination_listing_error_file" ]; then
@@ -637,8 +633,8 @@ zxfer_start_fast_noop_destination_producer() {
 	(
 		l_list_status=0
 		zxfer_run_destination_zfs_cmd list -Hr -o name,guid -t snapshot "$l_destination_dataset" \
-			>"$l_dest_snapshot_raw_file" 2>"$l_dest_snapshot_err_file" || l_list_status=$?
-		printf '%s\n' "$l_list_status" >"$l_dest_snapshot_status_file" 2>/dev/null || exit 1
+			>|"$l_dest_snapshot_raw_file" 2>|"$l_dest_snapshot_err_file" || l_list_status=$?
+		printf '%s\n' "$l_list_status" >|"$l_dest_snapshot_status_file" 2>/dev/null || exit 1
 		zxfer_normalize_destination_snapshot_list "$l_destination_dataset" \
 			"$l_dest_snapshot_raw_file" "$l_destination_sorted" \
 			"${g_option_x_exclude_datasets:-}" quiet
@@ -684,8 +680,6 @@ zxfer_reset_snapshot_discovery_state() {
 	g_zxfer_snapshot_discovery_destination_listing_file=""
 	g_zxfer_snapshot_discovery_destination_sorted_file=""
 	g_zxfer_snapshot_delta_counts_result=""
-	g_zxfer_snapshot_discovery_defer_delta_cleanup=0
-	g_zxfer_snapshot_discovery_deferred_paths=""
 }
 
 # Purpose: List the destination's datasets, on the -T host when one is given,
@@ -728,7 +722,7 @@ zxfer_filter_snapshot_file_with_excludes() {
 	ZXFER_AWK_DESTINATION_DATASET="" \
 		ZXFER_AWK_INITIAL_SOURCE="" \
 		ZXFER_AWK_EXCLUDE_PATTERN=${g_option_x_exclude_datasets:-} \
-		"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_RECORD_AWK" "$1" >"$2"
+		"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_RECORD_AWK" "$1" >|"$2"
 }
 
 # Purpose: Print a file's lines in reverse order.
@@ -754,7 +748,7 @@ zxfer_reverse_file_lines() {
 	l_reverse_status=0
 	# grep -n prefixes every line, including empty ones, with "number:".
 	# Finish the sort before emitting rows so a failed sort cannot look empty.
-	LC_ALL=C grep -n '^' "$1" >"$l_reverse_numbered_file" &&
+	LC_ALL=C grep -n '^' "$1" >|"$l_reverse_numbered_file" &&
 		LC_ALL=C sort -nr -o "$l_reverse_numbered_file" "$l_reverse_numbered_file" &&
 		LC_ALL=C cut -d : -f2- "$l_reverse_numbered_file" || l_reverse_status=$?
 	zxfer_cleanup_runtime_artifact_path "$l_reverse_numbered_file"
@@ -831,7 +825,7 @@ zxfer_collect_snapshot_delta_lists() {
 		END {
 			if (has_diff && ((close(missing_file) != 0) + (close(extra_file) != 0))) exit 1
 			print "0\t" (missing + 0) "\t" (extra + 0)
-		}' "$@" >"$l_delta_collect_rows" || return "$?"
+		}' "$@" >|"$l_delta_collect_rows" || return "$?"
 
 	l_delta_collect_sorted=$(LC_ALL=C sort -u "$l_delta_collect_rows") || return "$?"
 	l_delta_collect_missing_count=""
@@ -940,12 +934,17 @@ zxfer_report_recursive_snapshot_delta() {
 		l_report_delta_list=$g_recursive_source_list
 		[ "$l_report_delta_side" = source ] || l_report_delta_list=$g_recursive_destination_extra_dataset_list
 		[ -n "$l_report_delta_list" ] || continue
+		zxfer_split_begin "$ZXFER_LF"
+		# Word splitting on $ZXFER_LF only; blank/whitespace-only lines stay skipped.
+		# shellcheck disable=SC2086 # zxfer_split_begin sets noglob and splits on $ZXFER_LF.
+		set -- $l_report_delta_list
+		zxfer_split_end
 		l_report_delta_count=0
-		while IFS=" $ZXFER_TAB" read -r l_report_delta_token l_report_delta_rest; do
-			[ -z "$l_report_delta_token" ] || l_report_delta_count=$((l_report_delta_count + 1))
-		done <<EOF
-$l_report_delta_list
-EOF
+		for l_report_delta_item in "$@"; do
+			case $l_report_delta_item in
+			*[!" $ZXFER_TAB"]*) l_report_delta_count=$((l_report_delta_count + 1)) ;;
+			esac
+		done
 		if [ "$l_report_delta_side" = source ]; then
 			l_report_delta_source_dataset_count=$l_report_delta_count
 		else
@@ -1017,26 +1016,28 @@ EOF
 	fi
 
 	[ "${g_option_V_very_verbose:-0}" -eq 1 ] || return 0
-	echo "====================================================================="
-	echo "====== Snapshots present in source but missing in destination ======"
+	printf '%s\n' \
+		"=====================================================================" \
+		"====== Snapshots present in source but missing in destination ======"
 	[ -s "$l_report_delta_missing_file" ] && cat "$l_report_delta_missing_file"
-	echo "====== Source datasets that differ from destination ======"
-	echo "g_recursive_source_list:"
-	printf '%s\n' "$g_recursive_source_list"
-	echo "Source dataset count: $l_report_delta_source_dataset_count"
-	echo "====================================================================="
-	echo "====== Extra Destination snapshots not in source ======"
+	printf '%s\n' \
+		"====== Source datasets that differ from destination ======" \
+		"g_recursive_source_list:" \
+		"$g_recursive_source_list" \
+		"Source dataset count: $l_report_delta_source_dataset_count" \
+		"=====================================================================" \
+		"====== Extra Destination snapshots not in source ======"
 	[ -s "$l_report_delta_extra_file" ] && cat "$l_report_delta_extra_file"
-	echo "====== Destination datasets with extra snapshots not in source ======"
+	printf '%s\n' "====== Destination datasets with extra snapshots not in source ======"
 	if [ "$g_recursive_destination_extra_dataset_list" != "" ]; then
 		printf '%s\n' "$g_recursive_destination_extra_dataset_list"
 	fi
-	echo "====================================================================="
+	printf '%s\n' "====================================================================="
 }
 
 # Purpose: Diff the source and destination snapshot listings and publish the
 # recursive work lists.
-# Usage: zxfer_set_g_recursive_source_list SORTED_SOURCE SORTED_DESTINATION
+# Usage: zxfer_set_g_recursive_source_list SORTED_SOURCE SORTED_DESTINATION [defer]
 # Publishes g_recursive_source_list, g_recursive_destination_extra_dataset_list
 # and, when later work needs it, g_recursive_source_dataset_list, all without
 # -x matches. Recursive -d work excludes datasets absent from a successful
@@ -1045,17 +1046,16 @@ EOF
 zxfer_set_g_recursive_source_list() {
 	l_delta_source_file=$1
 	l_delta_destination_file=$2
+	l_delta_defer=${3:-}
 	[ -f "$l_delta_source_file" ] ||
 		zxfer_throw_error "Failed to locate staged sorted source snapshots for recursive delta planning."
 
 	# The primary file is scratch for the diff, dataset sort and live inventory.
-	set -- missing extra
+	set -- missing extra rows
 	[ -z "${g_option_x_exclude_datasets:-}" ] || set -- "$@" filtered-source filtered-destination
 	zxfer_create_runtime_artifact_workspace discovery-delta "$@" || return "$?"
 	l_delta_workspace=$g_zxfer_runtime_artifact_path_result
 	l_delta_stage_files=$g_zxfer_temp_file_group_result
-	[ "${g_zxfer_snapshot_discovery_defer_delta_cleanup:-0}" -ne 1 ] ||
-		g_zxfer_snapshot_discovery_deferred_paths=$l_delta_stage_files
 
 	# -x first drops excluded records, so differences confined to excluded
 	# datasets cannot keep a run from comparing as a no-op.
@@ -1068,32 +1068,12 @@ zxfer_set_g_recursive_source_list() {
 		l_delta_destination_file=$l_delta_workspace.filtered-destination
 	fi
 
-	# Equal listings leave both freshly allocated delta files empty.
+	# Equal listings leave both freshly allocated delta files and diff empty.
 	l_delta_diff_file=""
-	l_delta_rows_file=$l_delta_workspace
-	l_delta_compare_status=0
-	cmp -s "$l_delta_source_file" "$l_delta_destination_file" || l_delta_compare_status=$?
-	case $l_delta_compare_status in
-	0) ;;
-	1)
-		LC_ALL=C comm -3 "$l_delta_source_file" "$l_delta_destination_file" >"$l_delta_workspace" ||
-			zxfer_throw_error "Failed to diff source and destination snapshots for recursive delta planning." "$?"
-		l_delta_diff_file=$l_delta_workspace
-		zxfer_get_temp_file discovery-delta-rows || {
-			l_delta_rows_status=$?
-			[ "${g_zxfer_snapshot_discovery_defer_delta_cleanup:-0}" -eq 1 ] ||
-				zxfer_cleanup_runtime_artifact_path_list "$l_delta_stage_files"
-			return "$l_delta_rows_status"
-		}
-		l_delta_rows_file=$g_zxfer_runtime_artifact_path_result
-		l_delta_stage_files=$l_delta_stage_files$ZXFER_LF$l_delta_rows_file
-		[ "${g_zxfer_snapshot_discovery_defer_delta_cleanup:-0}" -ne 1 ] ||
-			g_zxfer_snapshot_discovery_deferred_paths=$l_delta_stage_files
-		;;
-	*)
-		zxfer_throw_error "Failed to compare source and destination snapshots for recursive delta planning." "$l_delta_compare_status"
-		;;
-	esac
+	l_delta_rows_file=$l_delta_workspace.rows
+	LC_ALL=C comm -3 "$l_delta_source_file" "$l_delta_destination_file" >|"$l_delta_workspace" ||
+		zxfer_throw_error "Failed to diff source and destination snapshots for recursive delta planning." "$?"
+	[ ! -s "$l_delta_workspace" ] || l_delta_diff_file=$l_delta_workspace
 
 	l_delta_inventory_mode=none
 	if zxfer_snapshot_discovery_needs_source_dataset_inventory ""; then
@@ -1124,7 +1104,7 @@ zxfer_set_g_recursive_source_list() {
 		# Snapshot rows cannot distinguish an absent dataset from an existing
 		# dataset with no snapshots. List datasets before admitting -d work.
 		zxfer_run_source_zfs_cmd list -Hr -t filesystem,volume -o name "$g_initial_source" \
-			>"$l_delta_workspace" ||
+			>|"$l_delta_workspace" ||
 			zxfer_throw_error "Failed to retrieve source dataset inventory for recursive destination snapshot cleanup." "$?"
 		# Validate the root before trusting any absence, then label each extra
 		# dataset for retention or a notice through the reporting helper.
@@ -1169,7 +1149,7 @@ EOF
 	if [ "$g_recursive_source_list" = "" ]; then
 		zxfer_echov "No new snapshots to transfer during discovery for [$g_initial_source]."
 	fi
-	[ "${g_zxfer_snapshot_discovery_defer_delta_cleanup:-0}" -eq 1 ] ||
+	[ "$l_delta_defer" = defer ] ||
 		zxfer_cleanup_runtime_artifact_path_list "$l_delta_stage_files"
 }
 
@@ -1322,7 +1302,7 @@ zxfer_try_fast_recursive_noop_discovery() {
 	l_fast_noop_owner_status=0
 
 	zxfer_profile_start_timer
-	l_fast_noop_owner_source_start_ms=$g_zxfer_profile_clock_ms
+	l_fast_noop_owner_start_ms=$g_zxfer_profile_clock_ms
 	if zxfer_build_source_snapshot_name_list_cmd; then
 		l_fast_noop_source_cmd=$g_zxfer_shell_command_result
 		g_source_snapshot_list_cmd=$l_fast_noop_source_cmd
@@ -1338,8 +1318,6 @@ zxfer_try_fast_recursive_noop_discovery() {
 
 	if [ "$l_fast_noop_owner_status" -eq 0 ]; then
 		l_fast_noop_owner_source_pid=$g_last_background_pid
-		zxfer_profile_start_timer
-		l_fast_noop_owner_destination_start_ms=$g_zxfer_profile_clock_ms
 		zxfer_start_fast_noop_destination_producer \
 			"$l_fast_noop_workspace.destination" "$l_fast_noop_workspace.destination-error" \
 			"$l_fast_noop_workspace.status" "$l_fast_noop_workspace.raw" ||
@@ -1353,10 +1331,10 @@ zxfer_try_fast_recursive_noop_discovery() {
 		l_fast_noop_owner_destination_pid=$g_last_background_pid
 		l_fast_noop_owner_source_status=0
 		zxfer_wait_for_snapshot_discovery_producer "$l_fast_noop_owner_source_pid" \
-			"$l_fast_noop_owner_source_start_ms" source || l_fast_noop_owner_source_status=$?
+			"$l_fast_noop_owner_start_ms" source || l_fast_noop_owner_source_status=$?
 		l_fast_noop_owner_destination_status=0
 		zxfer_wait_for_snapshot_discovery_producer "$l_fast_noop_owner_destination_pid" \
-			"$l_fast_noop_owner_destination_start_ms" destination || l_fast_noop_owner_destination_status=$?
+			"$l_fast_noop_owner_start_ms" destination || l_fast_noop_owner_destination_status=$?
 		l_fast_noop_compare_start_ms=$g_zxfer_profile_clock_ms
 		g_last_background_pid=""
 
@@ -1498,13 +1476,10 @@ zxfer_run_full_snapshot_discovery() {
 	fi
 	if [ "$l_full_owner_status" -eq 0 ]; then
 		l_full_owner_inventory_attempted=0
-		g_zxfer_snapshot_discovery_defer_delta_cleanup=1
-		g_zxfer_snapshot_discovery_deferred_paths=""
-		zxfer_set_g_recursive_source_list "$l_full_workspace.sorted" "$l_full_workspace_mapped" || l_full_owner_status=$?
-		g_zxfer_snapshot_discovery_defer_delta_cleanup=0
-		[ -z "$g_zxfer_snapshot_discovery_deferred_paths" ] ||
-			l_full_workspace_paths=$l_full_workspace_paths$ZXFER_LF$g_zxfer_snapshot_discovery_deferred_paths
-		g_zxfer_snapshot_discovery_deferred_paths=""
+		g_zxfer_temp_file_group_result=""
+		zxfer_set_g_recursive_source_list "$l_full_workspace.sorted" "$l_full_workspace_mapped" defer || l_full_owner_status=$?
+		[ -z "$g_zxfer_temp_file_group_result" ] ||
+			l_full_workspace_paths=$l_full_workspace_paths$ZXFER_LF$g_zxfer_temp_file_group_result
 		zxfer_profile_stop_timer "$l_full_owner_diff_start_ms"
 		g_zxfer_profile_snapshot_diff_sort_ms=$((g_zxfer_profile_snapshot_diff_sort_ms + g_zxfer_profile_elapsed_ms))
 
@@ -1531,7 +1506,7 @@ zxfer_run_full_snapshot_discovery() {
 					zxfer_record_last_command_opaque
 				fi
 				zxfer_reverse_file_lines "$l_full_workspace" \
-					>"$g_zxfer_source_snapshot_record_cache_file" || {
+					>|"$g_zxfer_source_snapshot_record_cache_file" || {
 					l_full_owner_status=$?
 					zxfer_throw_error "Failed to stage source snapshot record cache." "$l_full_owner_status"
 				}

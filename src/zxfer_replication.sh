@@ -105,9 +105,8 @@ zxfer_rollback_destination_to_last_common_snapshot() {
 	esac
 	l_rollback_snapshot=$g_actual_dest@${l_rollback_path#*@}
 	zxfer_echov "Rolling back $g_actual_dest to last common snapshot [$l_rollback_snapshot] after deletions."
-	if ! zxfer_run_destination_zfs_cmd rollback -r "$l_rollback_snapshot"; then
-		zxfer_throw_error "Failed to roll back destination [$g_actual_dest] to $l_rollback_snapshot after deleting snapshots."
-	fi
+	zxfer_run_destination_zfs_cmd rollback -r "$l_rollback_snapshot" ||
+		zxfer_throw_error "Failed to roll back destination [$g_actual_dest] to $l_rollback_snapshot after deleting snapshots." "$?"
 }
 
 # Purpose: Seed a missing or snapshot-less destination with the first pending
@@ -240,7 +239,7 @@ zxfer_newsnap() {
 		return
 	fi
 	zxfer_echov "$l_cmd"
-	zxfer_run_source_zfs_cmd "$@" || zxfer_throw_error "Error when executing command."
+	zxfer_run_source_zfs_cmd "$@" || zxfer_throw_error "Error when executing command." "$?"
 	g_zxfer_new_snapshot_taken=1
 }
 
@@ -536,13 +535,31 @@ a single filesystem and its children recursively, but not both -N and -R at the 
 	g_initial_source=$g_zxfer_stripped_path_result
 
 	# Dataset names hold no control bytes and are relative to a pool, never
-	# filesystem paths. The explicit tab, CR and LF arms cover shells whose
-	# patterns lack [:cntrl:].
+	# filesystem paths. Check byte-wise in LC_ALL=C under fast-path shells,
+	# or via zxfer_escape_report_value_into_result on posh (no [:cntrl:]).
 	for l_root_operand in "$g_initial_source" "$g_destination"; do
+		l_root_has_ctrl=0
 		case $l_root_operand in
-		*[[:cntrl:]]* | *"$ZXFER_TAB"* | *"$ZXFER_CR"* | *"$ZXFER_LF"*)
-			zxfer_throw_usage_error "Source and destination must not contain control characters."
+		*"$ZXFER_TAB"* | *"$ZXFER_CR"* | *"$ZXFER_LF"*) l_root_has_ctrl=1 ;;
+		*)
+			if [ "${g_zxfer_report_fast_path:-0}" = 1 ]; then
+				zxfer_lc_all_c_begin
+				case $l_root_operand in
+				*[[:cntrl:]]*) l_root_has_ctrl=1 ;;
+				esac
+				zxfer_lc_all_c_end
+			else
+				zxfer_replace_all_into_result "$l_root_operand" "\\" "\\\\"
+				l_root_plain_escaped=$g_zxfer_replace_all_result
+				zxfer_escape_report_value_into_result "$l_root_operand"
+				[ "$g_zxfer_escaped_report_value_result" = "$l_root_plain_escaped" ] ||
+					l_root_has_ctrl=1
+			fi
 			;;
+		esac
+		[ "$l_root_has_ctrl" -eq 0 ] ||
+			zxfer_throw_usage_error "Source and destination must not contain control characters."
+		case $l_root_operand in
 		/*) zxfer_throw_usage_error "Source and destination must not begin with \"/\". Note the example." ;;
 		esac
 	done
@@ -575,10 +592,6 @@ zxfer_initialize_replication_context() {
 	fi
 
 	zxfer_refresh_dataset_iteration_state
-
-	if zxfer_unsupported_property_scan_is_required; then
-		zxfer_calculate_unsupported_properties
-	fi
 }
 
 # Purpose: Rediscover snapshots and rebuild the dataset lists and property
@@ -622,9 +635,8 @@ EOF
 	# ssh inside these loops must not read the list.
 	while IFS= read -r l_migration_source; do
 		[ -n "$l_migration_source" ] || continue
-		if ! l_migration_mounted=$(zxfer_run_source_zfs_cmd get -Ho value mounted "$l_migration_source" </dev/null); then
-			zxfer_throw_error "Couldn't determine whether source $l_migration_source is mounted."
-		fi
+		l_migration_mounted=$(zxfer_run_source_zfs_cmd get -Ho value mounted "$l_migration_source" </dev/null) ||
+			zxfer_throw_error "Couldn't determine whether source $l_migration_source is mounted." "$?"
 		if [ "$l_migration_mounted" != "yes" ]; then
 			zxfer_throw_usage_error "The source filesystem is not mounted, cannot use -m."
 		fi
@@ -635,10 +647,11 @@ EOF
 	while IFS= read -r l_migration_source; do
 		[ -n "$l_migration_source" ] || continue
 		zxfer_echov "Unmounting $l_migration_source."
-		if ! zxfer_run_source_zfs_cmd unmount "$l_migration_source" </dev/null; then
+		zxfer_run_source_zfs_cmd unmount "$l_migration_source" </dev/null || {
+			l_migration_unmount_status=$?
 			zxfer_relaunch
-			zxfer_throw_error "Couldn't unmount source $l_migration_source."
-		fi
+			zxfer_throw_error "Couldn't unmount source $l_migration_source." "$l_migration_unmount_status"
+		}
 	done <<EOF
 ${g_recursive_source_list:-}
 EOF
@@ -706,6 +719,13 @@ zxfer_perform_grandfather_protection_checks() {
 		l_grandfather_sources="$l_grandfather_sources
 ${g_recursive_destination_extra_dataset_list:-}"
 	fi
+	case $l_grandfather_sources in
+	*[!" $ZXFER_TAB$ZXFER_LF"]*) ;;
+	*)
+		zxfer_echov "Grandfather check passed."
+		return 0
+		;;
+	esac
 	# The preflight visits only snapshot work, in its original order. It reads
 	# the full queue's plans without rebuilding slices or planning again.
 	l_grandfather_rows=$(
@@ -755,6 +775,10 @@ zxfer_run_zfs_mode() {
 	if [ "${g_zxfer_new_snapshot_taken:-0}" != 1 ]; then
 		zxfer_maybe_capture_preflight_snapshot
 		zxfer_prepare_migration_services
+	fi
+	if zxfer_unsupported_property_scan_is_required; then
+		zxfer_set_failure_stage "snapshot discovery"
+		zxfer_calculate_unsupported_properties
 	fi
 	# Discovery and -m preparation name their own stages; failures from here
 	# on that set none (the -g pre-pass, planning) are replication failures.

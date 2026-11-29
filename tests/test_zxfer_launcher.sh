@@ -269,6 +269,17 @@ main -x -h -R tank/src backup/dst" "$(sed 's/ prescan=.*//' "$log_path")"
 		assertContains "zxfer $l_help_args must print the usage." "$l_help_out" "usage:"
 		assertEquals "zxfer $l_help_args must stop before zxfer_main." "" "$(cat "$log_path")"
 	done
+
+	for l_bad_args in "-Q -h" "--host origin -R tank/src backup/dst"; do
+		: >"$log_path"
+		# shellcheck disable=SC2086 # One argument per word on purpose.
+		l_bad_out=$(ZXFER_TEST_LOG=$log_path "$fixture_dir/zxfer" $l_bad_args 2>&1)
+		assertEquals "Invalid args ($l_bad_args) with h must reach zxfer_main rather than exiting 0 in prescan." \
+			0 "$?"
+		assertNotContains "Invalid args ($l_bad_args) must not emit prescan usage." "$l_bad_out" "usage:"
+		assertContains "Invalid args ($l_bad_args) must be forwarded to zxfer_main for CLI error handling." \
+			"$(cat "$log_path")" "main $l_bad_args"
+	done
 }
 
 # The prescan knows which options take a value only through its option

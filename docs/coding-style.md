@@ -168,7 +168,7 @@ The project priority order still applies:
   stages.
 - Prefer existing output helpers such as `zxfer_echov`, `zxfer_echoV`, and `zxfer_throw_error*`
   instead of printing new ad hoc messages. Print a value that may hold
-  untrusted bytes, such as a property value, through `zxfer_escape_report_value`
+  untrusted bytes, such as a property value, through `zxfer_escape_or_quote_report_value`
   or `zxfer_echoV_escaped`, and print variable text with `printf '%s\n'`, not
   `echo`, whose backslash expansion differs between shells.
 - Keep stdout/stderr behavior stable unless a compatibility change is
@@ -186,6 +186,7 @@ The project priority order still applies:
   `zxfer_ensure_runtime_artifact_file`,
   `zxfer_create_private_temp_dir`,
   `zxfer_write_runtime_artifact_file`,
+  `zxfer_write_runtime_artifact_lines`,
   `zxfer_read_runtime_artifact_file`,
   `zxfer_cleanup_runtime_artifact_path`.
   They allocate under the one per-run 0700 temp root that trap exit removes
@@ -194,8 +195,9 @@ The project priority order still applies:
   shell under `umask 077` and noclobber, then restores the run umask recorded
   when the temp root was created, so callers must not hold a temporary umask
   across it. Helpers that overwrite a file the allocator just created use
-  `>|`. `zxfer_trap_exit` restores noclobber, noglob, `IFS`, and the run umask
-  before any cleanup, because a signal can land inside the allocator or a
+  `>|`. `zxfer_trap_exit` restores noclobber, noglob, `IFS`, `LC_ALL`
+  (`zxfer_lc_all_c_end`), and the run umask before any cleanup, because a
+  signal can land inside the allocator, report escaping, or a
   `zxfer_split_begin`/`zxfer_split_end` pair.
 - Do not add new ad hoc runtime-temp-root `mktemp` calls, hard-coded `/tmp`
   scratch paths, raw `: >"$file"` truncation, unchecked `cat "$file"`

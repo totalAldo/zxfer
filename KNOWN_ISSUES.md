@@ -145,47 +145,17 @@ provides it. Reading the name list, or the machine view, a second time costs
 one more `zfs get` per read but only narrows the window: a property created
 and removed again at the right moments still passes.
 
-### Low: report escaping passes C1 controls, and the `-U` warning prints values raw
-
-`zxfer_escape_report_value` (`src/zxfer_reporting.sh`) escapes C0 control
-bytes and DEL, but its `LC_ALL=C` `awk` passes every byte from 0x80 up
-unchanged. A C1 control character, UTF-8 encoded (`C2 80` to `C2 9F`, such as
-`C2 9B`, the 8-bit CSI) or as a raw byte, therefore reaches structured failure
-reports, `ZXFER_ERROR_LOG` and the `-v`/`-V` property lines as is, and some
-terminals (xterm, for example) act on it. This predates the 2026.09.26
-verbose escaping. Separately, with `-U` and `-v`, the warning
-`Destination does not support property NAME=VALUE` (`ZXFER_PROPERTY_RULES_AWK`
-and `zxfer_plan_property_changes` in `src/zxfer_property_transfer.sh`) prints
-the decoded value raw, one warning line per line of the value, so a value can
-print C0 control bytes and forge output lines. User properties are never
-marked unsupported, so the permission to set user properties alone cannot
-reach that warning; it needs write access to a native property on the source,
-or a hostile `-O` host. A fix would escape the UTF-8 sequences `C2 80` to
-`C2 9F` in the report escaper, and keep the `-U` warning's value encoded in
-`awk` and print it through `zxfer_escape_report_value`.
-
-### Low: `-U` checks only the types of the datasets this pass sends
-
-`zxfer_calculate_unsupported_properties` in `src/zxfer_property_transfer.sh`
-reads the types of `g_recursive_source_list` (else the initial source): the
-datasets with snapshots to send. On a partial or no-op pass a volume child with
-nothing to send is never checked, so when no other volume is in that list, the
-property pass still sets a property the destination volume does not support
-(the canned-zfs harness shows `set dedup=on` on such a child); on real ZFS that
-set fails and the run stops.
-
-### Low: `-P` cannot set or inherit a user property whose name starts with `-`
+### Low: `-P` cannot set a user property whose name starts with `-`
 
 OpenZFS accepts user property names that start with `-` (for example `-x:y`;
 only a colon is required). zxfer reads such a name (a property read alone
-names it after `--`) and creates it through `zfs create -o`. However,
-`zxfer_execute_property_plan` in `src/zxfer_property_transfer.sh` passes it
-as a bare `zfs set` or `zfs inherit` operand (`-x:y=VALUE` or `-x:y`), which
-zfs parses as an option. A `-P` run
-that must change or inherit such a property on an existing destination
-therefore stops with
-`Error when setting properties on destination filesystem.` or
-`Error when inheriting properties on destination filesystem.` and zfs's exit
+names it after `--`), creates it through `zfs create -o`, and inherits it
+through `zfs inherit --` (`zxfer_execute_property_plan` in
+`src/zxfer_property_transfer.sh`). However, `zxfer_execute_property_plan`
+still passes it as a bare `zfs set` operand (`-x:y=VALUE`), which
+zfs parses as an option. A `-P` run that must set such a property on an
+existing destination therefore stops with
+`Error when setting properties on destination filesystem.` and zfs's exit
 status. That dataset's properties are not changed, and later datasets are not
 reconciled. This predates the name-list parser.
 
@@ -193,9 +163,8 @@ reconciled. This predates the name-list parser.
 included, reject any first argument that starts with `-`, `--` included.
 Current OpenZFS parses `zfs set` options with getopt, and without `--` the
 glibc getopt on Linux also takes a dash-named item later in the list as an
-option, so putting a plain assignment first does not help. `zfs inherit`
-parses its options with getopt everywhere, so `--` should work there, but that
-is unverified. A fix needs a per-host capability test or a documented refusal.
+option, so putting a plain assignment first does not help.
+A fix needs a per-host capability test or a documented refusal for `zfs set`.
 `hostile_property_dash_name_test` stays off this path.
 
 ### Low: wrapper spawn mode cannot safely stop reaped or reparented background work
@@ -226,20 +195,6 @@ that reaches an unrelated group only if every member exited and a new group
 leader reused the PID. In both modes, the `kill -0` liveness check in
 `zxfer_wait_for_any_send_job` for a job with no status can be fooled by a
 recycled PID, so the wait keeps polling until the PID exits.
-
-### Low: an internal error in the startup capability probe can exit without a message
-
-Outside `-v`/`-V`, `zxfer_preload_remote_host_capabilities` in
-`src/zxfer_remote_hosts.sh` runs the `-O`/`-T` startup capability probe with
-stdout and stderr sent to `/dev/null`, so that an ordinary probe failure stays
-quiet until a later lookup reports it. If something inside the probe throws
-instead of returning, such as a failed scratch-file allocation, the run still
-stops with a non-zero status before any replication work, but its message is
-discarded, and under bash (macOS `/bin/sh`) so is the structured failure
-report. Rerun with `-v` to see the diagnostic. Found by review; it is the same
-pattern as the `-O -j` parallel lookup fixed on 2026-09-24. A helper
-reproduction injecting a throw with status 37 into the probe exits 37 with
-no output in quiet mode; `-v` prints the diagnostic.
 
 ### Low: a FIFO raced into a missing failure-log path can block exit
 
