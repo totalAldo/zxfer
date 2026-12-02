@@ -114,7 +114,7 @@ EOF
 # so -j can overlap independent receives; a dataset in several lists appears
 # once; a destination-only delta can be a source parent; the source datasets
 # join only a recursive property pass.
-test_build_replication_iteration_list_orders_parents_first_and_lists_each_dataset_once() {
+test_copy_filesystems_orders_parents_first_and_lists_each_dataset_once() {
 	while IFS='|' read -r row_R row_d row_property row_sources row_datasets row_extras row_list; do
 		[ -n "$row_list" ] || continue
 		g_option_R_recursive=$row_R
@@ -122,9 +122,13 @@ test_build_replication_iteration_list_orders_parents_first_and_lists_each_datase
 		g_recursive_source_list=$(printf '%b' "$row_sources")
 		g_recursive_source_dataset_list=$(printf '%b' "$row_datasets")
 		g_recursive_destination_extra_dataset_list=$(printf '%b' "$row_extras")
-		zxfer_build_replication_iteration_list "$row_property"
+		g_option_P_transfer_property=$row_property
+		output=$(
+			zxfer_process_replication_ready_queue() { printf '%s\n' "$1"; }
+			zxfer_copy_filesystems
+		)
 		assertEquals "iteration list for [$row_R|$row_d|$row_property|$row_sources|$row_datasets|$row_extras]" \
-			"$(printf '%b' "$row_list")" "$g_zxfer_replication_iteration_list_result"
+			"$(printf '%b' "$row_list")" "$output"
 	done <<'EOF'
 tank/src|1|1|tank/src|tank/src\ntank/src/child|tank/src/child\ntank/src/extra|1\ttank/src\n2\ttank/src/child\n3\ttank/src/extra
 tank/src|0|0|tank/src/j/amp\ntank/src/j/amp/root\ntank/src/j/mail\ntank/src/j/mail/root|||1\ttank/src/j/amp\n2\ttank/src/j/mail\n3\ttank/src/j/amp/root\n4\ttank/src/j/mail/root
@@ -350,7 +354,7 @@ tank/src/child"
 	saved_awk=${g_cmd_awk:-awk}
 	g_cmd_awk=false
 
-	zxfer_build_replication_iteration_list 0
+	zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
 	status=$?
 	g_cmd_awk=$saved_awk
 
@@ -363,22 +367,15 @@ test_iteration_list_fast_path_handles_empty_and_single_dataset_without_awk() {
 		(
 			g_cmd_awk=false
 			g_option_R_recursive="tank/src"
-			g_option_d_delete_destination_snapshots=1
-
-			g_recursive_source_list="tank/src"
 			g_recursive_source_dataset_list="   ${ZXFER_LF}tank/src${ZXFER_LF}${ZXFER_TAB}  "
-			g_recursive_destination_extra_dataset_list="${ZXFER_LF}tank/src${ZXFER_LF}"
-			zxfer_build_replication_iteration_list 1
+			zxfer_build_replication_iteration_list 1 "tank/src${ZXFER_LF}tank/src${ZXFER_LF}"
 			printf 'dedup=%s|<%s>\n' "$?" "$g_zxfer_replication_iteration_list_result"
 
 			g_option_R_recursive=""
-			g_option_d_delete_destination_snapshots=0
-			g_recursive_source_list="  ${ZXFER_LF}tank/my data${ZXFER_LF}${ZXFER_TAB}"
-			zxfer_build_replication_iteration_list 0
+			zxfer_build_replication_iteration_list 0 "  ${ZXFER_LF}tank/my data${ZXFER_LF}${ZXFER_TAB}"
 			printf 'space=%s|<%s>\n' "$?" "$g_zxfer_replication_iteration_list_result"
 
-			g_recursive_source_list="   ${ZXFER_LF}${ZXFER_TAB}  ${ZXFER_LF}"
-			zxfer_build_replication_iteration_list 0
+			zxfer_build_replication_iteration_list 0 "   ${ZXFER_LF}${ZXFER_TAB}  ${ZXFER_LF}"
 			printf 'empty=%s|<%s>\n' "$?" "$g_zxfer_replication_iteration_list_result"
 		)
 	)
@@ -407,7 +404,7 @@ tank/src/child"
 	output=$(
 		sort() { return 7; }
 		build_status=0
-		zxfer_build_replication_iteration_list 0 || build_status=$?
+		zxfer_build_replication_iteration_list 0 "$g_recursive_source_list" || build_status=$?
 		printf 'status=%s published=<%s> slices=<%s>\n' "$build_status" \
 			"$g_zxfer_replication_iteration_list_result" "$g_zxfer_snapshot_slice_records"
 	)
@@ -430,20 +427,20 @@ test_iteration_list_skips_grouped_split_for_single_dataset_without_grandfather()
 				g_zxfer_snapshot_slice_records="prepared"
 			}
 
-			zxfer_build_replication_iteration_list 0
+			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
 			printf 'single_no_g=%s|list=<%s>|slices=<%s:%s:%s:%s>\n' "$?" \
 				"$g_zxfer_replication_iteration_list_result" \
 				"$g_zxfer_snapshot_slice_records" "$g_zxfer_snapshot_slice_key" \
 				"$g_zxfer_snapshot_slice_source" "$g_zxfer_snapshot_slice_destination"
 
 			g_option_g_grandfather_protection=30
-			zxfer_build_replication_iteration_list 0
+			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
 			printf 'single_with_g=%s|slices=<%s>\n' "$?" "$g_zxfer_snapshot_slice_records"
 
 			g_option_g_grandfather_protection=""
 			g_recursive_source_list="tank/src
 tank/src/child"
-			zxfer_build_replication_iteration_list 0
+			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
 			printf 'multi_no_g=%s|slices=<%s>\n' "$?" "$g_zxfer_snapshot_slice_records"
 		)
 	)
@@ -506,7 +503,7 @@ rows read 3" "$output"
 
 test_grandfather_preflight_reuses_full_queue_positions_in_original_snapshot_order() {
 	g_option_g_grandfather_protection=30
-	g_recursive_source_list="tank/src/z
+	l_snapshot_sources="tank/src/z
 tank/src/a"
 	g_zxfer_replication_iteration_list_result="1	tank/src
 2	tank/src/a
@@ -522,11 +519,53 @@ tank/src/a"
 		}
 		g_zxfer_snapshot_slice_records=prepared
 		g_initial_source=tank/src
-		zxfer_perform_grandfather_protection_checks
+		zxfer_perform_grandfather_protection_checks "$l_snapshot_sources"
 	)
 	assertEquals "Preflight reuses plans in snapshot-work order, omitting property-only rows." \
 		"0:tank/src/z:4
 0:tank/src/a:2" "$(cat "$log")"
+}
+
+test_copy_filesystems_preflights_snapshot_work_at_its_full_queue_positions() {
+	g_initial_source=tank/src
+	g_destination=backup
+	g_option_R_recursive=$g_initial_source
+	g_option_P_transfer_property=1
+	g_option_d_delete_destination_snapshots=1
+	g_option_g_grandfather_protection=30
+	g_recursive_source_dataset_list="tank/src
+tank/src/a
+tank/src/p"
+	g_recursive_source_list="tank/src/z
+tank/src/a
+tank/src/z"
+	g_recursive_destination_extra_dataset_list="tank/src/a
+tank/src/extra
+tank/src/extra"
+	zxfer_test_stage_source_records "tank/src/z@send	101
+tank/src/a@send	102"
+	g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/preflight_destination.records"
+	printf 'backup/src/extra@old\t103\n' >"$g_zxfer_destination_snapshot_record_cache_file"
+
+	output=$(
+		zxfer_enforce_destination_divergence_contract() {
+			printf 'inspect %s at %s\n' "$1" "$g_zxfer_snapshot_slice_key"
+		}
+		zxfer_prepare_snapshot_delete_creation_state() { printf 'protect %s\n' "$g_zxfer_plan_destroy_target"; }
+		zxfer_process_replication_ready_queue() { printf 'queue\n%s\n' "$1"; }
+		zxfer_copy_filesystems
+	)
+	assertEquals "Preflight must use each snapshot dataset's prepared plan once, including extra-only deletes, and skip property-only datasets." \
+		"inspect tank/src/z at 4
+inspect tank/src/a at 2
+inspect tank/src/extra at 5
+protect backup/src/extra@old
+queue
+1	tank/src
+2	tank/src/a
+3	tank/src/p
+4	tank/src/z
+5	tank/src/extra" "$output"
 }
 
 test_copy_filesystems_replays_each_seeded_dataset_once_in_sorted_order() {
@@ -727,9 +766,7 @@ tank/src/b"
 			printf 'send %s -> %s (%s)\n' "$1" "$2" "$3" >>"$l_send_log"
 		}
 
-		zxfer_build_replication_iteration_list 0
-		zxfer_perform_grandfather_protection_checks
-		zxfer_process_replication_ready_queue "$g_zxfer_replication_iteration_list_result" 0
+		zxfer_copy_filesystems
 	)
 	l_run_status=$?
 	assertEquals "Multi-dataset -d -F -g pre-pass and delete pass should succeed." 0 "$l_run_status"
@@ -787,8 +824,8 @@ tank/src/a"
 					"$g_zxfer_failure_stage" "$1"
 				exit "${2:-1}"
 			}
-			zxfer_build_replication_iteration_list 0
-			zxfer_perform_grandfather_protection_checks
+			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
+			zxfer_perform_grandfather_protection_checks "$g_recursive_source_list"
 		) 2>&1
 	) || l_case1_status=$?
 	assertEquals "Row 1 divergence must fail closed." 1 "$l_case1_status"
@@ -836,8 +873,8 @@ tank/src/a"
 					"$g_zxfer_failure_current_destination" "$1"
 				exit "${2:-1}"
 			}
-			zxfer_build_replication_iteration_list 0
-			zxfer_perform_grandfather_protection_checks
+			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
+			zxfer_perform_grandfather_protection_checks "$g_recursive_source_list"
 		) 2>&1
 	) || l_case2_status=$?
 	assertEquals "Row 1 -g refusal must stop with usage status 2." 2 "$l_case2_status"
@@ -892,8 +929,8 @@ tank/src/b"
 					"$g_zxfer_failure_current_destination" "$g_zxfer_failure_stage"
 				exit "${2:-1}"
 			}
-			zxfer_build_replication_iteration_list 0
-			zxfer_perform_grandfather_protection_checks
+			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
+			zxfer_perform_grandfather_protection_checks "$g_recursive_source_list"
 		) 2>&1
 	) || l_case3_status=$?
 	assertEquals "Row 2 divergence must fail before row 3's deferred -g refusal." 1 "$l_case3_status"
@@ -907,10 +944,7 @@ test_grandfather_verbose_and_unsupported_scan_after_newsnap() {
 	l_gf_out=$(
 		g_option_v_verbose=1
 		g_option_g_grandfather_protection=7
-		g_option_d_delete_destination_snapshots=0
-		g_recursive_source_list=""
-		g_recursive_destination_extra_dataset_list=""
-		zxfer_perform_grandfather_protection_checks
+		zxfer_perform_grandfather_protection_checks ""
 	)
 	assertEquals "Empty -g preflight under -v still confirms Grandfather check passed." \
 		"Grandfather check passed." "$l_gf_out"

@@ -433,11 +433,14 @@ failure advances to another ancestor. Finding a higher ancestor's child does not
 original destination absent. If the walk cannot prove absence, the first
 parent's diagnostic is retained and replication stops before mutation.
 
-`zxfer_build_replication_iteration_list` prepares the full dataset queue once
-per live pass, including property-only work. For multi-dataset queues or when
-`-g` is active, `zxfer_prepare_snapshot_plans` keys both record files by queue
-position and sorts the keyed rows; a single-dataset queue without `-g` skips
-that grouped split pass, clears any stale slices via
+`zxfer_copy_filesystems` builds the snapshot work list once per live pass from
+source deltas and, under `-d`, datasets with extra destination snapshots. It
+passes that list to both `zxfer_build_replication_iteration_list` and the
+`-g` preflight. For a recursive property pass, the queue builder prepends the
+source dataset inventory before numbering the full queue. For multi-dataset
+queues or when `-g` is active, `zxfer_prepare_snapshot_plans` keys both
+record files by queue position and sorts the rows. A single-dataset queue
+without `-g` skips that grouped split pass, clears any stale slices via
 `zxfer_forget_snapshot_slices`, and plans that dataset directly. Its grouped
 consumer uses the same planning algorithm as a single live recheck, writing
 `BASE.N.p` (prepared plan) and `BASE.N.s` (source rows, newest first). The key
@@ -798,10 +801,10 @@ flowchart TD
     Q --> Q1["Source snapshot listing runs as a tracked background helper and later waits by PID"]
     Q1 --> S["First pass only: optional preflight snapshot via -s or migration prep via -m (rediscovers after taking a snapshot)"]
     S --> R["Optional unsupported-property probing when -U has later work to filter"]
-    R --> U["Run zxfer_copy_filesystems()"]
+    R --> U["Build the snapshot work list in zxfer_copy_filesystems()"]
     N --> V{"Repeat pass?"}
     U --> U1["Number queue; prepare grouped plans and source slices in one traversal (single-dataset queues without -g clear stale slices and plan directly)"]
-    U1 --> T["-g preflight: load snapshot-work plans in original order, refuse divergence and protected deletes before execution"]
+    U1 --> T["Reuse the snapshot work list for -g preflight in its original order and refuse divergence and protected deletes before execution"]
     T --> W["Fill a ready queue with background send/receive jobs, skipping blocked destination descendants while independent work exists"]
     W --> X["Reap completed send jobs, then run deferred post-seed property reconcile"]
     X --> Y["Relaunch services after -m if needed"]

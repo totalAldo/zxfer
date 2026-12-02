@@ -280,23 +280,18 @@ END {
 		}
 }'
 
-# Purpose: Merge dataset work once, keeping parents ahead of descendants and
-# independent siblings ready for -j. Source and destination delta lists may
-# overlap; a destination-only snapshot can belong to an existing source parent.
-# Usage: zxfer_build_replication_iteration_list PROPERTY_PASS_REQUIRED;
+# Purpose: Combine snapshot work and recursive property work into one
+# parent-first queue, keeping independent siblings ready for -j.
+# Usage: zxfer_build_replication_iteration_list PROPERTY_PASS_REQUIRED SNAPSHOT_SOURCES;
 # publishes $g_zxfer_replication_iteration_list_result, one
 # "POSITION<TAB>SOURCE" row per dataset, only after its snapshot plans and
 # source slices are prepared by position (or cleared for a single-dataset
 # queue without -g, which plans directly).
 zxfer_build_replication_iteration_list() {
-	l_iteration_sources=${g_recursive_source_list:-}
+	l_iteration_sources=$2
 	if [ "$g_option_R_recursive" != "" ] && [ "$1" -eq 1 ]; then
 		l_iteration_sources="${g_recursive_source_dataset_list:-}
 $l_iteration_sources"
-	fi
-	if [ "$g_option_d_delete_destination_snapshots" -eq 1 ]; then
-		l_iteration_sources="$l_iteration_sources
-${g_recursive_destination_extra_dataset_list:-}"
 	fi
 	g_zxfer_replication_iteration_list_result=""
 	# Fast path for empty or single-dataset queues: strip blank/whitespace-only
@@ -465,13 +460,20 @@ zxfer_copy_filesystems() {
 	if zxfer_property_pass_is_enabled; then
 		l_copy_property_pass=1
 	fi
+	# The queue and -g preflight share these discovery rows. Only the queue
+	# adds datasets that need property work alone.
+	l_copy_snapshot_sources=${g_recursive_source_list:-}
+	if [ "$g_option_d_delete_destination_snapshots" -eq 1 ]; then
+		l_copy_snapshot_sources="$l_copy_snapshot_sources
+${g_recursive_destination_extra_dataset_list:-}"
+	fi
 	if zxfer_pass_has_replication_work; then
-		zxfer_build_replication_iteration_list "$l_copy_property_pass" ||
+		zxfer_build_replication_iteration_list "$l_copy_property_pass" "$l_copy_snapshot_sources" ||
 			zxfer_throw_error "Failed to prepare replication dataset iteration list." "$?"
 	else
 		g_zxfer_replication_iteration_list_result=""
 	fi
-	zxfer_perform_grandfather_protection_checks
+	zxfer_perform_grandfather_protection_checks "$l_copy_snapshot_sources"
 	[ "$g_option_g_grandfather_protection" = "" ] || zxfer_echoV "Begin zxfer_copy_filesystems()"
 	if [ -z "$g_zxfer_replication_iteration_list_result" ]; then
 		zxfer_wait_for_zfs_send_jobs "final sync"
@@ -707,19 +709,14 @@ zxfer_preview_zfs_mode_dry_run() {
 
 # Purpose: Refuse a -g pass before any change when a dataset has diverged or,
 # with -d, when a planned destination delete is protected by -g.
-# Usage: zxfer_perform_grandfather_protection_checks, before
+# Usage: zxfer_perform_grandfather_protection_checks SNAPSHOT_SOURCES, before
 # the ready queue in zxfer_copy_filesystems. Loads prepared snapshot-work
 # plans and enforces divergence without deleting anything, so a -F receive never
 # runs on an earlier dataset of a pass that refuses a later one.
 zxfer_perform_grandfather_protection_checks() {
 	[ "$g_option_g_grandfather_protection" != "" ] || return 0
 
-	l_grandfather_sources=${g_recursive_source_list:-}
-	if [ "$g_option_d_delete_destination_snapshots" -eq 1 ]; then
-		l_grandfather_sources="$l_grandfather_sources
-${g_recursive_destination_extra_dataset_list:-}"
-	fi
-	case $l_grandfather_sources in
+	case $1 in
 	*[!" $ZXFER_TAB$ZXFER_LF"]*) ;;
 	*)
 		zxfer_echov "Grandfather check passed."
@@ -732,7 +729,7 @@ ${g_recursive_destination_extra_dataset_list:-}"
 		"${g_cmd_awk:-awk}" -v preflight=1 "$ZXFER_REPLICATION_ITERATION_AWK" <<EOF
 $g_zxfer_replication_iteration_list_result
 
-$l_grandfather_sources
+$1
 EOF
 	) ||
 		zxfer_throw_error "Failed to prepare replication dataset iteration list." "$?"
