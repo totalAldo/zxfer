@@ -279,8 +279,9 @@ EOF
 	[ "$l_type_probe_status" -eq 0 ] ||
 		zxfer_throw_error "Failed to retrieve destination property list for dataset [$l_type_probe_dest]: $l_type_probe_dest_names" "$l_type_probe_status"
 
-	l_type_probe_candidates=""
-	l_type_probe_seen=""
+	# Seed the seen names with the destination inventory. Probe each missing
+	# built-in name at its first occurrence in the source inventory.
+	l_type_probe_seen=$ZXFER_LF$l_type_probe_dest_names$ZXFER_LF
 	zxfer_split_begin "$ZXFER_LF"
 	# shellcheck disable=SC2086 # Newline-delimited property names; noglob active.
 	set -- $l_type_probe_source_names
@@ -289,21 +290,11 @@ EOF
 		case $l_type_probe_property in
 		"" | *:*) continue ;;
 		esac
-		case "$ZXFER_LF$l_type_probe_dest_names$ZXFER_LF$l_type_probe_seen$ZXFER_LF" in
+		case $l_type_probe_seen in
 		*"$ZXFER_LF$l_type_probe_property$ZXFER_LF"*) continue ;;
 		esac
-		l_type_probe_seen=${l_type_probe_seen:+$l_type_probe_seen$ZXFER_LF}$l_type_probe_property
-		l_type_probe_candidates=${l_type_probe_candidates:+$l_type_probe_candidates$ZXFER_LF}$l_type_probe_property
-	done
+		l_type_probe_seen=$l_type_probe_seen$l_type_probe_property$ZXFER_LF
 
-	# zfs reports "does not apply" for a property of another dataset type,
-	# so that answer only counts when the probe has the source's type.
-	zxfer_split_begin "$ZXFER_LF"
-	# shellcheck disable=SC2086 # Validated newline-delimited property names; noglob active.
-	set -- $l_type_probe_candidates
-	zxfer_split_end
-	for l_type_probe_property in "$@"; do
-		[ -n "$l_type_probe_property" ] || continue
 		l_type_probe_status=0
 		l_type_probe_output=$(zxfer_run_zfs_cmd_capturing_stderr destination merge \
 			get -Hpo property,value,source \
@@ -315,6 +306,7 @@ EOF
 			continue
 			;;
 		*"does not apply"*)
+			# A probe on another dataset type is inconclusive.
 			[ "$l_type_probe_dest_type" != "$l_type_probe_type" ] ||
 				zxfer_append_unsupported_property "$l_type_probe_type" "$l_type_probe_property"
 			continue

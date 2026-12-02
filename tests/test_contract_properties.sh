@@ -1022,6 +1022,23 @@ get -Hpo property,value,source volmode $l_root" \
 		"$(grep -cx 'Destination does not support property volmode=default' "$CASE_DIR/zxfer.stderr")"
 }
 
+test_skip_unsupported_probes_duplicate_names_once_in_first_seen_order() {
+	planning_setup_env
+	planning_clone_state "$FIXTURE_DIR/incremental" unsupported_duplicate_names
+	l_rows=$(planning_property_default_rows)
+	planning_add_property_fixtures_for_rows "$l_rows" "$l_rows" "$l_rows" "$l_rows"
+	l_source_names=$(printf '%s\n' volmode compression overlay com.x:note volmode checksum overlay)
+	planning_add_unsupported_property_fixtures "$l_source_names" "$l_rows"
+
+	planning_run_property_pass -U
+	l_root=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
+	assertEquals "Probe each missing built-in name once, in source order." \
+		"get -Hpo property,value,source volmode $l_root
+get -Hpo property,value,source overlay $l_root
+get -Hpo property,value,source checksum $l_root" \
+		"$(grep '^get -Hpo property,value,source ' "$ZFS_LOG")"
+}
+
 # child1 is a volume on both sides, and every dataset has a snapshot to send
 # (-U scans the types of those). The destination volume lacks dedup, so -U
 # probes dedup there and skips it for volumes only: both filesystems get
