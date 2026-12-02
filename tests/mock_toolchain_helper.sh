@@ -200,14 +200,15 @@ mock_fail_claim() {
 		exit 125
 	fi
 	# Claim the lowest free number: a noclobber redirection creates the file
-	# with O_EXCL, so concurrent calls never share one. ".last" only says
-	# where to start looking; a stale or torn read just starts lower. printf,
-	# not the special builtin :, because a failed redirection on : exits dash.
+	# with O_EXCL, so concurrent calls never share one. A read of .last can
+	# mix digits from concurrent writes. Resume only at an existing claim.
+	# Use printf because a failed redirection on the special builtin : exits dash.
 	mock_fail_n=""
 	[ ! -f "$MOCK_FAIL_DIR/.last" ] ||
 		IFS= read -r mock_fail_n <"$MOCK_FAIL_DIR/.last" || :
 	case $mock_fail_n in
 	'' | *[!0123456789]*) mock_fail_n=0 ;;
+	*) [ -f "$MOCK_FAIL_DIR/$mock_fail_n" ] || mock_fail_n=0 ;;
 	esac
 	set -C
 	while :; do

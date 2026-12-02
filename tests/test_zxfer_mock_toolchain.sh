@@ -358,6 +358,8 @@ FAIL 3 zfs receive tank/c" "$(cat "$CASE_DIR/zfs.log")"
 test_fault_injection_counter_is_atomic_under_concurrent_calls() {
 	zxfer_mockbin_write_canned_zfs "$CASE_DIR/zfs"
 	mkdir "$CASE_DIR/calls" || fail "Unable to create the counter directory."
+	# Reproduce a torn .last read that suggested 30 before call 24 in CI.
+	printf '%s\n' 30 >"$CASE_DIR/calls/.last"
 
 	l_index=1
 	while [ "$l_index" -le 24 ]; do
