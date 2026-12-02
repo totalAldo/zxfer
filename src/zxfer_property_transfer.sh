@@ -580,12 +580,12 @@ function plan_action(verb, property, value) {
 }
 function root_action(property, value, source,    root_sets) {
 	root_sets = (source == "local" || source == "override")
-	if (!(property in dest_available)) return root_sets ? "root_set" : ""
+	if (!(property in dest_value)) return root_sets ? "root_set" : ""
 	return (dest_value[property] != value ||
 		(root_sets && dest_source[property] != "local")) ? "root_set" : ""
 }
 function child_action(property, value, source) {
-	if (!(property in dest_available) || dest_value[property] != value)
+	if (!(property in dest_value) || dest_value[property] != value)
 		return sets_locally(property, source) ? "set" : "inherit"
 	if (source == "local" && dest_source[property] != "local") return "set"
 	if (!sets_locally(property, source) && dest_source[property] == "local") return "inherit"
@@ -597,26 +597,17 @@ function append_creation(property, value, source) {
 		creation_seen[property] = 1
 	}
 }
-function emit_warnings(    i) {
-	for (i = 1; i <= warning_count; i++)
-		print "warn\t" warning_items[i] > output_path
-}
 function init_override_plan_state() {
 	first_values(property_input["override"], override_value, override_source)
 	if (transfer_all_flag == 0)
 		override_count = split(property_input["override"], override_items, ",")
 }
-function plan_one_dataset(ds_is_initial, ds_has_dest, ds_type, ds_source_pvs, ds_dest_pvs, ds_output_path,    k, i, fields, source_items, source_count, property, is_creation, plan_items, plan_count, create_items, create_count) {
-	is_initial = ds_is_initial
-	has_destination = ds_has_dest
-	source_dstype = ds_type
-	output_path = ds_output_path
+function reset_dataset_plan(    k) {
 	# POSIX awk deletes entries individually to keep batch memory bounded.
 	for (k in required_create) delete required_create[k]
 	for (k in creation_seen) delete creation_seen[k]
 	for (k in dest_value) delete dest_value[k]
 	for (k in dest_source) delete dest_source[k]
-	for (k in dest_available) delete dest_available[k]
 	for (k in desired_value) delete desired_value[k]
 	for (k in desired_source) delete desired_source[k]
 	for (k in warning_items) delete warning_items[k]
@@ -631,7 +622,8 @@ function plan_one_dataset(ds_is_initial, ds_has_dest, ds_type, ds_source_pvs, ds
 	printf "" > output_path
 	if (source_dstype != "volume")
 		csv_to_set(required_creation_properties, required_create)
-
+}
+function derive_desired_properties(source_pvs,    i, fields, source_items, source_count, property, is_creation) {
 	# Derive. The -o items arrive parsed, encoded and unique. Without -P they
 	# lead both lists; with -P they replace the source values they name.
 	if (transfer_all_flag == 0) {
@@ -644,7 +636,7 @@ function plan_one_dataset(ds_is_initial, ds_has_dest, ds_type, ds_source_pvs, ds
 		}
 	}
 
-	source_count = split(ds_source_pvs, source_items, ",")
+	source_count = split(source_pvs, source_items, ",")
 	for (i = 1; i <= source_count; i++) {
 		if (source_items[i] == "")
 			continue
@@ -662,77 +654,60 @@ function plan_one_dataset(ds_is_initial, ds_has_dest, ds_type, ds_source_pvs, ds
 			(source_dstype == "volume" && property == "refreservation") ||
 			(property in required_create))
 
-		if (property in override_value) {
-			if (transfer_all_flag != 0)
-				override_output = append_csv(override_output, property "=" override_value[property] "=override")
-			if (is_creation)
-				append_creation(property, override_value[property], "override")
+		# Without -P, overrides are already in both lists. Only additional
+		# required creation properties need to come from the source.
+		if (transfer_all_flag == 0 && ((property in override_value) || !(property in required_create)))
 			continue
+		if (property in override_value) {
+			fields[2] = override_value[property]
+			fields[3] = "override"
 		}
-		if (transfer_all_flag != 0 || (property in required_create)) {
-			override_output = append_csv(override_output, property "=" fields[2] "=" fields[3])
-			if (is_creation)
-				append_creation(property, fields[2], fields[3])
-		}
+		override_output = append_csv(override_output, property "=" fields[2] "=" fields[3])
+		if (is_creation)
+			append_creation(property, fields[2], fields[3])
 	}
 	override_output = filter_property_list(override_output, 1)
 	creation_output = filter_property_list(creation_output, 1)
-
-	# Diff. A creation-time property the destination holds with another
-	# value is refused before anything is planned.
-	if (has_destination == 1) {
-		dest_output = filter_property_list(ds_dest_pvs, 0)
-		first_values(dest_output, dest_value, dest_source)
-		for (property in dest_value)
-			dest_available[property] = 1
-
-		plan_count = split(override_output, plan_items, ",")
-		for (i = 1; i <= plan_count; i++) {
-			if (plan_items[i] == "")
-				continue
-			split(plan_items[i], fields, "=")
-			property = fields[1]
-			if (!(property in desired_value)) {
-				desired_value[property] = fields[2]
-				desired_source[property] = fields[3]
-			}
-			if ((property in required_create) && (property in dest_available) &&
-				fields[2] != dest_value[property]) {
-				emit_warnings()
-				print "error\t3\t" property > output_path
-				print "__ZXFER_PROPERTY_ACTIONS__" > output_path
-				if (close(output_path) != 0) exit 1
-				return 3
-			}
-		}
-
-		# Keep the ordered encoded records: restored metadata can repeat a
-		# property with another value. Actions retain each record, but their
-		# provenance remains the first record above. Validate all creation
-		# constraints before emitting any action.
-		for (i = 1; i <= plan_count; i++) {
-			split(plan_items[i], fields, "=")
-			property = fields[1]
-			if (property == "" || (property in required_create))
-				continue
-			if (is_initial == 1 || very_verbose == 1)
-				plan_action(root_action(property, fields[2], fields[3]), property, fields[2])
-			if (is_initial == 0 || very_verbose == 1)
-				plan_action(child_action(property, fields[2], fields[3]), property, fields[2])
-			# Later repeated records compare as absent, as before.
-			delete dest_available[property]
-		}
+}
+function first_creation_mismatch(items, count,    i, fields, property) {
+	for (i = 1; i <= count; i++) {
+		split(items[i], fields, "=")
+		property = fields[1]
+		if ((property in required_create) && (property in dest_value) && fields[2] != dest_value[property])
+			return property
 	}
-
-	if (has_destination == 0) {
-		create_count = split(is_initial == 1 ? override_output : creation_output, create_items, ",")
-		for (i = 1; i <= create_count; i++) {
-			if (create_items[i] == "") continue
-			split(create_items[i], fields, "=")
-			emit_action("create", fields[1], fields[2], fields[3], fields[2])
+	return ""
+}
+function emit_existing_actions(items, count,    i, fields, property) {
+	for (i = 1; i <= count; i++) {
+		split(items[i], fields, "=")
+		property = fields[1]
+		if (property == "" || (property in required_create))
+			continue
+		# Repeated restored rows keep their order and first-row provenance.
+		if (!(property in desired_value)) {
+			desired_value[property] = fields[2]
+			desired_source[property] = fields[3]
 		}
+		if (is_initial == 1 || very_verbose == 1)
+			plan_action(root_action(property, fields[2], fields[3]), property, fields[2])
+		if (is_initial == 0 || very_verbose == 1)
+			plan_action(child_action(property, fields[2], fields[3]), property, fields[2])
+		# Only the first row compares against the observed destination,
+		# including when that value is empty or the comparison is a no-op.
+		delete dest_value[property]
 	}
-	if (very_verbose == 1) {
+}
+function emit_create_actions(list,    items, count, i, fields) {
+	count = split(list, items, ",")
+	for (i = 1; i <= count; i++) {
+		if (items[i] == "") continue
+		split(items[i], fields, "=")
+		emit_action("create", fields[1], fields[2], fields[3], fields[2])
+	}
+}
+function finish_dataset_plan(mismatch,    i) {
+	if (mismatch == "" && very_verbose == 1) {
 		print "view\toverride_pvs=" override_output > output_path
 		print "view\tcreation_pvs=" creation_output > output_path
 		if (has_destination == 1) {
@@ -742,10 +717,33 @@ function plan_one_dataset(ds_is_initial, ds_has_dest, ds_type, ds_source_pvs, ds
 			print "view\tinherit=" inherit_list > output_path
 		}
 	}
-	emit_warnings()
+	for (i = 1; i <= warning_count; i++)
+		print "warn\t" warning_items[i] > output_path
+	if (mismatch != "")
+		print "error\t3\t" mismatch > output_path
 	print "__ZXFER_PROPERTY_ACTIONS__" > output_path
 	if (close(output_path) != 0) exit 1
-	return 0
+	return mismatch == "" ? 0 : 3
+}
+function plan_one_dataset(ds_is_initial, ds_has_dest, ds_type, ds_source_pvs, ds_dest_pvs, ds_output_path,    items, count, mismatch) {
+	is_initial = ds_is_initial
+	has_destination = ds_has_dest
+	source_dstype = ds_type
+	output_path = ds_output_path
+	reset_dataset_plan()
+	derive_desired_properties(ds_source_pvs)
+
+	if (has_destination == 1) {
+		dest_output = filter_property_list(ds_dest_pvs, 0)
+		first_values(dest_output, dest_value, dest_source)
+		count = split(override_output, items, ",")
+		mismatch = first_creation_mismatch(items, count)
+		if (mismatch == "")
+			emit_existing_actions(items, count)
+	} else {
+		emit_create_actions(is_initial == 1 ? override_output : creation_output)
+	}
+	return finish_dataset_plan(mismatch)
 }
 function valid_row_name(name) {
 	return name ~ /^[abcdefghijklmnopqrstuvwxyz][0123456789]+$/

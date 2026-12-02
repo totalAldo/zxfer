@@ -598,6 +598,28 @@ quota|local|one|inherited|set|set
 EOF
 }
 
+test_property_plan_distinguishes_empty_destination_values_from_absent_properties() {
+	printf '%s\n' "set${ZXFER_TAB}user:absent==local=" __ZXFER_PROPERTY_ACTIONS__ \
+		>|"$TEST_TMPDIR/empty-value.expected"
+	for l_initial in 1 0; do
+		zxfer_property_test_plan "$l_initial" 'user:present==local,user:absent==local' \
+			"" 1 filesystem "" "" "" 'user:present==local'
+		cmp "$TEST_TMPDIR/empty-value.expected" "$g_zxfer_property_plan_file"
+		assertEquals "Only the absent property needs its empty value set (initial=$l_initial)." 0 "$?"
+	done
+}
+
+test_property_plan_consumes_destination_match_even_when_the_first_record_needs_no_action() {
+	printf '%s\n' "set${ZXFER_TAB}quota=none=local=" "set${ZXFER_TAB}user:note=same=local=" \
+		__ZXFER_PROPERTY_ACTIONS__ >|"$TEST_TMPDIR/duplicate.expected"
+	for l_initial in 1 0; do
+		zxfer_property_test_plan "$l_initial" 'user:note=same=local,quota=none=local,user:note=same=local' \
+			"" 1 filesystem "" "" "" 'user:note=same=local'
+		cmp "$TEST_TMPDIR/duplicate.expected" "$g_zxfer_property_plan_file"
+		assertEquals "The second occurrence is set after quota (initial=$l_initial)." 0 "$?"
+	done
+}
+
 test_property_plan_preserves_repeated_record_order_values_and_first_provenance() {
 	l_repeated_source='compression=one=override,quota=none=local,compression=two=local,user:note=a%0Ab=local'
 	for l_repeated_initial in 1 0; do
@@ -1362,6 +1384,40 @@ backup/dst/vol1"
 	assertContains "$(cat "$TEST_TMPDIR/batch_one_awk.out")" "mode.3=600"
 	assertContains "Caller umask must be safely restored even when g_zxfer_run_umask was empty." \
 		"$(cat "$TEST_TMPDIR/batch_one_awk.out")" "umask=0002"
+}
+
+test_eligible_single_and_batch_property_plans_match_byte_for_byte() {
+	g_initial_source_had_trailing_slash=1
+	g_recursive_dest_list="backup/dst${ZXFER_LF}backup/dst/child"
+	g_option_P_transfer_property=1
+	g_option_U_skip_unsupported_properties=1
+	g_zxfer_unsupported_filesystem_properties=overlay
+	l_fs='type=filesystem=-,casesensitivity=sensitive=-,normalization=none=-,utf8only=off=-'
+	l_root_source="$l_fs,compression=lz4=local,overlay=on=local"
+	l_child_source="$l_fs,user:note=two%0Alines=inherited"
+	l_destination="$l_fs,compression=off=local,user:note=old=local"
+	zxfer_property_test_table_add source tank/src "$l_root_source"
+	zxfer_property_test_table_add source tank/src/child "$l_child_source"
+	zxfer_property_test_table_add destination backup/dst "$l_destination"
+	zxfer_property_test_table_add destination backup/dst/child "$l_destination"
+
+	g_option_v_verbose=1
+	g_option_V_very_verbose=1
+	for l_dataset in tank/src tank/src/child; do
+		zxfer_map_destination_dataset "$l_dataset"
+		zxfer_try_use_prepared_property_plan "$l_dataset" "$g_zxfer_destination_dataset_result" \
+			2>|"$TEST_TMPDIR/batch-warnings"
+		assertEquals "A prepared plan exists for $l_dataset." 0 "$?" || return 1
+		if [ "$l_dataset" = tank/src ]; then
+			zxfer_plan_property_changes 1 1 filesystem "$l_root_source" "$l_destination" overlay
+		else
+			zxfer_plan_property_changes 0 1 filesystem "$l_child_source" "$l_destination" overlay
+		fi 2>|"$TEST_TMPDIR/single-warnings"
+		cmp "$g_zxfer_property_batch_plan_file_result" "$g_zxfer_property_plan_file"
+		assertEquals "Actions, views, warnings and final marker match for $l_dataset." 0 "$?"
+		cmp "$TEST_TMPDIR/batch-warnings" "$TEST_TMPDIR/single-warnings"
+		assertEquals "Both paths replay the same warnings for $l_dataset." 0 "$?"
+	done
 }
 
 test_batch_property_planning_falls_back_after_ancestor_mutation_and_post_seed_reset() {
