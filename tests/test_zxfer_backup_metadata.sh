@@ -279,11 +279,8 @@ test_get_backup_properties_reports_a_failed_row_load_as_a_read_failure() {
 
 test_try_backup_restore_candidate_maps_read_format_and_row_statuses() {
 	zxfer_backup_test_use_private_root candidate_statuses
-	ZXFER_TEST_BACKUP_SOURCE_ROOT="tank/src"
-	ZXFER_TEST_BACKUP_DESTINATION_ROOT="backup/dst/src"
-	valid=$(zxfer_test_render_current_backup_metadata_contents \
+	valid=$(zxfer_backup_test_exact_pair_contents \
 		"$(zxfer_test_backup_metadata_row "." "compression=lz4=local")")
-	unset ZXFER_TEST_BACKUP_SOURCE_ROOT ZXFER_TEST_BACKUP_DESTINATION_ROOT
 	legacy_file="$g_backup_storage_root/tank/src/.zxfer_backup_info.src.k1537737481.19"
 
 	# current:legacy read statuses -> candidate status; the last case leaves
@@ -304,8 +301,7 @@ test_try_backup_restore_candidate_maps_read_format_and_row_statuses() {
 					fi
 					return "$legacy_status"
 				}
-				zxfer_try_backup_restore_candidate "$g_backup_storage_root/tank/src" \
-					tank/src backup/dst tank/src backup/dst/src
+				zxfer_try_backup_restore_candidate restore tank/src
 				printf '%s %s\n' "$?" "$g_zxfer_backup_restore_candidate_path_result"
 			)
 		)
@@ -322,42 +318,40 @@ test_try_backup_restore_candidate_maps_read_format_and_row_statuses() {
 				return 0
 			}
 			zxfer_load_backup_metadata_view() { return 99; }
-			zxfer_try_backup_restore_candidate "$g_backup_storage_root/tank/src" \
-				tank/src backup/dst tank/src backup/dst/src
+			zxfer_try_backup_restore_candidate restore tank/src
 			printf '%s\n' "$?"
 		)
 	)
 	assertEquals "Unexpected row statuses fail closed as read failures." 5 "$result"
 
-	# A valid alias without a row for the pair (8) keeps its view; a pair
-	# outside its roots stays 3.
-	for case_spec in "8 view|tank/src/other|backup/dst/src/other" "3 |tank/src|backup/other"; do
-		expected=${case_spec%%|*}
-		pair=${case_spec#*|}
-		result=$(
-			(
-				zxfer_read_local_backup_file() {
-					zxfer_write_runtime_artifact_file "$2" "$valid" || return
-					return 0
-				}
-				zxfer_try_backup_restore_candidate "$g_backup_storage_root/tank/src" \
-					tank/src backup/dst "${pair%|*}" "${pair#*|}" '' source tank/src
-				printf '%s %s\n' "$?" "${g_zxfer_backup_view_dir_result:+view}"
-			)
-		)
-		assertEquals "Pair ${pair%|*} -> ${pair#*|} maps to status and contents [$expected]." \
-			"$expected" "$result"
-	done
-
 	result=$(
 		(
 			g_cmd_awk=false
-			zxfer_try_backup_restore_candidate "$g_backup_storage_root/tank/src" \
-				tank/src backup/dst tank/src backup/dst/src
+			zxfer_try_backup_restore_candidate restore tank/src
 			printf '%s\n' "$?"
 		)
 	)
 	assertEquals "An underivable filename is reported distinctly." 11 "$result"
+}
+
+test_alias_candidate_publishes_child_rows_only_for_matching_roots() {
+	zxfer_backup_test_use_private_root candidate_alias
+	alias_file="$g_backup_storage_root/tank/src/$(zxfer_get_backup_metadata_filename tank/src tank/src)"
+	child_row=$(zxfer_test_backup_metadata_row child atime=off=local)
+	ZXFER_TEST_BACKUP_SOURCE_ROOT=tank/src
+	ZXFER_TEST_BACKUP_DESTINATION_ROOT=tank/src
+	zxfer_backup_test_write_file "$alias_file" "$(zxfer_test_render_current_backup_metadata_contents "$child_row")"
+	unset ZXFER_TEST_BACKUP_SOURCE_ROOT ZXFER_TEST_BACKUP_DESTINATION_ROOT
+
+	zxfer_try_backup_restore_candidate alias tank/src
+	assertEquals "A child-only alias has no row for its root." 8 "$?"
+	assertNotNull "Its child rows are available for forwarding." "$g_zxfer_backup_view_dir_result"
+	assertEquals "r1${ZXFER_TAB}tank/src@tank/src/child" "$g_zxfer_backup_view_index_result"
+
+	zxfer_backup_test_write_file "$alias_file" "$(zxfer_backup_test_exact_pair_contents "$child_row")"
+	zxfer_try_backup_restore_candidate alias tank/src
+	assertEquals "An alias with a different destination root fails validation." 3 "$?"
+	assertEquals "A rejected alias clears the previous view." "" "$g_zxfer_backup_view_dir_result"
 }
 
 test_throw_backup_candidate_failure_routes_usage_and_plain_errors() {
@@ -608,8 +602,7 @@ test_candidate_discards_partial_reads_and_allocation_failures() {
 				g_zxfer_backup_view_source_root_result=stale
 				g_zxfer_backup_view_destination_root_result=stale
 				g_zxfer_backup_view_index_result=stale
-				zxfer_try_backup_restore_candidate "$g_backup_storage_root/tank/src" \
-					tank/src backup/dst tank/src backup/dst/src
+				zxfer_try_backup_restore_candidate restore tank/src
 				printf '%s <%s|%s|%s|%s>' "$?" \
 					"$g_zxfer_backup_view_dir_result" "$g_zxfer_backup_view_source_root_result" \
 					"$g_zxfer_backup_view_destination_root_result" "$g_zxfer_backup_view_index_result"

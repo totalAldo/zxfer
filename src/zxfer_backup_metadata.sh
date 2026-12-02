@@ -498,8 +498,7 @@ zxfer_load_forwarded_backup_alias() {
 		l_alias_status=0
 	fi
 	if [ "$l_alias_status" -eq 0 ]; then
-		zxfer_try_backup_restore_candidate "$l_alias_dir" "$1" "$1" "$1" "$1" \
-			"$g_option_O_origin_host" source "$1"
+		zxfer_try_backup_restore_candidate alias "$1"
 		l_alias_status=$?
 	fi
 	l_alias_path=$g_zxfer_backup_restore_candidate_path_result
@@ -548,63 +547,63 @@ zxfer_list_remote_backup_storage_dirs() {
 	g_zxfer_backup_forwarded_listed=1
 }
 
-# Purpose: Try the current and then the retired cksum-keyed filename for one
-# source/destination pair and validate what is found.
-# Usage: zxfer_try_backup_restore_candidate DIR FILENAME_SOURCE
-# FILENAME_DESTINATION EXPECTED_SOURCE EXPECTED_DESTINATION [HOST]
-# [PROFILE_SIDE] [ALIAS_ROOT]. Returns 0 with a checked view, or 8 when the
-# pair has no row (aliases still publish a view on 8). The view is published
-# in the named g_zxfer_backup_view_*_result fields. Returns 1 when neither
-# file exists; the file check's 3, 4, 6, 7 or 9; 5 for a read failure or any
-# other check status; 11 when no filename can be derived. The path examined
-# last is published in g_zxfer_backup_restore_candidate_path_result for error
-# messages.
+# Purpose: Read and validate backup metadata on the source side. Try the
+# retired cksum-keyed filename only when the current file is absent.
+# Usage: zxfer_try_backup_restore_candidate restore|alias SOURCE_ROOT
+# Restore keys the filename by the CLI destination and validates rows against
+# the mapped destination. An alias uses SOURCE_ROOT for both ends of the pair.
+# Returns 0 with a checked view, or 8 if the pair has no row (aliases still
+# publish a view on 8). Other statuses follow the module's lookup vocabulary.
+# Publishes g_zxfer_backup_view_*_result and the path for diagnostics in
+# g_zxfer_backup_restore_candidate_path_result.
 zxfer_try_backup_restore_candidate() {
-	l_candidate_dir=$1
-	l_candidate_filename_source=$2
-	l_candidate_filename_destination=$3
-	l_candidate_expected_source=$4
-	l_candidate_expected_destination=$5
-	l_candidate_host=${6:-}
-	l_candidate_profile_side=${7:-}
-	l_candidate_alias_root=${8:-}
-
 	g_zxfer_backup_restore_candidate_path_result=""
 	g_zxfer_backup_view_dir_result=""
 	g_zxfer_backup_view_source_root_result=""
 	g_zxfer_backup_view_destination_root_result=""
 	g_zxfer_backup_view_index_result=""
 
+	l_candidate_source=$2
+	case $1 in
+	restore)
+		l_candidate_filename_destination=$g_destination
+		zxfer_map_destination_dataset "$l_candidate_source"
+		l_candidate_expected_destination=$g_zxfer_destination_dataset_result
+		l_candidate_alias_root=""
+		;;
+	alias)
+		l_candidate_filename_destination=$l_candidate_source
+		l_candidate_expected_destination=$l_candidate_source
+		l_candidate_alias_root=$l_candidate_source
+		;;
+	*) return 5 ;;
+	esac
+
 	for l_candidate_kind in current legacy; do
 		if ! l_candidate_name=$(zxfer_get_backup_metadata_filename \
-			"$l_candidate_filename_source" "$l_candidate_filename_destination" "$l_candidate_kind"); then
+			"$l_candidate_source" "$l_candidate_filename_destination" "$l_candidate_kind"); then
 			[ "$l_candidate_kind" = legacy ] || return 11
 			break
 		fi
-		l_candidate_path=$l_candidate_dir/$l_candidate_name
+		l_candidate_path=$g_backup_storage_root/$l_candidate_source/$l_candidate_name
 		if [ "$l_candidate_kind" = current ]; then
 			g_zxfer_backup_restore_candidate_path_result=$l_candidate_path
 			zxfer_ensure_runtime_artifact_file "$g_zxfer_backup_read_file" backup-read || return 5
 			g_zxfer_backup_read_file=$g_zxfer_runtime_artifact_path_result
-			l_candidate_file=$g_zxfer_backup_read_file
 		fi
-		if [ "$l_candidate_host" = "" ]; then
-			zxfer_read_local_backup_file "$l_candidate_path" "$l_candidate_file"
+		if [ -z "$g_option_O_origin_host" ]; then
+			zxfer_read_local_backup_file "$l_candidate_path" "$g_zxfer_backup_read_file"
 		else
-			zxfer_read_remote_backup_file "$l_candidate_host" "$l_candidate_path" \
-				"$l_candidate_profile_side" "$l_candidate_file"
+			zxfer_read_remote_backup_file "$g_option_O_origin_host" "$l_candidate_path" \
+				source "$g_zxfer_backup_read_file"
 		fi
 		l_candidate_read_status=$?
-		if [ "$l_candidate_kind" = current ] || [ "$l_candidate_read_status" -ne 4 ]; then
-			g_zxfer_backup_restore_candidate_path_result=$l_candidate_path
-		fi
-		case $l_candidate_read_status in
-		0) ;;
-		4) continue ;;
-		*) return 5 ;;
-		esac
-		zxfer_load_backup_metadata_view "$l_candidate_file" \
-			"$l_candidate_expected_source" "$l_candidate_expected_destination" "$l_candidate_alias_root"
+		[ "$l_candidate_read_status" -ne 4 ] || continue
+		g_zxfer_backup_restore_candidate_path_result=$l_candidate_path
+		[ "$l_candidate_read_status" -eq 0 ] || return 5
+
+		zxfer_load_backup_metadata_view "$g_zxfer_backup_read_file" \
+			"$l_candidate_source" "$l_candidate_expected_destination" "$l_candidate_alias_root"
 		l_candidate_match_status=$?
 		case $l_candidate_match_status in
 		0 | 3 | 4 | 6 | 7 | 8 | 9) return "$l_candidate_match_status" ;;
@@ -659,13 +658,8 @@ exists under the source-dataset-relative tree inside ZXFER_BACKUP_DIR." ;;
 zxfer_get_backup_properties() {
 	zxfer_set_failure_stage "backup metadata read"
 
-	zxfer_map_destination_dataset "$g_initial_source"
-	l_restore_destination_root=$g_zxfer_destination_dataset_result
 	l_restore_status=0
-	zxfer_try_backup_restore_candidate "$g_backup_storage_root/$g_initial_source" \
-		"$g_initial_source" "$g_destination" \
-		"$g_initial_source" "$l_restore_destination_root" "$g_option_O_origin_host" source ||
-		l_restore_status=$?
+	zxfer_try_backup_restore_candidate restore "$g_initial_source" || l_restore_status=$?
 	if [ "$l_restore_status" -eq 0 ]; then
 		# Retire only the previous restore view; forwarded aliases have session
 		# lifetimes and use separate directories. Keep repeated -Y passes bounded.

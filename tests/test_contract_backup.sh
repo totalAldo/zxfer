@@ -36,9 +36,9 @@
 #       test_remote_target_backup_mode_writes_metadata_through_ssh
 #       → `-T -k` publishes both files through ONE rollback-capable pair
 #         write script over the ssh transport, with the same layout and mode.
-#       test_restore_mode_reads_a_current_file_under_the_retired_cksum_name
-#       → `-e` still restores from the read-only retired name
-#         .zxfer_backup_info.<tail>.k<cksum>.<length>.
+#       test_restore_mode_uses_the_retired_cksum_name_only_when_current_is_missing
+#       → `-e` restores from the retired name when the current file is
+#         missing. A malformed current file stops the run before any zfs argv.
 #       test_backup_mode_refuses_a_v1_forwarded_alias_under_the_retired_name
 #       → a v1 forwarded alias at the retired name fails `-k` closed and
 #         writes nothing.
@@ -323,15 +323,14 @@ test_remote_target_backup_mode_writes_metadata_through_ssh() {
 		1 "$(planning_count_remote_script_marker '.zxfer-backup-write')"
 }
 
-# Invariant (-e retired name): a current-format file under the retired name
-# .zxfer_backup_info.<tail>.k<cksum>.<length>, where cksum hashes
-# "srcpool/data<LF>dstpool/back" with no final newline, still restores.
-test_restore_mode_reads_a_current_file_under_the_retired_cksum_name() {
+# The retired name hashes "srcpool/data<LF>dstpool/back" with no final newline.
+test_restore_mode_uses_the_retired_cksum_name_only_when_current_is_missing() {
 	planning_setup_backup_env e_retired
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
 	assertEquals "-k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
-	mv "$PRIMARY_FILE" "$BACKUP_ROOT/$ZXFER_MOCKBIN_SOURCE_ROOT/.zxfer_backup_info.data.k1095302263.25" ||
+	l_retired_file="$BACKUP_ROOT/$ZXFER_MOCKBIN_SOURCE_ROOT/.zxfer_backup_info.data.k1095302263.25"
+	mv "$PRIMARY_FILE" "$l_retired_file" ||
 		fail "Unable to rename the metadata file to its retired name."
 	l_drifted_rows=$(planning_property_rows_with "$(planning_property_default_rows)" \
 		compression gzip local)
@@ -347,6 +346,16 @@ test_restore_mode_reads_a_current_file_under_the_retired_cksum_name() {
 			"MUTATE set compression=lz4 $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_restore_suffix"
 	done
 	assertFalse "restore never writes the current name" "[ -e '$PRIMARY_FILE' ]"
+
+	cp -p "$l_retired_file" "$PRIMARY_FILE" || fail "Unable to copy the current metadata fixture."
+	printf '%s\n' 'malformed row' >>"$PRIMARY_FILE"
+	: >"$ZFS_LOG"
+	planning_run_backup_zxfer -e
+	l_run_status=$?
+	assertEquals "a malformed current file must stop restore even with a valid retired file" 1 "$l_run_status"
+	planning_assert_failure_report "backup metadata read" \
+		"Backup property file $PRIMARY_FILE is malformed. Expected current-format relative-path and properties rows."
+	assertEquals "the refused restore must issue no zfs argv" "" "$(cat "$ZFS_LOG")"
 }
 
 # Invariant (-k retired alias): a version-1 forwarded alias under the retired
