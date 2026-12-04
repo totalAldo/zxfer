@@ -288,7 +288,7 @@ test_launcher_help_prescan_uses_the_cli_option_string() {
 	l_prescan_spec=$(sed -n 's/^[[:space:]]*while getopts ":\([^"]*\)" l_opt "\$@"; do$/\1/p' \
 		"$ZXFER_ROOT/zxfer")
 	l_cli_spec=$(sed -n 's/^[[:space:]]*while getopts \([^ ]*\) l_cli_option; do$/\1/p' \
-		"$ZXFER_ROOT/src/zxfer_cli.sh")
+		"$ZXFER_ROOT/src/zxfer_session.sh")
 
 	assertNotEquals "The launcher's prescan option string must be found." "" "$l_prescan_spec"
 	assertEquals "The -h prescan and the CLI parser must use the same option string." \

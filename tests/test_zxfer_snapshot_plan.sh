@@ -41,8 +41,8 @@ reset_snapshot_plan_test_state() {
 	zxfer_reset_snapshot_plan_session_state
 }
 
-# Stage the flat record files discovery publishes: source rows newest first,
-# destination rows with real destination names.
+# Stage the flat record files discovery publishes: source rows oldest first
+# (raw creation order), destination rows with real destination names.
 stage_plan_record_files() {
 	g_zxfer_source_snapshot_record_cache_file="$TEST_TMPDIR/staged_source.records"
 	g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/staged_destination.records"
@@ -76,191 +76,76 @@ test_snapshot_plan_owner_operations_publish_and_validate_state() {
 
 }
 
-# Stub the destination zfs runner for creation-time tests. `zfs get` prints
-# CREATION_ROWS ("path<TAB>epoch" lines; leave a path out to model a missing
-# row) and `zfs destroy` succeeds. Every argv is logged to CREATION_LOG.
-stub_creation_rows() {
-	CREATION_ROWS=$1
-	CREATION_LOG=${2:-$TEST_TMPDIR/creation_rows.log}
-	: >"$CREATION_LOG"
-	zxfer_run_destination_zfs_cmd() {
-		printf '%s\n' "$*" >>"$CREATION_LOG"
-		[ "$1" = get ] || return 0
-		[ -z "$CREATION_ROWS" ] || printf '%s\n' "$CREATION_ROWS"
-	}
-}
-
-# Stage tagged delete rows; creation policy consumes the same checked format as
-# pass and live plans, including non-delete records that must be ignored.
-prepare_test_delete_creation_state() {
-	delete_plan_file=$TEST_TMPDIR/creation.plan
-	printf 'send\ttank/src@ignored\t99\n' >"$delete_plan_file"
-	printf '%s\n' "$1" | awk 'NF { print "delete\t" $0 }' >>"$delete_plan_file"
-	zxfer_prepare_snapshot_delete_creation_state "$delete_plan_file"
-}
-
 plan_delete_records() {
 	awk 'substr($0, 1, 7) == "delete\t" { print substr($0, 8) }' "$g_zxfer_plan_file"
 }
 
-test_prepare_snapshot_delete_creation_state_decides_rollback_eligibility() {
-	g_actual_dest="backup/dst"
-	g_last_common_snap="tank/src@common	111"
-	creation_file=""
+stage_grandfather_plan_file() {
+	l_gf_plan_file=$TEST_TMPDIR/grandfather.plan
+	printf 'send\ttank/src@ignored\t99\n' >"$l_gf_plan_file"
+	printf '%s\n' "$1" >>"$l_gf_plan_file"
+	printf '%s\n' "$l_gf_plan_file"
+}
 
-	# common epoch|delete list (space separated)|expected rollback eligibility
-	for rollback_case in "200|backup/dst@old1 backup/dst@old2|0" \
-		"200|backup/dst@old1 backup/dst@newer|1" \
-		"unknown|backup/dst@old1|1" \
-		"9e99|backup/dst@old1|1" \
-		"200|backup/dst@unknown|1" \
-		"200|backup/dst@unlisted|1"; do
+test_snapshot_plan_computes_rollback_eligibility_from_discovery_creation_epochs() {
+	# common epoch|extra destination rows (semicolon-separated name:guid:epoch)|expected newer flag
+	for rollback_case in \
+		"200|old1:101:100;old2:102:150|0" \
+		"200|equal:103:200|0" \
+		"200|old1:101:100;newer:104:300|1" \
+		"unknown|old1:101:100|1" \
+		"9e99|old1:101:100|1" \
+		"200|unknown:105:-|1" \
+		"200|noepoch:106:|1"; do
 		common_epoch=${rollback_case%%|*}
 		rollback_rest=${rollback_case#*|}
-		delete_list=$(printf '%s\n' "${rollback_rest%%|*}" | tr ' ' '\n')
-		stub_creation_rows "backup/dst@common	$common_epoch
-backup/dst@old1	100
-backup/dst@old2	150
-backup/dst@newer	300
-backup/dst@unknown	-"
-
-		prepare_test_delete_creation_state "$delete_list"
-
-		assertEquals "Rollback eligibility for [$rollback_case]." \
-			"${rollback_rest#*|}" "$g_deleted_dest_newer_snapshots"
-		assertEquals "One batched query should serve the common snapshot and the deletes [$rollback_case]." \
-			1 "$(grep -c '^get -H -o name,value -p creation backup/dst@common ' "$CREATION_LOG")"
-		creation_file=${creation_file:-$g_zxfer_snapshot_creation_file}
-		assertEquals "Every plan should reuse one creation-time file [$rollback_case]." \
-			"$creation_file" "$g_zxfer_snapshot_creation_file"
-	done
-	case $creation_file in
-	"$g_zxfer_run_tmp_root"/?*) creation_file_under_root=yes ;;
-	*) creation_file_under_root=no ;;
-	esac
-	assertEquals "The creation-time file should live under the run root." yes "$creation_file_under_root"
-}
-
-test_prepare_snapshot_delete_creation_state_batches_128_paths_per_query() {
-	log_file="$TEST_TMPDIR/creation_batches.log"
-	g_actual_dest="tank/fs"
-	g_last_common_snap="tank/src@snap0	0"
-	delete_list=$("${g_cmd_awk:-awk}" 'BEGIN { for (i = 1; i <= 128; i++) printf "tank/fs@snap%d\n", i }')
-
-	# A zfs stand-in that drains stdin, as ssh would: it must not see the
-	# delete list.
-	zxfer_run_destination_zfs_cmd() {
-		l_stdin=$(cat)
-		printf '%s stdin=<%s>\n' "$#" "$l_stdin" >>"$log_file"
-		shift 6
-		for l_snapshot_path in "$@"; do
-			printf '%s\t100\n' "$l_snapshot_path"
+		extra_spec=${rollback_rest%%|*}
+		expected_newer=${rollback_rest#*|}
+		dest_rows="backup/dst@common	111	$common_epoch"
+		l_rest="$extra_spec;"
+		while [ -n "$l_rest" ]; do
+			l_entry=${l_rest%%;*}
+			l_rest=${l_rest#*;}
+			[ -n "$l_entry" ] || continue
+			l_ename=${l_entry%%:*}
+			l_erest=${l_entry#*:}
+			l_eguid=${l_erest%%:*}
+			l_eepoch=${l_erest#*:}
+			if [ -n "$l_eepoch" ]; then
+				dest_rows="$dest_rows
+backup/dst@$l_ename	$l_eguid	$l_eepoch"
+			else
+				dest_rows="$dest_rows
+backup/dst@$l_ename	$l_eguid"
+			fi
 		done
-	}
+		stage_plan_record_files "tank/src@common	111" "$dest_rows"
+		zxfer_plan_dataset_snapshots tank/src backup/dst
+		assertEquals "Rollback eligibility for [$rollback_case]." \
+			"$expected_newer" "$g_zxfer_plan_deleted_dest_newer_snapshots"
+	done
 
-	# The caller's stdin carries data too (the -g pre-pass loops over a
-	# here-doc): neither batch may read it.
-	prepare_test_delete_creation_state "$delete_list" <<-EOF
-		caller stdin must stay unread
-	EOF
+	# Without a common snapshot, no rollback anchor exists so newer stays 0.
+	stage_plan_record_files "tank/src@other	222" "backup/dst@old1	101	100"
+	zxfer_plan_dataset_snapshots tank/src backup/dst
+	assertEquals "Without a common snapshot, rollback eligibility stays 0." \
+		0 "$g_zxfer_plan_deleted_dest_newer_snapshots"
+	assertEquals "Delete rows retain creation epochs from discovery." \
+		"backup/dst@old1	100" "$(plan_delete_records)"
 
-	# Each zfs argv is "get -H -o name,value -p creation" plus the paths.
-	assertEquals "The common snapshot plus 128 deletes should take one full batch and one trailing batch, and never expose the delete list or the caller's stdin." \
-		"134 stdin=<>
-7 stdin=<>" "$(cat "$log_file")"
-	assertEquals "Every path should be read, including the last batch's." \
-		0 "$g_deleted_dest_newer_snapshots"
-}
-
-test_prepare_snapshot_delete_creation_state_stops_after_a_failed_full_batch() {
-	log_file="$TEST_TMPDIR/creation_full_batch_failure.log"
-	g_actual_dest="tank/fs"
-	g_last_common_snap="tank/src@snap0	0"
-	delete_list=$("${g_cmd_awk:-awk}" 'BEGIN { for (i = 1; i <= 200; i++) printf "tank/fs@snap%d\n", i }')
-
-	status=0
-	output=$(
-		(
-			zxfer_run_destination_zfs_cmd() {
-				printf '%s\n' "$#" >>"$log_file"
-				return 28
-			}
-			zxfer_throw_error() {
-				printf '%s\n' "$1"
-				exit "${2:-1}"
-			}
-			prepare_test_delete_creation_state "$delete_list"
-		)
-	) || status=$?
-
-	assertEquals "A failed full batch should keep its status." 28 "$status"
-	assertEquals "A failed full batch (6 zfs words plus 128 paths) should stop before the next batch." \
-		134 "$(cat "$log_file")"
-	assertContains "A failed full batch should report the query failure." \
-		"$output" "Failed to query destination snapshot creation times while planning snapshot deletions."
-}
-
-test_prepare_snapshot_delete_creation_state_fails_closed_when_the_evaluation_fails() {
-	failing_awk="$TEST_TMPDIR/failing_creation_awk.sh"
-	printf '#!/bin/sh\nexit 57\n' >"$failing_awk"
-	chmod +x "$failing_awk"
-	g_actual_dest="tank/fs"
-	g_last_common_snap="tank/src@snap2	2"
-
-	status=0
-	output=$(
-		(
-			stub_creation_rows "tank/fs@snap2	200
-tank/fs@snap3	300"
-			g_cmd_awk=$failing_awk
-			zxfer_throw_error() {
-				printf '%s newer=%s\n' "$1" "$g_deleted_dest_newer_snapshots"
-				exit "${2:-1}"
-			}
-			prepare_test_delete_creation_state "tank/fs@snap3"
-		)
-	) || status=$?
-
-	assertEquals "A failed evaluation should keep the awk status." 57 "$status"
-	assertEquals "A failed evaluation should fail closed with rollback left eligible." \
-		"Failed to evaluate destination snapshot creation times while planning snapshot deletions. newer=1" \
-		"$output"
-}
-
-test_prepare_snapshot_delete_creation_state_preserves_backslashes_and_handles_reset_failure() {
-	# ENVIRON keeps literal backslash sequences in common snapshot paths intact
-	# (awk -v would expand \t into a tab and miss the creation-time lookup).
-	g_actual_dest='backup/a\tb'
-	g_last_common_snap="tank/src@common${ZXFER_TAB}111"
-	stub_creation_rows 'backup/a\tb@common	200
-backup/a\tb@old	100'
-	delete_plan_file=$TEST_TMPDIR/creation_backslash.plan
-	printf 'delete\tbackup/a\\tb@old\n' >"$delete_plan_file"
+	# Literal backslashes in dataset paths stay intact under noclobber.
+	stage_plan_record_files 'tank/a\tb@common	111' 'backup/a\tb@common	111	200
+backup/a\tb@old	101	100'
 	set -C
-	zxfer_prepare_snapshot_delete_creation_state "$delete_plan_file"
+	zxfer_plan_dataset_snapshots 'tank/a\tb' 'backup/a\tb'
 	backslash_status=$?
 	set +C
-	assertEquals "Creation-time evaluation should succeed under noclobber with literal backslashes." \
+	assertEquals "Planning with literal backslashes should succeed under noclobber." \
 		0 "$backslash_status"
-	assertEquals "Literal backslash sequences in the common snapshot path must match creation rows." \
-		0 "$g_deleted_dest_newer_snapshots"
-
-	reset_status=0
-	reset_output=$(
-		(
-			stub_creation_rows "backup/dst@common	200"
-			zxfer_write_runtime_artifact_file() { return 47; }
-			zxfer_throw_error() {
-				printf '%s\n' "$1"
-				exit "${2:-1}"
-			}
-			prepare_test_delete_creation_state "backup/dst@old"
-		)
-	) || reset_status=$?
-	assertEquals "A failed creation-file reset should preserve the write helper status." \
-		47 "$reset_status"
-	assertEquals "A failed creation-file reset should report the reset failure." \
-		"Failed to reset the snapshot creation-time file." "$reset_output"
+	assertEquals "Literal backslashes in destination paths preserve creation comparison." \
+		0 "$g_zxfer_plan_deleted_dest_newer_snapshots"
+	assertEquals "Literal backslashes stay intact in delete rows." \
+		'backup/a\tb@old	100' "$(plan_delete_records)"
 }
 
 test_grandfather_policy_allows_young_snapshots_and_blocks_the_first_old_or_unknown_one_in_the_calling_shell() {
@@ -268,33 +153,32 @@ test_grandfather_policy_allows_young_snapshots_and_blocks_the_first_old_or_unkno
 	current_epoch=$(date +%s)
 	young_epoch=$((current_epoch - 2 * 86400))
 	old_epoch=$((current_epoch - 9 * 86400))
-	creation_rows="backup/dst@young	$young_epoch
-backup/dst@old	$old_epoch
-backup/dst@older	$((old_epoch - 86400))"
+	older_epoch=$((old_epoch - 86400))
 
+	young_plan=$(stage_grandfather_plan_file "delete	backup/dst@young	00$young_epoch")
 	young_output=$(
 		(
-			stub_creation_rows "$creation_rows"
-			prepare_test_delete_creation_state "backup/dst@young"
+			zxfer_enforce_grandfather_protection_for_plan "$young_plan"
 			printf 'allowed\n'
 		)
 	)
+	old_plan=$(stage_grandfather_plan_file "delete	backup/dst@young	$young_epoch
+delete	backup/dst@old	$old_epoch
+delete	backup/dst@older	$older_epoch")
 	old_status=0
 	old_output=$(
 		(
-			stub_creation_rows "$creation_rows"
 			zxfer_throw_usage_error() {
 				printf '%s\n' "$1"
 				exit 2
 			}
-			prepare_test_delete_creation_state "backup/dst@young
-backup/dst@old
-backup/dst@older"
+			zxfer_enforce_grandfather_protection_for_plan "$old_plan"
 			printf 'unreachable\n'
 		)
 	) || old_status=$?
 
-	assertEquals "Snapshots younger than -g days should pass the policy." "allowed" "$young_output"
+	assertEquals "Snapshots younger than -g days (including leading-zero epochs) should pass." \
+		"allowed" "$young_output"
 	assertEquals "A snapshot older than -g days should stop the calling shell with a usage error." \
 		2 "$old_status"
 	assertContains "The grandfather error should name the first protected snapshot in list order." \
@@ -304,51 +188,68 @@ backup/dst@older"
 	assertNotContains "Nothing may run after a grandfather violation." "$old_output" "unreachable"
 
 	# A snapshot exactly -g days old is already protected.
+	edge_plan=$(stage_grandfather_plan_file "delete	backup/dst@edge	$((current_epoch - 5 * 86400 - 60))")
 	edge_output=$(
 		(
-			stub_creation_rows "backup/dst@edge	$((current_epoch - 5 * 86400 - 60))"
 			zxfer_throw_usage_error() {
 				printf '%s\n' "$1"
 				exit 2
 			}
-			prepare_test_delete_creation_state "backup/dst@edge"
+			zxfer_enforce_grandfather_protection_for_plan "$edge_plan"
 		)
 	)
 	assertContains "A snapshot exactly -g days old should be protected." \
 		"$edge_output" "Snapshot age : 5 days old"
 
-	# An unknown creation time (a non-numeric value or no row) is protected.
-	for unknown_rows in "backup/dst@snap1	unknown" ""; do
+	# An unknown or missing creation epoch fails closed.
+	for bad_row in "delete	backup/dst@snap1	unknown" \
+		"delete	backup/dst@snap1	-" \
+		"delete	backup/dst@snap1"; do
+		bad_plan=$(stage_grandfather_plan_file "$bad_row")
 		unknown_status=0
 		unknown_output=$(
 			(
-				stub_creation_rows "$unknown_rows"
 				zxfer_throw_error() {
 					printf '%s\n' "$1"
 					exit 1
 				}
-				prepare_test_delete_creation_state "backup/dst@snap1"
+				zxfer_enforce_grandfather_protection_for_plan "$bad_plan"
 				printf 'unreachable\n'
 			)
 		) || unknown_status=$?
-		assertEquals "-g must fail closed on an unknown creation time [$unknown_rows]." \
+		assertEquals "-g must fail closed on an unknown creation time [$bad_row]." \
 			"1|Couldn't determine creation time for destination snapshot backup/dst@snap1." \
 			"$unknown_status|$unknown_output"
 	done
 
+	# Unreadable plan file fails closed.
+	unreadable_status=0
+	unreadable_output=$(
+		(
+			zxfer_throw_error() {
+				printf '%s\n' "$1"
+				exit 1
+			}
+			zxfer_enforce_grandfather_protection_for_plan "$TEST_TMPDIR/missing.plan"
+		)
+	) || unreadable_status=$?
+	assertEquals "-g must fail closed when the plan file is unreadable." \
+		"1|Failed to read the snapshot delete plan." \
+		"$unreadable_status|$unreadable_output"
+
+	# Disabled -g returns 0 without reading date or opening the plan.
 	g_option_g_grandfather_protection=""
-	g_actual_dest=""
-	prepare_test_delete_creation_state "backup/dst@old"
-	assertEquals "Without -g or a common snapshot no query runs." 0 "$?"
+	zxfer_enforce_grandfather_protection_for_plan "$TEST_TMPDIR/missing.plan"
+	assertEquals "Without -g, grandfather protection returns 0 without reading the plan." 0 "$?"
 }
 
 test_grandfather_policy_fails_closed_when_the_current_time_is_unknown() {
 	g_option_g_grandfather_protection=5
+	bad_time_plan=$(stage_grandfather_plan_file "delete	backup/dst@snap1	100")
 
 	status=0
 	output=$(
 		(
-			stub_creation_rows "backup/dst@snap1	100"
 			date() {
 				printf '%s\n' "%s"
 			}
@@ -356,7 +257,7 @@ test_grandfather_policy_fails_closed_when_the_current_time_is_unknown() {
 				printf '%s\n' "$1"
 				exit 1
 			}
-			prepare_test_delete_creation_state "backup/dst@snap1"
+			zxfer_enforce_grandfather_protection_for_plan "$bad_time_plan"
 			printf 'unreachable\n'
 		)
 	) || status=$?
@@ -411,16 +312,16 @@ test_creation_epoch_display_falls_back_from_bsd_to_gnu_date_to_the_raw_epoch() {
 }
 
 test_snapshot_plan_caps_divergence_examples_at_three() {
-	stage_plan_record_files "tank/src@snapA	1
-tank/src@snapB	2
+	stage_plan_record_files "tank/src@snapD	4
 tank/src@snapC	3
-tank/src@snapD	4" "backup/dst@snapA	9
+tank/src@snapB	2
+tank/src@snapA	1" "backup/dst@snapA	9
 backup/dst@snapB	8
 backup/dst@snapC	7
 backup/dst@snapD	6"
 	zxfer_plan_dataset_snapshots tank/src backup/dst
 	assertEquals "Every diverged snapshot should be counted." 4 "$g_zxfer_diverged_snapshot_count"
-	assertEquals "Only the first three source-order examples should be retained." \
+	assertEquals "Only the first three newest-first source examples should be retained." \
 		"snapA	1	9
 snapB	2	8
 snapC	3	7" "$g_zxfer_diverged_snapshot_examples"
@@ -465,11 +366,11 @@ backup/a/nested	tank/a/nested"
 }
 
 test_plan_dataset_snapshots_matches_exact_dataset_names_only() {
-	stage_plan_record_files "tank/src1@s2	21
-tank/src/c1@s2	31
-tank/src@s2	2
+	stage_plan_record_files "tank/src1@s1	11
 tank/src@s1	1
-tank/src1@s1	11" "backup/dst1@s9	19
+tank/src@s2	2
+tank/src/c1@s2	31
+tank/src1@s2	21" "backup/dst1@s9	19
 backup/dst@s1	1
 backup/dst/c1@s9	39"
 
@@ -504,20 +405,22 @@ backup/dst/child@s1	31"
 test_plan_dataset_snapshots_rejects_incomplete_or_invalid_summary_rows() {
 	stage_plan_record_files "tank/src@s1	1" "backup/dst@s1	1"
 	# Blank lines are real empty endpoints and an empty destroy target.
-	valid_summary="__ZXFER_SNAPSHOT_SUMMARY__$ZXFER_LF$ZXFER_LF$ZXFER_LF${ZXFER_LF}1${ZXFER_LF}1${ZXFER_LF}0${ZXFER_LF}__ZXFER_SNAPSHOT_PLAN__"
+	valid_summary="__ZXFER_SNAPSHOT_SUMMARY__$ZXFER_LF$ZXFER_LF$ZXFER_LF${ZXFER_LF}1${ZXFER_LF}1${ZXFER_LF}0${ZXFER_LF}0${ZXFER_LF}__ZXFER_SNAPSHOT_PLAN__"
 	for count_rows in "" "sources	1" "destination_present	1" \
 		"${valid_summary%__ZXFER_SNAPSHOT_PLAN__}" \
 		"${valid_summary%__ZXFER_SNAPSHOT_PLAN__}wrong-marker" \
 		"$valid_summary${ZXFER_LF}send	tank/src@s2	2" \
 		"$valid_summary$ZXFER_LF$valid_summary" \
-		"__ZXFER_SNAPSHOT_SUMMARY__$ZXFER_LF$ZXFER_LF$ZXFER_LF${ZXFER_LF}2${ZXFER_LF}1${ZXFER_LF}0${ZXFER_LF}__ZXFER_SNAPSHOT_PLAN__" \
-		"__ZXFER_SNAPSHOT_SUMMARY__$ZXFER_LF$ZXFER_LF$ZXFER_LF${ZXFER_LF}1${ZXFER_LF}broken${ZXFER_LF}0${ZXFER_LF}__ZXFER_SNAPSHOT_PLAN__" \
-		"__ZXFER_SNAPSHOT_SUMMARY__$ZXFER_LF$ZXFER_LF$ZXFER_LF${ZXFER_LF}1${ZXFER_LF}1${ZXFER_LF}bad${ZXFER_LF}__ZXFER_SNAPSHOT_PLAN__"; do
+		"__ZXFER_SNAPSHOT_SUMMARY__$ZXFER_LF$ZXFER_LF$ZXFER_LF${ZXFER_LF}2${ZXFER_LF}1${ZXFER_LF}0${ZXFER_LF}0${ZXFER_LF}__ZXFER_SNAPSHOT_PLAN__" \
+		"__ZXFER_SNAPSHOT_SUMMARY__$ZXFER_LF$ZXFER_LF$ZXFER_LF${ZXFER_LF}1${ZXFER_LF}broken${ZXFER_LF}0${ZXFER_LF}0${ZXFER_LF}__ZXFER_SNAPSHOT_PLAN__" \
+		"__ZXFER_SNAPSHOT_SUMMARY__$ZXFER_LF$ZXFER_LF$ZXFER_LF${ZXFER_LF}1${ZXFER_LF}1${ZXFER_LF}bad${ZXFER_LF}0${ZXFER_LF}__ZXFER_SNAPSHOT_PLAN__" \
+		"__ZXFER_SNAPSHOT_SUMMARY__$ZXFER_LF$ZXFER_LF$ZXFER_LF${ZXFER_LF}1${ZXFER_LF}1${ZXFER_LF}0${ZXFER_LF}2${ZXFER_LF}__ZXFER_SNAPSHOT_PLAN__" \
+		"__ZXFER_SNAPSHOT_SUMMARY__$ZXFER_LF$ZXFER_LF$ZXFER_LF${ZXFER_LF}1${ZXFER_LF}1${ZXFER_LF}0${ZXFER_LF}bad${ZXFER_LF}__ZXFER_SNAPSHOT_PLAN__"; do
 		output=$(
 			(
 				# Replace only the plan program; allocation, reporting and
 				# owner-side validation remain in use.
-				ZXFER_PLAN_DATASET_SNAPSHOTS_AWK='
+				ZXFER_SNAPSHOT_PLAN_AWK='
 BEGIN { print ENVIRON["ZXFER_TEST_PLAN_ROWS"] > ENVIRON["ZXFER_AWK_PLAN_FILE"]; exit }'
 				ZXFER_TEST_PLAN_ROWS=$count_rows
 				export ZXFER_TEST_PLAN_ROWS
@@ -533,7 +436,7 @@ BEGIN { print ENVIRON["ZXFER_TEST_PLAN_ROWS"] > ENVIRON["ZXFER_AWK_PLAN_FILE"]; 
 	# Every truncated prefix fails, even one ending on an otherwise valid row.
 	plan_file="$TEST_TMPDIR/truncated-summary"
 	printf '%s\n' "$valid_summary" >"$plan_file.complete"
-	for prefix in 1 2 3 4 5 6 7; do
+	for prefix in 1 2 3 4 5 6 7 8; do
 		head -n "$prefix" "$plan_file.complete" >"$plan_file"
 		status=0
 		zxfer_load_snapshot_plan_summary "$plan_file" || status=$?
@@ -555,11 +458,12 @@ test_snapshot_plan_summary_preserves_empty_and_literal_records_without_evaluatio
 	literal_record='tank/space \path $(touch forbidden) `touch forbidden` '\''quote'\''@snap'
 	literal_record="$literal_record${ZXFER_TAB}123"
 	printf '%s\n' "common${ZXFER_TAB}$literal_record" \
-		__ZXFER_SNAPSHOT_SUMMARY__ "" "$literal_record" "" 1 2 0 \
+		__ZXFER_SNAPSHOT_SUMMARY__ "" "$literal_record" "" 1 2 0 0 \
 		__ZXFER_SNAPSHOT_PLAN__ >"$plan_file"
 	g_last_common_snap=active
 	g_zxfer_plan_transfer_first=stale
 	g_zxfer_plan_destroy_target=stale
+	g_zxfer_plan_deleted_dest_newer_snapshots=1
 	zxfer_load_snapshot_plan_summary "$plan_file"
 	assertEquals "The summary loader must retain literal common-record bytes." \
 		"$literal_record" "$g_zxfer_plan_common_snapshot"
@@ -567,14 +471,15 @@ test_snapshot_plan_summary_preserves_empty_and_literal_records_without_evaluatio
 		"$literal_record" "$g_zxfer_plan_transfer_final"
 	assertEquals "Empty endpoints remain empty." "" "$g_zxfer_plan_transfer_first"
 	assertEquals "An empty destroy target remains empty." "" "$g_zxfer_plan_destroy_target"
+	assertEquals "The rollback-newer flag is loaded." 0 "$g_zxfer_plan_deleted_dest_newer_snapshots"
 	assertEquals "Summary loading never publishes active transfer state." active "$g_last_common_snap"
 }
 
 test_plan_dataset_snapshots_deletes_destination_only_and_guid_mismatched_rows_in_destination_order() {
-	stage_plan_record_files "tank/fs@daily-10	10
-tank/fs@snap3	333
+	stage_plan_record_files "tank/fs@snap1	111
 tank/fs@older	321
-tank/fs@snap1	111" "backup/fs@snap1	999
+tank/fs@snap3	333
+tank/fs@daily-10	10" "backup/fs@snap1	999
 backup/fs@alpha	222
 backup/fs@daily-1	1
 backup/fs@snap3	333
@@ -596,9 +501,9 @@ backup/fs@zeta" "$(plan_delete_records)"
 }
 
 test_plan_dataset_snapshots_reports_each_name_match_guid_mismatch() {
-	stage_plan_record_files "tank/a/nested.b@autosnap_2026-06-12_06:00:02_frequently	2222000000000000001
+	stage_plan_record_files "tank/a/nested.b@hostile:colon-snap_%	3333000000000000001
 tank/a/nested.b@zxfer_81150_20260612000001	1111000000000000001
-tank/a/nested.b@hostile:colon-snap_%	3333000000000000001" "backup/a/nested.b@autosnap_2026-06-12_06:00:02_frequently	9999000000000000001
+tank/a/nested.b@autosnap_2026-06-12_06:00:02_frequently	2222000000000000001" "backup/a/nested.b@autosnap_2026-06-12_06:00:02_frequently	9999000000000000001
 backup/a/nested.b@zxfer_81150_20260612000001	1111000000000000001
 backup/a/nested.b@hostile:colon-snap_%	9999000000000000002"
 
@@ -687,19 +592,19 @@ test_snapshot_planner_preserves_the_original_at_field_interpretation() {
 	done
 }
 
-# Stage record files for a split: source rows newest first and interleaved
-# across datasets (a guid-less row and an unlisted dataset included),
-# destination rows under backup/src with a sibling root, backup/src2, and a
-# line that is no record.
+# Stage record files for batch planning: source rows oldest first and
+# interleaved across datasets (a guid-less row and an unlisted dataset
+# included), destination rows under backup/src with a sibling root,
+# backup/src2, and a line that is no record.
 stage_split_record_files() {
-	stage_plan_record_files "tank/src/a/bc@s2	62
-tank/src/a/b@s2	52
-tank/src@s2	22
-tank/other@s2	92
-tank/src/a/b@s1	51
-tank/src/a/bc@s1	61
+	stage_plan_record_files "tank/src@s1	21
 tank/src@guidless
-tank/src@s1	21" "backup/src@s1	21
+tank/src/a/bc@s1	61
+tank/src/a/b@s1	51
+tank/other@s2	92
+tank/src@s2	22
+tank/src/a/b@s2	52
+tank/src/a/bc@s2	62" "backup/src@s1	21
 backup/src2@s1	71
 backup/src/a/b@s1	51
 backup/src/a/bc@s1	61
@@ -723,10 +628,7 @@ test_prepare_snapshot_plans_keeps_source_order_and_isolates_each_dataset() {
 	assertEquals "Prepared plans retain the identity of their input files." \
 		"$g_zxfer_source_snapshot_record_cache_file
 $g_zxfer_destination_snapshot_record_cache_file" "$g_zxfer_snapshot_slice_records"
-	assertEquals "Source slices retain newest-first order, including invalid identity for live rechecks." \
-		"tank/src@s2	22
-tank/src@guidless
-tank/src@s1	21" "$(cat "$base.1.s")"
+	assertFalse "Single-pass planning must not emit per-dataset .s source slice files." "[ -e '$base.1.s' ]"
 	assertContains "The invalid root plan records the original status." "$(cat "$base.1.p")" "error	3"
 	assertEquals "A later dataset still has a complete independent plan." \
 		"send	tank/src/a/b@s2	52
@@ -739,6 +641,7 @@ backup/src/a/b@s0
 1
 2
 0
+1
 __ZXFER_SNAPSHOT_PLAN__" "$(cat "$base.2.p")"
 	assertEquals "A dataset must never take a sibling whose name it prefixes." \
 		"send	tank/src/a/bc@s2	62
@@ -750,6 +653,7 @@ tank/src/a/bc@s2	62
 1
 2
 0
+0
 __ZXFER_SNAPSHOT_PLAN__" "$(cat "$base.3.p")"
 	assertEquals "An empty dataset gets a complete plan, with no leaked state." \
 		"__ZXFER_SNAPSHOT_SUMMARY__
@@ -759,24 +663,19 @@ __ZXFER_SNAPSHOT_PLAN__" "$(cat "$base.3.p")"
 0
 0
 0
+0
 __ZXFER_SNAPSHOT_PLAN__" "$(cat "$base.4.p")"
-	assertTrue "An empty dataset retains an empty source slice." "[ -f '$base.4.s' ] && [ ! -s '$base.4.s' ]"
-	assertFalse "No slice exists beyond the queue." "[ -e '$base.5.s' ]"
-	assertTrue "The spent keyed copy is emptied." "[ -f '$base' ] && [ ! -s '$base' ]"
+	assertFalse "No plan exists beyond the queue." "[ -e '$base.5.p' ]"
 	assertEquals "Prepared plans are private." "$base.2.p" "$(find "$base.2.p" -perm 0600 2>/dev/null)"
-	assertEquals "Source slices are private." "$base.2.s" "$(find "$base.2.s" -perm 0600 2>/dev/null)"
 
 	zxfer_prepare_snapshot_plans "1	tank/src/a/b"
-	assertEquals "Unlisted siblings stay out of the source slice." \
-		"tank/src/a/b@s2	52
-tank/src/a/b@s1	51" "$(cat "$base.1.s")"
 	assertContains "Destination-only rows keep their own dataset's plan." \
 		"$(cat "$base.1.p")" "delete	backup/src/a/b@s0"
 }
 
 test_prepare_snapshot_plans_maps_a_trailing_slash_destination_root() {
-	stage_plan_record_files "tank/src/c@s1	31
-tank/src@s1	21" "backup@s1	21
+	stage_plan_record_files "tank/src@s1	21
+tank/src/c@s1	31" "backup@s1	21
 backup/c@s1	31
 backup2/c@s1	41"
 	g_initial_source="tank/src"
@@ -795,30 +694,21 @@ backup2/c@s1	41"
 
 test_prepare_snapshot_plans_publishes_nothing_without_input_or_when_a_stage_fails() {
 	stage_split_record_files
-	real_awk=$g_cmd_awk
-	failing_key_awk="$TEST_TMPDIR/failing_key_awk.sh"
-	failing_write_awk="$TEST_TMPDIR/failing_write_awk.sh"
-	printf '#!/bin/sh\nexit 44\n' >"$failing_key_awk"
-	# shellcheck disable=SC2016  # the wrapper script expands these itself.
-	printf '#!/bin/sh\n[ -z "${ZXFER_AWK_SLICE_BASE:-}" ] || exit 46\nexec "%s" "$@"\n' \
-		"$real_awk" >"$failing_write_awk"
-	chmod +x "$failing_key_awk" "$failing_write_awk"
+	failing_plan_awk="$TEST_TMPDIR/failing_plan_awk_stage.sh"
+	printf '#!/bin/sh\nexit 44\n' >"$failing_plan_awk"
+	chmod +x "$failing_plan_awk"
 
-	# Without record files or listed datasets the split succeeds quietly and
-	# the planner reads (and reports on) the whole record files.
-	for split_stage in allocation key sort write no_record_file no_dataset; do
+	# Without record files or listed datasets the planner succeeds quietly and
+	# direct planning reads (and reports on) the whole record files.
+	for split_stage in allocation awk no_record_file no_dataset; do
 		output=$(
 			g_zxfer_snapshot_slice_records="stale"
 			g_zxfer_snapshot_slice_key=9
 			split_list="1	tank/src"
 			if [ "$split_stage" = allocation ]; then
 				zxfer_ensure_runtime_artifact_file() { return 43; }
-			elif [ "$split_stage" = key ]; then
-				g_cmd_awk=$failing_key_awk
-			elif [ "$split_stage" = sort ]; then
-				sort() { return 45; }
-			elif [ "$split_stage" = write ]; then
-				g_cmd_awk=$failing_write_awk
+			elif [ "$split_stage" = awk ]; then
+				g_cmd_awk=$failing_plan_awk
 			elif [ "$split_stage" = no_record_file ]; then
 				g_zxfer_destination_snapshot_record_cache_file=""
 			else
@@ -831,12 +721,10 @@ test_prepare_snapshot_plans_publishes_nothing_without_input_or_when_a_stage_fail
 		)
 		case $split_stage in
 		allocation) expected_status=43 ;;
-		key) expected_status=44 ;;
-		sort) expected_status=45 ;;
-		write) expected_status=46 ;;
+		awk) expected_status=44 ;;
 		*) expected_status=0 ;;
 		esac
-		assertEquals "A split [$split_stage] should return $expected_status and publish no slices or selection." \
+		assertEquals "Batch plan [$split_stage] should return $expected_status and publish no plans or selection." \
 			"status=$expected_status records=<> key=<>" "$output"
 	done
 }
@@ -881,11 +769,16 @@ test_plan_dataset_snapshots_loads_prepared_plans_without_running_awk() {
 	assertEquals "Another dataset should read the whole record files." \
 		0 "$g_zxfer_plan_source_count"
 
-	g_zxfer_source_snapshot_record_cache_file="$TEST_TMPDIR/rediscovered_source.records"
-	printf '%s\n' "tank/src/a/b@s9	59" >"$g_zxfer_source_snapshot_record_cache_file"
+	g_zxfer_snapshot_discovery_generation=$((${g_zxfer_snapshot_discovery_generation:-0} + 1))
 	zxfer_plan_dataset_snapshots "tank/src/a/b" "backup/src/a/b"
-	assertEquals "Slices cut from earlier record files must never be used." \
+	assertEquals "A bumped discovery generation invalidates prepared plans even on reused cache paths." \
 		"tank/src/a/b@s9	59" "$g_zxfer_plan_transfer_first"
+
+	g_zxfer_source_snapshot_record_cache_file="$TEST_TMPDIR/rediscovered_source.records"
+	printf '%s\n' "tank/src/a/b@s8	58" >"$g_zxfer_source_snapshot_record_cache_file"
+	zxfer_plan_dataset_snapshots "tank/src/a/b" "backup/src/a/b"
+	assertEquals "Plans built from earlier record files must never be used." \
+		"tank/src/a/b@s8	58" "$g_zxfer_plan_transfer_first"
 }
 
 test_prepared_snapshot_plan_failures_never_publish_active_state() {
@@ -955,8 +848,8 @@ test_live_destination_planning_stops_on_partial_listing_failures() {
 }
 
 test_verify_converged_destination_keeps_the_current_dataset_plan() {
-	stage_plan_record_files "tank/current@next	2
-tank/current@anchor	1
+	stage_plan_record_files "tank/current@anchor	1
+tank/current@next	2
 tank/done@s1	1" "backup/current@anchor	1
 backup/done@s1	1"
 	zxfer_plan_dataset_snapshots tank/current backup/current
@@ -987,8 +880,8 @@ backup/done@s1	1"
 }
 
 test_snapshot_recheck_allocation_failure_preserves_status_and_active_plan() {
-	stage_plan_record_files "tank/src@s2	2
-tank/src@s1	1" "backup/dst@s1	1"
+	stage_plan_record_files "tank/src@s1	1
+tank/src@s2	2" "backup/dst@s1	1"
 	zxfer_plan_dataset_snapshots tank/src backup/dst
 	zxfer_publish_snapshot_transfer_plan "$g_zxfer_plan_common_snapshot" "$g_zxfer_plan_transfer_first" "$g_zxfer_plan_transfer_final" 1 "$g_zxfer_plan_file"
 	active_file=$g_zxfer_transfer_plan_file
@@ -1011,8 +904,8 @@ test_snapshot_transfer_skip_reporting_preserves_literal_records_and_active_state
 	# No interpretation of backslashes, percent signs or maximum-width GUIDs;
 	# one real planner result exercises the diagnostic rows, not a hand-built tag.
 	l_skip_name='old\c%literal'
-	stage_plan_record_files "tank/src@common	18446744073709551615
-tank/src@$l_skip_name	18446744073709551614" "backup/dst@common	18446744073709551615"
+	stage_plan_record_files "tank/src@$l_skip_name	18446744073709551614
+tank/src@common	18446744073709551615" "backup/dst@common	18446744073709551615"
 	g_option_v_verbose=1
 	zxfer_plan_dataset_snapshots tank/src backup/dst
 	zxfer_publish_snapshot_transfer_plan "$g_zxfer_plan_common_snapshot" "" "" 1 "$g_zxfer_plan_file"
@@ -1035,9 +928,9 @@ tank/src@$l_skip_name	18446744073709551614" "backup/dst@common	18446744073709551
 }
 
 test_live_replan_never_adopts_a_skipped_older_snapshot_as_anchor() {
-	stage_plan_record_files "tank/src@next	3
+	stage_plan_record_files "tank/src@older	1
 tank/src@anchor	2
-tank/src@older	1" "backup/dst@anchor	2"
+tank/src@next	3" "backup/dst@anchor	2"
 	g_option_v_verbose=1
 	g_actual_dest=backup/dst
 	zxfer_inspect_delete_snap 0 tank/src
@@ -1069,10 +962,10 @@ test_snapshot_transfer_skip_reporting_fails_closed_on_unreadable_plan() {
 }
 
 test_snapshot_plan_preserves_range_endpoints_and_reverse_destroy_order() {
-	stage_plan_record_files "tank/src@s4	4
-tank/src@s3	3
+	stage_plan_record_files "tank/src@s1	1
 tank/src@s2	2
-tank/src@s1	1" "backup/dst@extraB	8
+tank/src@s3	3
+tank/src@s4	4" "backup/dst@extraB	8
 backup/dst@s1	1
 backup/dst@extraA	9"
 	zxfer_plan_dataset_snapshots tank/src backup/dst
@@ -1104,7 +997,7 @@ replan_rows() {
 # queued without one, so the seed refuses a destination that still has
 # snapshots and re-seeds an emptied one from the old anchor.
 test_reconcile_live_destination_snapshot_state_republishes_the_plan_from_live_rows() {
-	zxfer_test_stage_source_records "$(replan_rows tank/src "snap4:444 snap3:333 snap2:222 snap1:111")"
+	zxfer_test_stage_source_records "$(replan_rows tank/src "snap1:111 snap2:222 snap3:333 snap4:444")"
 	zxfer_run_destination_zfs_cmd() {
 		[ -z "$REPLAN_LIVE" ] || printf '%s\n' "$REPLAN_LIVE"
 	}
@@ -1198,15 +1091,15 @@ THROW:7:Failed to re-verify source snapshots for [tank/fail] before deleting all
 		"$(cat "$TEST_TMPDIR/delete_safe_v.stderr")" "WARNING: skipping destination snapshot deletion for [tank/nonempty]"
 }
 
-test_delete_creation_batch_reuses_pass_verdicts_across_datasets_and_invalidates_on_reset() {
+test_grandfather_policy_caches_date_epoch_per_pass_and_resets_on_forget_and_session_reset() {
 	l_now=$(date +%s)
 	l_old_epoch=$((l_now - 5 * 86400))
 	l_common_epoch=$((l_now - 3 * 86400))
 	l_newer_epoch=$((l_now - 1 * 86400))
-	l_zfs_log="$TEST_TMPDIR/batch_reuse_zfs.log"
-	l_date_log="$TEST_TMPDIR/batch_reuse_date.log"
-	l_awk_log="$TEST_TMPDIR/batch_reuse_awk.log"
-	l_awk_wrap="$TEST_TMPDIR/batch_reuse_awk.sh"
+	l_zfs_log="$TEST_TMPDIR/gf_reuse_zfs.log"
+	l_date_log="$TEST_TMPDIR/gf_reuse_date.log"
+	l_awk_log="$TEST_TMPDIR/gf_reuse_awk.log"
+	l_awk_wrap="$TEST_TMPDIR/gf_reuse_awk.sh"
 	l_real_awk=${g_cmd_awk:-awk}
 	cat >"$l_awk_wrap" <<EOF
 #!/bin/sh
@@ -1226,10 +1119,10 @@ EOF
 			g_option_d_delete_destination_snapshots=1
 			g_option_g_grandfather_protection=30
 			stage_plan_record_files 'tank/root/my data@common	11
-tank/root/a\tb@common	21' 'backup/root/my data@common	11
-backup/root/my data@old	19
-backup/root/a\tb@common	21
-backup/root/a\tb@newer	29'
+tank/root/a\tb@common	21' "backup/root/my data@common	11	$l_common_epoch
+backup/root/my data@old	19	$l_old_epoch
+backup/root/a\\tb@common	21	$l_common_epoch
+backup/root/a\\tb@newer	29	$l_newer_epoch"
 			zxfer_prepare_snapshot_plans '1	tank/root/my data
 2	tank/root/a\tb'
 
@@ -1240,25 +1133,23 @@ backup/root/a\tb@newer	29'
 			}
 			zxfer_run_destination_zfs_cmd() {
 				printf '%s\n' "$*" >>"$l_zfs_log"
-				[ "$1" = get ] || return 0
-				printf 'backup/root/my data@common\t%s\nbackup/root/my data@old\t%s\nbackup/root/a\\tb@common\t%s\nbackup/root/a\\tb@newer\t%s\n' \
-					"$l_common_epoch" "$l_old_epoch" "$l_common_epoch" "$l_newer_epoch"
+				return 0
 			}
 
-			# Pre-pass: first delete triggers the batch; second reuses cached verdict.
+			# Pre-pass: first delete caches date +%s; second reuses it with zero awk or zfs calls.
 			g_actual_dest="backup/root/my data"
 			zxfer_select_snapshot_plan 1 "tank/root/my data"
 			zxfer_inspect_delete_snap 0 "tank/root/my data"
-			zxfer_prepare_snapshot_delete_creation_state "$g_zxfer_plan_file"
-			printf 'pre1=%s\n' "$g_deleted_dest_newer_snapshots"
+			zxfer_enforce_grandfather_protection_for_plan "$g_zxfer_plan_file"
+			printf 'pre1=%s\n' "$g_zxfer_plan_deleted_dest_newer_snapshots"
 
 			g_actual_dest='backup/root/a\tb'
 			zxfer_select_snapshot_plan 2 'tank/root/a\tb'
 			zxfer_inspect_delete_snap 0 'tank/root/a\tb'
-			zxfer_prepare_snapshot_delete_creation_state "$g_zxfer_plan_file"
-			printf 'pre2=%s\n' "$g_deleted_dest_newer_snapshots"
+			zxfer_enforce_grandfather_protection_for_plan "$g_zxfer_plan_file"
+			printf 'pre2=%s\n' "$g_zxfer_plan_deleted_dest_newer_snapshots"
 
-			# Main pass: zxfer_delete_snaps reuses pre-pass verdicts with zero repeat queries.
+			# Main pass: zxfer_delete_snaps reuses cached epoch and publishes newer flag from plan.
 			g_actual_dest="backup/root/my data"
 			zxfer_select_snapshot_plan 1 "tank/root/my data"
 			zxfer_inspect_delete_snap 1 "tank/root/my data"
@@ -1274,52 +1165,34 @@ backup/root/a\tb@newer	29'
 				"$(wc -l <"$l_date_log" | tr -d ' ')" \
 				"$(wc -l <"$l_awk_log" | tr -d ' ')"
 
-			# Changing -g invalidates the cache key and triggers one fresh batch.
-			g_option_g_grandfather_protection=10
-			zxfer_prepare_snapshot_delete_creation_state "$g_zxfer_plan_file"
-			printf 'after_g_change=%s|%s\n' \
-				"$(grep -c '^get ' "$l_zfs_log")" \
-				"$(wc -l <"$l_date_log" | tr -d ' ')"
-
-			# zxfer_forget_snapshot_slices clears manifest and verdict cache.
+			# zxfer_forget_snapshot_slices clears cached epoch so the next pass re-reads date.
 			zxfer_forget_snapshot_slices
-			printf 'forgotten=<%s|%s|%s>\n' \
-				"$g_zxfer_snapshot_delete_plans" \
-				"$g_zxfer_snapshot_delete_creation_cache_key" \
-				"$g_zxfer_snapshot_delete_creation_verdicts"
-			zxfer_prepare_snapshot_delete_creation_state "$g_zxfer_plan_file"
-			printf 'after_forget=%s\n' "$(grep -c '^get ' "$l_zfs_log")"
+			printf 'forgotten=<%s>\n' "$g_zxfer_grandfather_now_epoch"
+			zxfer_enforce_grandfather_protection_for_plan "$g_zxfer_plan_file"
+			printf 'after_forget=%s\n' "$(wc -l <"$l_date_log" | tr -d ' ')"
 
-			# zxfer_reset_snapshot_plan_session_state clears cache state too.
-			g_zxfer_snapshot_delete_plans="stale"
-			g_zxfer_snapshot_delete_creation_cache_key="stale"
-			g_zxfer_snapshot_delete_creation_verdicts="stale"
+			# zxfer_reset_snapshot_plan_session_state clears cached epoch too.
+			g_zxfer_grandfather_now_epoch="stale"
 			zxfer_reset_snapshot_plan_session_state
-			printf 'reset=<%s|%s|%s>\n' \
-				"$g_zxfer_snapshot_delete_plans" \
-				"$g_zxfer_snapshot_delete_creation_cache_key" \
-				"$g_zxfer_snapshot_delete_creation_verdicts"
+			printf 'reset=<%s>\n' "$g_zxfer_grandfather_now_epoch"
 		)
 	)
 	l_run_status=$?
-	assertEquals "Batched creation reuse and invalidation should succeed." 0 "$l_run_status"
-	assertEquals "Pre-pass and delete pass should share one batch and clear on -g/forget/reset." \
+	assertEquals "Pass-level grandfather reuse and invalidation should succeed." 0 "$l_run_status"
+	assertEquals "Pre-pass and delete pass should reuse one date read with zero zfs get or awk calls, and clear on forget/reset." \
 		"pre1=0
 pre2=1
 del1=0
 del2=1
-counts_pass=1|1|1
-after_g_change=2|2
-forgotten=<||>
-after_forget=3
-reset=<||>" "$l_out"
-	assertTrue "Batched zfs get should carry literal spaces and backslashes across plans." \
-		"grep -Fxq 'get -H -o name,value -p creation backup/root/my data@common backup/root/my data@old backup/root/a\tb@common backup/root/a\tb@newer' '$l_zfs_log'"
+counts_pass=0|1|0
+forgotten=<>
+after_forget=2
+reset=<>" "$l_out"
 	assertEquals "Both datasets should be destroyed in the main pass." \
 		2 "$(grep -c '^destroy ' "$l_zfs_log")"
 }
 
-test_non_grandfather_delete_batch_excludes_empty_source_plans_for_live_safety_recheck() {
+test_non_grandfather_delete_uses_discovery_epochs_and_live_safety_recheck_for_empty_source() {
 	l_zfs_log="$TEST_TMPDIR/non_g_batch_zfs.log"
 	l_recheck_log="$TEST_TMPDIR/non_g_batch_recheck.log"
 
@@ -1333,22 +1206,21 @@ test_non_grandfather_delete_batch_excludes_empty_source_plans_for_live_safety_re
 			g_option_d_delete_destination_snapshots=1
 			g_option_F_force_rollback="-F"
 			g_option_g_grandfather_protection=""
-			stage_plan_record_files "tank/src/a@snap2	12
-tank/src/a@snap1	11
-tank/src/b@snap2	22
-tank/src/b@snap1	21" "backup/src/a@snap2	12
-backup/src/a@extraA	19
-backup/src/empty@orphan	39
-backup/src/b@snap2	22
-backup/src/b@extraB	29"
+			stage_plan_record_files "tank/src/a@snap1	11
+tank/src/a@snap2	12
+tank/src/b@snap1	21
+tank/src/b@snap2	22" "backup/src/a@snap2	12	200
+backup/src/a@extraA	19	300
+backup/src/empty@orphan	39	100
+backup/src/b@snap2	22	200
+backup/src/b@extraB	29	100"
 			zxfer_prepare_snapshot_plans "1	tank/src/a
 2	tank/src/empty
 3	tank/src/b"
 
 			zxfer_run_destination_zfs_cmd() {
 				printf '%s\n' "$*" >>"$l_zfs_log"
-				[ "$1" = get ] || return 0
-				printf 'backup/src/a@snap2\t200\nbackup/src/a@extraA\t300\nbackup/src/b@snap2\t200\nbackup/src/b@extraB\t100\n'
+				return 0
 			}
 			zxfer_run_zfs_cmd_capturing_stderr() {
 				printf '%s\n' "$*" >>"$l_recheck_log"
@@ -1372,15 +1244,14 @@ backup/src/b@extraB	29"
 		)
 	)
 	l_run_status=$?
-	assertEquals "Multi-dataset non--g delete batch should succeed." 0 "$l_run_status"
+	assertEquals "Multi-dataset non--g delete should succeed." 0 "$l_run_status"
 	assertEquals "Non-empty datasets should delete with exact newer flags while empty-source skips after live recheck." \
 		"a=1:1
 empty=0:0
 b=1:0" "$l_out"
-	assertEquals "Exactly one batched creation query should cover non-empty-source plans only." \
-		"get -H -o name,value -p creation backup/src/a@snap2 backup/src/a@extraA backup/src/b@snap2 backup/src/b@extraB" \
-		"$(grep '^get ' "$l_zfs_log")"
-	assertEquals "The empty-source plan must run live source verification before any delete or creation query." \
+	assertEquals "Zero separate zfs get creation queries should run." \
+		0 "$(grep -c '^get ' "$l_zfs_log")"
+	assertEquals "The empty-source plan must run live source verification before any delete." \
 		"source merge list -H -d 1 -o name -t snapshot tank/src/empty" \
 		"$(cat "$l_recheck_log")"
 	assertContains "Skipping the empty-source delete must emit the stale-cache warning." \
@@ -1388,67 +1259,6 @@ b=1:0" "$l_out"
 		"WARNING: skipping destination snapshot deletion for [tank/src/empty]"
 	assertFalse "The empty-source dataset's snapshot must not be destroyed when live recheck finds source snapshots." \
 		"grep -Fq 'backup/src/empty@orphan' '$l_zfs_log'"
-}
-
-test_delete_creation_batch_flushes_at_128_paths_across_multiple_plans() {
-	l_log="$TEST_TMPDIR/multi_plan_128.log"
-	l_out=$(
-		(
-			: >"$l_log"
-			g_initial_source="tank/src"
-			g_initial_source_had_trailing_slash=0
-			g_destination="backup"
-			g_option_d_delete_destination_snapshots=1
-			g_option_g_grandfather_protection=""
-			l_dest_rows=$("${g_cmd_awk:-awk}" 'BEGIN {
-				print "backup/src/p1@common\t1"
-				for (i = 1; i <= 126; i++) printf "backup/src/p1@d%d\t%d\n", i, i + 100
-				print "backup/src/p2@common\t2"
-				print "backup/src/p2@d1\t500"
-			}')
-			stage_plan_record_files "tank/src/p1@common	1
-tank/src/p2@common	2" "$l_dest_rows"
-			zxfer_prepare_snapshot_plans "1	tank/src/p1
-2	tank/src/p2"
-
-			zxfer_run_destination_zfs_cmd() {
-				printf '%s\n' "$#" >>"$l_log"
-				shift 6
-				# Avoid case inside $(...) for macOS bash 3.2 compatibility.
-				for l_p in "$@"; do
-					if [ "$l_p" = "backup/src/p2@d1" ]; then
-						printf '%s\t300\n' "$l_p"
-					elif [ "${l_p%"@common"}" != "$l_p" ]; then
-						printf '%s\t200\n' "$l_p"
-					else
-						printf '%s\t100\n' "$l_p"
-					fi
-				done
-			}
-
-			g_actual_dest="backup/src/p1"
-			zxfer_select_snapshot_plan 1 "tank/src/p1"
-			zxfer_inspect_delete_snap 0 "tank/src/p1"
-			zxfer_prepare_snapshot_delete_creation_state "$g_zxfer_plan_file"
-			printf 'p1=%s\n' "$g_deleted_dest_newer_snapshots"
-
-			g_actual_dest="backup/src/p2"
-			zxfer_select_snapshot_plan 2 "tank/src/p2"
-			zxfer_inspect_delete_snap 0 "tank/src/p2"
-			zxfer_prepare_snapshot_delete_creation_state "$g_zxfer_plan_file"
-			printf 'p2=%s\n' "$g_deleted_dest_newer_snapshots"
-		)
-	)
-	l_run_status=$?
-	assertEquals "Cross-plan 128-path batching should succeed." 0 "$l_run_status"
-	# Plan 1 has 127 paths (common + 126 deletes); Plan 2's common completes 128,
-	# leaving Plan 2's delete as a 1-path trailing batch.
-	assertEquals "Batch sizes must cap at 128 paths (+ 6 zfs args) even when a second plan's common hits 128." \
-		"134
-7" "$(cat "$l_log")"
-	assertEquals "Both plans should get exact rollback eligibility from the split batches." \
-		"p1=0
-p2=1" "$l_out"
 }
 
 # shellcheck source=tests/shunit2/shunit2

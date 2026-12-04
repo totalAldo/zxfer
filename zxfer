@@ -71,7 +71,7 @@ export PATH
 
 # Purpose: Print usage on -h and note -V before any module loads.
 # Usage: zxfer_prescan_help_flag "$@"
-# Shares the option string with zxfer_read_command_line_switches (src/zxfer_cli.sh)
+# Shares the option string with zxfer_read_command_line_switches (src/zxfer_session.sh)
 # so option arguments such as -x '-cache$' or -x '-V' are never misread as flags;
 # tests/test_zxfer_launcher.sh keeps the two strings equal.
 zxfer_prescan_help_flag() {

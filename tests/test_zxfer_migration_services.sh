@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# shunit2 tests for src/zxfer_migration_services.sh: the service-list split
+# shunit2 tests for SMF migration services in src/zxfer_replication.sh: the service-list split
 # and the restart decisions the EXIT trap makes. The -m/-c flows (the stop,
 # mount check, unmount, snapshot and restart order, the dry-run preview and
 # each failure path) are pinned black-box in tests/test_contract_failures.sh

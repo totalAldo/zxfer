@@ -709,7 +709,10 @@ zxfer_backup_test_stub_local_transport() {
 	zxfer_build_remote_sh_c_command() {
 		g_zxfer_shell_command_result=$1
 	}
-	zxfer_invoke_ssh_shell_command_for_host() { sh -c "$2"; }
+	zxfer_ssh_shell_command_for_host() {
+		[ "$1" != record ] || return 0
+		sh -c "$3"
+	}
 }
 
 # Run the real pair writer with a failed filesystem operation, locally or
@@ -1008,7 +1011,8 @@ test_write_backup_properties_reports_remote_dependency_write_and_transport_failu
 				REMOTE_STATUS=$remote_status
 				REMOTE_STDERR=$remote_stderr
 				zxfer_resolve_cli_command_safe() { g_zxfer_resolved_cli_command_result="cat"; }
-				zxfer_invoke_ssh_shell_command_for_host() {
+				zxfer_ssh_shell_command_for_host() {
+					[ "$1" != record ] || return 0
 					[ -z "$REMOTE_STDERR" ] || printf '%s\n' "$REMOTE_STDERR" >&2
 					return "$REMOTE_STATUS"
 				}
@@ -1082,7 +1086,8 @@ test_check_backup_storage_dir_if_needed_reports_remote_dependency_prepare_and_tr
 			(
 				REMOTE_STATUS=$remote_status
 				REMOTE_STDERR=$remote_stderr
-				zxfer_invoke_ssh_shell_command_for_host() {
+				zxfer_ssh_shell_command_for_host() {
+					[ "$1" != record ] || return 0
 					[ -z "$REMOTE_STDERR" ] || printf '%s\n' "$REMOTE_STDERR" >&2
 					return "$REMOTE_STATUS"
 				}
@@ -1126,7 +1131,7 @@ test_build_remote_backup_dir_prepare_cmd_runs_locally_and_rejects_symlinked_comp
 	ln -s "$base/real" "$base/link"
 	: >"$base/file"
 
-	sh -c "$(zxfer_build_remote_backup_dir_prepare_cmd "$base/new/nested" "target.example")"
+	sh -c "$(zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "$base/new/nested")"
 	assertEquals 0 "$?"
 	case "$(ls -ldn "$base/new/nested")" in
 	drwx------*) ;;
@@ -1137,13 +1142,13 @@ test_build_remote_backup_dir_prepare_cmd_runs_locally_and_rejects_symlinked_comp
 		"$base/link|Refusing to use symlinked zxfer backup directory." \
 		"$base/link/child|Refusing to use backup directory $base/link/child because path component $base/link is a symlink." \
 		"$base/file|Backup path exists but is not a directory."; do
-		output=$(sh -c "$(zxfer_build_remote_backup_dir_prepare_cmd "${case_spec%%|*}" "target.example")" 2>&1)
+		output=$(sh -c "$(zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "${case_spec%%|*}")" 2>&1)
 		assertEquals "Unsafe remote directory [${case_spec%%|*}] exits 92." 92 "$?"
 		assertContains "$output" "${case_spec#*|}"
 	done
 	assertFalse "Nothing is created below a symlinked component." "[ -e '$base/real/child' ]"
 
-	output=$(sh -c "$(zxfer_build_remote_backup_dir_prepare_cmd "-dashed/dir" "target.example")" 2>&1)
+	output=$(sh -c "$(zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "-dashed/dir")" 2>&1)
 	assertEquals "Relative dash-prefixed paths are quoted for ls and still fail closed outside a real root." 92 "$?"
 }
 
@@ -1174,26 +1179,40 @@ EOF
 	chmod +x "$fake_bin/ls" "$fake_bin/id" "$fake_bin/chmod"
 	other_owner_cmd=$(
 		g_zxfer_secure_path="$fake_bin:$ZXFER_DEFAULT_SECURE_PATH"
-		zxfer_build_remote_backup_dir_prepare_cmd "$base/owned_other" "target.example"
+		zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "$base/owned_other"
 	)
 	output=$(sh -c "$other_owner_cmd" 2>&1)
 	assertEquals "An unowned existing directory must fail with status 92." 92 "$?"
 	assertContains "$output" "Backup directory must be owned by root or the ssh user."
 	assertEquals "chmod must never run before the directory owner is verified." "" "$(cat "$chmod_log")"
 
-	# A top-level symlink target (e.g. /tmp on macOS) is skipped by the prelude
-	# component walk and must still be rejected directly by [ -L "$l_prepare_dir" ].
+	# A top-level symlink target (e.g. /tmp on macOS) is never skipped when it
+	# is the terminal target, and must be rejected directly by the prelude walk.
 	if [ -L /tmp ]; then
-		output=$(sh -c "$(zxfer_build_remote_backup_dir_prepare_cmd /tmp "target.example")" 2>&1)
+		output=$(sh -c "$(zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- /tmp)" 2>&1)
 		assertEquals "Top-level symlink target must be refused with status 92." 92 "$?"
 		assertEquals "Refusing to use symlinked zxfer backup directory." "$output"
+
+		output=$(sh -c "$(zxfer_build_remote_backup_read_cmd /tmp "origin.example")" 2>&1)
+		assertEquals "Top-level symlink metadata target must be refused with status 98." 98 "$?"
+		assertEquals "Refusing to use backup metadata /tmp because it is a symlink." "$output"
+
+		# Even when traversed as an ancestor, a top-level symlink whose owner
+		# is not root must fail closed (matching local zxfer_find_symlink_path_component).
+		nonroot_top_cmd=$(
+			g_zxfer_secure_path="$fake_bin:$ZXFER_DEFAULT_SECURE_PATH"
+			zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- /tmp/zxfer-nonroot-probe/sub
+		)
+		output=$(sh -c "$nonroot_top_cmd" 2>&1)
+		assertEquals "Non-root-owned traversed top-level symlink must exit 92." 92 "$?"
+		assertEquals "Refusing to use backup directory /tmp/zxfer-nonroot-probe/sub because path component /tmp is a symlink." "$output"
 	fi
 
 	# Prelude symlink diagnostics must use printf so literal backslashes (such
 	# as \n or \t) in variable paths are never expanded on dash or macOS /bin/sh.
 	bs_link="$base/dir\\nlink"
 	ln -s "$base/real" "$bs_link"
-	output=$(sh -c "$(zxfer_build_remote_backup_dir_prepare_cmd "$bs_link/child" "target.example")" 2>&1)
+	output=$(sh -c "$(zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "$bs_link/child")" 2>&1)
 	assertEquals "Symlinked backslash directory component exits 92." 92 "$?"
 	assertEquals "Refusing to use backup directory $bs_link/child because path component $bs_link is a symlink." "$output"
 
@@ -1346,10 +1365,7 @@ test_list_remote_backup_storage_dirs_needs_find_only_for_an_existing_root_direct
 		output=$(
 			(
 				g_zxfer_secure_path=$no_find_bin
-				zxfer_build_remote_sh_c_command() {
-					g_zxfer_shell_command_result=$1
-				}
-				zxfer_invoke_ssh_shell_command_for_host() { sh -c "$2"; }
+				zxfer_backup_test_stub_local_transport
 				zxfer_list_remote_backup_storage_dirs
 				printf 'listed=%s listing=%s\n' "$g_zxfer_backup_forwarded_listed" \
 					"$g_zxfer_backup_forwarded_listing"
@@ -1387,7 +1403,8 @@ test_read_remote_backup_file_maps_program_statuses_to_documented_errors() {
 		output=$(
 			(
 				REMOTE_STATUS=$remote_status
-				zxfer_invoke_ssh_shell_command_for_host() {
+				zxfer_ssh_shell_command_for_host() {
+					[ "$1" != record ] || return 0
 					# No case statement here: bash 3.2 (macOS /bin/sh)
 					# mis-parses case patterns inside command substitution.
 					if [ "$REMOTE_STATUS" -eq 98 ]; then
@@ -1410,7 +1427,8 @@ test_read_remote_backup_file_maps_program_statuses_to_documented_errors() {
 
 	result=$(
 		(
-			zxfer_invoke_ssh_shell_command_for_host() {
+			zxfer_ssh_shell_command_for_host() {
+				[ "$1" != record ] || return 0
 				printf 'remote payload'
 			}
 			zxfer_read_remote_backup_file "origin.example" "/tmp/backup.meta" source "$staging" >/dev/null
@@ -1446,10 +1464,10 @@ test_remote_backup_protocol_renderers_match_readable_golden_output() {
 		g_cmd_cat="/bin/cat"
 		printf '%s\n' "### prelude-with-symlink-guard"
 		zxfer_build_remote_backup_script_prelude "target.example doas" \
-			"/var/db/zxfer/tank/src/backup.meta" metadata id ls awk
+			"/var/db/zxfer/tank/src/backup.meta" metadata id ls
 		printf '%s\n' "### directory-prepare"
 		zxfer_build_remote_backup_dir_prepare_cmd \
-			"/var/db/zxfer/tank/src" "target.example doas"
+			"target.example doas" -- "/var/db/zxfer/tank/src"
 		# The -T write program exactly as zxfer_write_backup_properties
 		# composes and sends it.
 		printf '%s\n' "### write"
@@ -1496,7 +1514,7 @@ EOF
 	cat_command=$g_zxfer_shell_command_result
 
 	rendered=$(
-		zxfer_build_remote_backup_dir_prepare_cmd "${path%/*}" "$host" mktemp mv rm &&
+		zxfer_build_remote_backup_dir_prepare_cmd "$host" mktemp mv rm -- "${path%/*}" &&
 			zxfer_build_backup_pair_write_cmd "$path" "$path" tank/src "$cat_command"
 	)
 	assertContains "Hosts are single-quoted data inside the rendered program." \
@@ -1516,7 +1534,7 @@ test_backup_listing_and_collapsed_programs_keep_quoted_arguments_and_stdin() {
 	root="tank/child' with spaces"
 	path="$g_backup_storage_root/$root/backup.meta"
 	rendered=$(
-		zxfer_build_remote_backup_dir_prepare_cmd "${path%/*}" "target.example doas" mktemp mv rm &&
+		zxfer_build_remote_backup_dir_prepare_cmd "target.example doas" mktemp mv rm -- "${path%/*}" &&
 			zxfer_build_backup_pair_write_cmd "$path" "$path" "$root" cat
 	)
 	# Dry-run rendering removes newlines; the same program must still parse
@@ -1592,12 +1610,7 @@ test_check_backup_storage_dir_if_needed_remote_allows_trusted_absolute_root_syml
 	rm -rf "${target_dir%/subdir}"
 
 	(
-		zxfer_build_remote_sh_c_command() {
-			g_zxfer_shell_command_result=$1
-		}
-		zxfer_invoke_ssh_shell_command_for_host() {
-			sh -c "$2"
-		}
+		zxfer_backup_test_stub_local_transport
 		zxfer_throw_error() {
 			printf '%s\n' "$1"
 			exit 1
@@ -1799,7 +1812,7 @@ EOF
 
 		l_remote_stdout="$TEST_TMPDIR/remote_root_bad.stdout"
 		l_remote_stderr="$TEST_TMPDIR/remote_root_bad.stderr"
-		zxfer_build_remote_backup_dir_prepare_cmd "$l_root_bad" "target.example" \
+		zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "$l_root_bad" \
 			>"$l_remote_stdout" 2>"$l_remote_stderr"
 		l_status=$?
 		assertEquals "Remote builder must refuse $l_root_bad before rendering." 1 "$l_status"
@@ -1819,7 +1832,7 @@ EOF
 		"$l_output" "Refusing to use backup directory $base/link because it is a symlink."
 	assertEquals "Local guard must never invoke chmod on trailing-slash symlink." "" "$(cat "$chmod_log")"
 
-	l_remote_cmd=$(zxfer_build_remote_backup_dir_prepare_cmd "$base/link/" "target.example")
+	l_remote_cmd=$(zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "$base/link/")
 	l_status=$?
 	assertEquals 0 "$l_status"
 	l_output=$(sh -c "$l_remote_cmd" 2>&1)
@@ -1829,7 +1842,7 @@ EOF
 		"Refusing to use symlinked zxfer backup directory." "$l_output"
 
 	# On platforms with a top-level /tmp symlink (e.g. macOS /tmp -> private/tmp),
-	# /tmp/ must be stripped to /tmp and refused by [ -L ] without invoking chmod.
+	# /tmp/ must be stripped to /tmp and refused without invoking chmod.
 	if [ -L /tmp ]; then
 		l_output=$(
 			(
@@ -1844,7 +1857,7 @@ EOF
 
 		l_remote_tmp_cmd=$(
 			g_zxfer_secure_path="$fake_chmod_bin:$ZXFER_DEFAULT_SECURE_PATH"
-			zxfer_build_remote_backup_dir_prepare_cmd "/tmp/" "target.example"
+			zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "/tmp/"
 		)
 		l_output=$(sh -c "$l_remote_tmp_cmd" 2>&1)
 		l_status=$?
@@ -1860,7 +1873,7 @@ EOF
 	assertEquals "Local normal directory with trailing slashes gets mode 700." \
 		700 "$(zxfer_get_path_mode_octal "$base/normal_local")"
 
-	l_remote_normal_cmd=$(zxfer_build_remote_backup_dir_prepare_cmd "$base/normal_remote//" "target.example")
+	l_remote_normal_cmd=$(zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "$base/normal_remote//")
 	l_status=$?
 	assertEquals 0 "$l_status"
 	sh -c "$l_remote_normal_cmd"
@@ -1911,7 +1924,7 @@ EOF
 
 		l_remote_stdout="$TEST_TMPDIR/remote_dot_bad.stdout"
 		l_remote_stderr="$TEST_TMPDIR/remote_dot_bad.stderr"
-		zxfer_build_remote_backup_dir_prepare_cmd "$l_dot_bad" "target.example" \
+		zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "$l_dot_bad" \
 			>"$l_remote_stdout" 2>"$l_remote_stderr"
 		l_status=$?
 		assertEquals "Remote builder must refuse $l_dot_bad before rendering." 1 "$l_status"
@@ -1936,7 +1949,7 @@ EOF
 	assertEquals "Local guard must accept dot-prefixed directory name." 0 "$l_status"
 	assertEquals 700 "$(zxfer_get_path_mode_octal "$base/.zxfer_store_local")"
 
-	l_remote_dotdir_cmd=$(zxfer_build_remote_backup_dir_prepare_cmd "$base/.zxfer_store_remote" "target.example")
+	l_remote_dotdir_cmd=$(zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "$base/.zxfer_store_remote")
 	l_status=$?
 	assertEquals "Remote builder must accept dot-prefixed directory name." 0 "$l_status"
 	sh -c "$l_remote_dotdir_cmd"
@@ -1957,7 +1970,7 @@ test_read_remote_backup_file_classifies_missing_remote_cat_as_dependency_when_g_
 
 	no_cat_bin="$TEST_TMPDIR/remote_read_no_cat_bin"
 	mkdir -p "$no_cat_bin"
-	for l_tool in id ls awk; do
+	for l_tool in id ls; do
 		ln -sf "$(command -v "$l_tool")" "$no_cat_bin/$l_tool"
 	done
 
@@ -1992,17 +2005,25 @@ test_read_remote_backup_file_classifies_missing_remote_cat_as_dependency_when_g_
 	assertContains "$l_output" "Required dependency \"cat\" not found on host origin.example in secure PATH ($no_cat_bin)."
 	assertContains "$l_output" "class=dependency Required remote backup-metadata helper dependency not found on host origin.example in secure PATH ($no_cat_bin)."
 
-	# When g_cmd_cat is already resolved (e.g. -e + -O), cat is not re-added to the prelude.
+	# When g_cmd_cat is already resolved (e.g. -e + -O), cat is not re-added to
+	# the prelude, and awk is not required by remote backup reads at all.
 	l_resolved_first_line=$(
 		g_cmd_cat="/bin/cat"
 		g_zxfer_secure_path="/secure/bin:/usr/bin"
 		zxfer_build_remote_backup_read_cmd "$file" "origin.example" | sed -n 1p
 	)
-	assertEquals "'set' '--' '/secure/bin:/usr/bin' 'origin.example' '$file' 'metadata' '98' 'id' 'ls' 'awk';" \
+	assertEquals "'set' '--' '/secure/bin:/usr/bin' 'origin.example' '$file' 'metadata' '98' 'id' 'ls';" \
 		"$l_resolved_first_line"
+	l_no_awk_read=$(
+		g_cmd_cat="/bin/cat"
+		g_zxfer_secure_path="$no_cat_bin"
+		sh -c "$(zxfer_build_remote_backup_read_cmd "$file" "origin.example")"
+	)
+	assertEquals "Remote backup read works without awk in secure PATH." "payload" "$l_no_awk_read"
 
 	# zxfer_validate_backup_dir_path clears g_zxfer_stripped_path_result on failure,
-	# and write_backup_properties prepares the directory once when forwarded dir == primary dir.
+	# and write_backup_properties prepares the directory once with 1 dir when
+	# forwarded dir == primary dir, and once with 2 dirs when they differ.
 	(
 		g_zxfer_stripped_path_result=stale
 		zxfer_validate_backup_dir_path "/bad/../dir" && exit 1
@@ -2017,14 +2038,122 @@ test_read_remote_backup_file_classifies_missing_remote_cat_as_dependency_when_g_
 		g_destination="tank/src"
 		g_backup_file_contents="child1	compression=lz4"
 		zxfer_resolve_cli_command_safe() { g_zxfer_resolved_cli_command_result="cat"; }
-		zxfer_build_remote_backup_dir_prepare_cmd() { printf '%s\n' "$1" >>"$l_prep_log"; }
+		zxfer_build_remote_backup_dir_prepare_cmd() {
+			while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+			[ $# -eq 0 ] || shift
+			printf 'dirs=%s\n' "$#" >>"$l_prep_log"
+		}
 		zxfer_build_backup_pair_write_cmd() { printf 'ok'; }
-		zxfer_run_remote_backup_script() { printf 'calls=%s\n' "$(wc -l <"$l_prep_log" | tr -d ' ')"; }
+		zxfer_run_remote_backup_script() { printf 'calls=%s %s\n' "$(wc -l <"$l_prep_log" | tr -d ' ')" "$(cat "$l_prep_log")"; }
 		zxfer_write_backup_properties
 	) >"$TEST_TMPDIR/same_dir_write.out"
 	assertEquals 0 "$?"
-	assertEquals "Identical primary/forwarded dir prepares remote directory once." \
-		"calls=1" "$(cat "$TEST_TMPDIR/same_dir_write.out")"
+	assertEquals "Identical primary/forwarded dir prepares remote directory once with 1 dir." \
+		"calls=1 dirs=1" "$(cat "$TEST_TMPDIR/same_dir_write.out")"
+}
+
+test_single_pass_metadata_view_runs_one_awk_and_cleans_rejected_temp_dirs() {
+	zxfer_prepare_property_read_files || return
+	zxfer_create_runtime_artifact_file metadata-single-pass
+	staging=$g_zxfer_runtime_artifact_path_result
+	valid=$(zxfer_backup_test_exact_pair_contents \
+		"$(zxfer_test_backup_metadata_row . compression=lz4=local)" \
+		"$(zxfer_test_backup_metadata_row child atime=off=local)")
+	zxfer_write_runtime_artifact_file "$staging" "$valid"
+
+	awk_log="$TEST_TMPDIR/single_pass_awk.log"
+	rm -f "$awk_log"
+	l_single_out=$(
+		umask 022
+		g_cmd_awk=zxfer_test_single_pass_awk
+		zxfer_test_single_pass_awk() {
+			printf 'awk\n' >>"$awk_log"
+			command awk "$@"
+		}
+		zxfer_load_backup_metadata_view "$staging" tank/src backup/dst/src
+		l_st=$?
+		printf 'status=%s mode=%s r1=%s r2=%s\n' "$l_st" \
+			"$(zxfer_get_path_mode_octal "$g_zxfer_backup_view_dir_result/r1")" \
+			"$(cat "$g_zxfer_backup_view_dir_result/r1")" \
+			"$(cat "$g_zxfer_backup_view_dir_result/r2")"
+	)
+	assertEquals "Single-pass load populates private 0600 rows even under umask 022." \
+		"status=0 mode=600 r1=compression=lz4=local r2=atime=off=local" "$l_single_out"
+	assertEquals "Single-pass load must invoke awk exactly once." "1" "$(wc -l <"$awk_log" | tr -d ' ')"
+
+	# Non-publish statuses (3, 4, 6, 7, 8-restore, 9) must clean up backup-rows* dirs.
+	for l_bad_spec in \
+		"3|tank/src|backup/other|$valid" \
+		"4|tank/src|backup/dst/src|$valid${ZXFER_LF}broken-row" \
+		"6|tank/src|backup/dst/src|broken" \
+		"7|tank/src|backup/dst/src|$ZXFER_BACKUP_METADATA_HEADER_LINE${ZXFER_LF}#format_version:1" \
+		"8|tank/src/missing|backup/dst/src/missing|$valid" \
+		"9|tank/src|backup/dst/src|$valid${ZXFER_LF}$(zxfer_test_backup_metadata_row . compression=off=local)"; do
+		l_exp=${l_bad_spec%%|*}
+		l_rest=${l_bad_spec#*|}
+		l_src=${l_rest%%|*}
+		l_rest=${l_rest#*|}
+		l_dst=${l_rest%%|*}
+		l_body=${l_rest#*|}
+		zxfer_write_runtime_artifact_file "$staging" "$l_body"
+		l_before=$(find "$g_zxfer_run_tmp_root" -maxdepth 1 -name 'backup-rows*' | wc -l | tr -d ' ')
+		zxfer_load_backup_metadata_view "$staging" "$l_src" "$l_dst"
+		l_st=$?
+		l_after=$(find "$g_zxfer_run_tmp_root" -maxdepth 1 -name 'backup-rows*' | wc -l | tr -d ' ')
+		assertEquals "Non-publish case [$l_exp] keeps exact status." "$l_exp" "$l_st"
+		assertEquals "Non-publish case [$l_exp] removes its temporary backup-rows directory." \
+			"$l_before" "$l_after"
+	done
+
+	# A store_row write failure mid-file (read-only view dir) must exit 5 and clean up.
+	zxfer_write_runtime_artifact_file "$staging" "$valid"
+	l_before=$(find "$g_zxfer_run_tmp_root" -maxdepth 1 -name 'backup-rows*' | wc -l | tr -d ' ')
+	l_write_fail_status=$(
+		zxfer_create_private_temp_dir() {
+			l_ro_dir="$g_zxfer_run_tmp_root/backup-rows-ro"
+			mkdir -m 500 "$l_ro_dir" || return 1
+			g_zxfer_runtime_artifact_path_result=$l_ro_dir
+		}
+		zxfer_load_backup_metadata_view "$staging" tank/src backup/dst/src 2>/dev/null
+		printf '%s\n' "$?"
+	)
+	if [ -w "$g_zxfer_run_tmp_root" ] && [ "$(id -u)" -ne 0 ]; then
+		assertEquals "A mid-pass store_row write failure must exit 5 (not 0/4/8)." \
+			"5" "$l_write_fail_status"
+		l_after=$(find "$g_zxfer_run_tmp_root" -maxdepth 1 -name 'backup-rows*' | wc -l | tr -d ' ')
+		assertEquals "A failed row write must clean up its view directory." "$l_before" "$l_after"
+	else
+		chmod 700 "$g_zxfer_run_tmp_root/backup-rows-ro" 2>/dev/null || :
+		rm -rf "$g_zxfer_run_tmp_root/backup-rows-ro"
+	fi
+}
+
+test_remote_backup_dir_prepare_multi_dir_runs_without_awk_and_validates_all_dirs() {
+	base="$TEST_TMPDIR_PHYSICAL/remote_multi_dir"
+	no_awk_bin="$TEST_TMPDIR/remote_dir_no_awk_bin"
+	mkdir -p "$no_awk_bin"
+	for l_tool in mkdir chmod id ls; do
+		ln -sf "$(command -v "$l_tool")" "$no_awk_bin/$l_tool"
+	done
+
+	# Multi-dir prepare emits one prelude and creates both directories 0700 without awk.
+	l_script=$(
+		g_zxfer_secure_path="$no_awk_bin"
+		zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "$base/dir1/" "$base/dir2//"
+	)
+	assertEquals 0 "$?"
+	assertEquals "Multi-dir prepare emits exactly one prelude." \
+		"1" "$(printf '%s\n' "$l_script" | grep -c '^zxfer_require_remote_backup_tool()')"
+	sh -c "$l_script"
+	assertEquals "Multi-dir prepare runs without awk in secure PATH." 0 "$?"
+	assertEquals "700" "$(zxfer_get_path_mode_octal "$base/dir1")"
+	assertEquals "700" "$(zxfer_get_path_mode_octal "$base/dir2")"
+
+	# A bad second directory fails before rendering any script.
+	l_bad_out=$(zxfer_build_remote_backup_dir_prepare_cmd "target.example" -- "$base/ok" "/bad/../dir" 2>"$TEST_TMPDIR/multi_bad.err")
+	assertEquals 1 "$?"
+	assertEquals "" "$l_bad_out"
+	assertContains "$(cat "$TEST_TMPDIR/multi_bad.err")" "must not contain '.' or '..' path components."
 }
 
 # shellcheck source=tests/shunit2/shunit2

@@ -86,31 +86,47 @@ zxfer_property_test_plan() {
 	l_test_plan_transfer=$g_option_P_transfer_property
 	l_test_plan_readonly=$g_zxfer_property_readonly_policy
 	l_test_plan_ignore=$g_option_I_ignore_properties
+	l_test_plan_skip_u=${g_option_U_skip_unsupported_properties:-0}
+	l_test_plan_unsup_fs=${g_zxfer_unsupported_filesystem_properties:-}
+	l_test_plan_unsup_vol=${g_zxfer_unsupported_volume_properties:-}
 	g_zxfer_property_override_policy=$3
 	g_option_P_transfer_property=$4
 	g_zxfer_property_readonly_policy=$6
 	g_option_I_ignore_properties=$7
+	if [ -n "$8" ]; then
+		g_option_U_skip_unsupported_properties=1
+		case $5 in
+		volume) g_zxfer_unsupported_volume_properties=$8 ;;
+		*) g_zxfer_unsupported_filesystem_properties=$8 ;;
+		esac
+	else
+		g_option_U_skip_unsupported_properties=0
+		g_zxfer_unsupported_filesystem_properties=""
+		g_zxfer_unsupported_volume_properties=""
+	fi
 	l_test_plan_exists=0
 	[ "$#" -lt 9 ] || l_test_plan_exists=1
 	l_test_plan_status=0
-	zxfer_plan_property_changes "$1" "$l_test_plan_exists" "$5" "$2" "${9:-}" "$8" || l_test_plan_status=$?
+	zxfer_plan_property_changes "$1" "$l_test_plan_exists" "$5" "$2" "${9:-}" || l_test_plan_status=$?
 	g_zxfer_property_override_policy=$l_test_plan_override
 	g_option_P_transfer_property=$l_test_plan_transfer
 	g_zxfer_property_readonly_policy=$l_test_plan_readonly
 	g_option_I_ignore_properties=$l_test_plan_ignore
+	g_option_U_skip_unsupported_properties=$l_test_plan_skip_u
+	g_zxfer_unsupported_filesystem_properties=$l_test_plan_unsup_fs
+	g_zxfer_unsupported_volume_properties=$l_test_plan_unsup_vol
 	return "$l_test_plan_status"
 }
 
-# Purpose: Stage a small action fixture, independently of the policy planner.
+# Purpose: Stage and load a small action fixture independently of the planner.
 # Usage: zxfer_property_test_write_actions VERB SET_OR_CREATE [INHERIT] [SOURCE_PVS].
 # SOURCE_PVS supplies first-value provenance for parent reconciliation cases.
 zxfer_property_test_write_actions() {
-	zxfer_stage_property_inputs "actions$ZXFER_TAB$2" "inherits$ZXFER_TAB${3:-}" "source$ZXFER_TAB${4:-}" || return
 	zxfer_ensure_runtime_artifact_file "$g_zxfer_property_plan_file" property-test-plan || return
 	g_zxfer_property_plan_file=$g_zxfer_runtime_artifact_path_result
 	# shellcheck disable=SC2016  # Fixture AWK uses literal fields.
-	ZXFER_PROPERTY_INPUT_FILE=$g_zxfer_property_input_file awk -v verb="$1" \
-		"$ZXFER_PROPERTY_INPUT_AWK$ZXFER_PROPERTY_AWK_LIB"'
+	ZXFER_TEST_ACTIONS=$2 ZXFER_TEST_INHERITS=${3:-} ZXFER_TEST_SOURCE=${4:-} awk -v verb="$1" \
+		"$ZXFER_PROPERTY_AWK_LIB"'
 function rows(list, action, count, items, i, fields, source, desired) {
 	count = split(list, items, ",")
 	for (i = 1; i <= count; i++) {
@@ -122,21 +138,34 @@ function rows(list, action, count, items, i, fields, source, desired) {
 	}
 }
 BEGIN {
-	first_values(property_input["source"], values, sources)
-	rows(property_input["actions"], verb)
-	rows(property_input["inherits"], "inherit")
+	first_values(ENVIRON["ZXFER_TEST_SOURCE"], values, sources)
+	rows(ENVIRON["ZXFER_TEST_ACTIONS"], verb)
+	rows(ENVIRON["ZXFER_TEST_INHERITS"], "inherit")
 	print "__ZXFER_PROPERTY_ACTIONS__"
 }' >|"$g_zxfer_property_plan_file" || return
-	zxfer_validate_property_plan "$g_zxfer_property_plan_file"
+	zxfer_load_property_plan "$g_zxfer_property_plan_file"
 }
 
-# Purpose: Retain the existing policy-case expectations with the new file API.
+# Purpose: Retain the existing policy-case expectations with the in-memory API.
 # Usage: zxfer_property_test_filter_child_creation CREATION PARENT READONLY.
 zxfer_property_test_filter_child_creation() {
 	zxfer_property_test_write_actions create "$1" || return
-	zxfer_resolve_parent_property_plan "$g_zxfer_property_plan_file" "$2" "$3" create || return
-	awk -F '\t' '$1 == "create" { split($2, f, "="); printf "%s%s=%s=%s", sep, f[1], f[2], f[3]; sep="," } END { print "" }' \
-		"$g_zxfer_property_parent_plan_file"
+	zxfer_resolve_parent_property_plan "$2" "$3" create || return
+	l_filter_out=""
+	if [ -n "$g_zxfer_property_plan_actions_result" ]; then
+		while IFS="$ZXFER_TAB" read -r l_filter_verb l_filter_item; do
+			[ "$l_filter_verb" = create ] || continue
+			l_filter_name=${l_filter_item%%=*}
+			l_filter_rest=${l_filter_item#*=}
+			l_filter_val=${l_filter_rest%%=*}
+			l_filter_rest=${l_filter_rest#*=}
+			l_filter_src=${l_filter_rest%%=*}
+			l_filter_out="${l_filter_out}${l_filter_out:+,}$l_filter_name=$l_filter_val=$l_filter_src"
+		done <<EOF
+$g_zxfer_property_plan_actions_result
+EOF
+	fi
+	printf '%s\n' "$l_filter_out"
 }
 
 # Purpose: Preserve create fixtures while exercising the retained operation.
@@ -147,12 +176,12 @@ zxfer_property_test_create() {
 	else
 		zxfer_property_test_write_actions create "$3" || return
 	fi
-	zxfer_create_destination_dataset "$g_zxfer_property_plan_file" "$1" "$4" "$5" "$6" "$7"
+	zxfer_create_destination_dataset "$g_zxfer_property_plan_actions_result" "$1" "$4" "$5" "$6" "$7"
 }
 
 # Purpose: Exercise direct command construction guards for dataset creation.
 # Usage: zxfer_property_test_run_create yes|no TYPE SIZE LIST DEST.
 zxfer_property_test_run_create() {
 	zxfer_property_test_write_actions create "$4" || return
-	zxfer_execute_property_plan create "$g_zxfer_property_plan_file" "$2" "$3" "$5" "$1"
+	zxfer_execute_property_plan create "$g_zxfer_property_plan_actions_result" "$2" "$3" "$5" "$1"
 }

@@ -84,9 +84,6 @@ What to inspect:
 - whether `-V` shows repeated `remote_capability_bootstrap_live`,
   `remote_capability_bootstrap_memory`, or `remote_cli_tool_direct_probes`
   counters that explain which startup probe path was active
-  (`remote_capability_bootstrap_cache`, `ssh_control_socket_lock_wait_*`,
-  `remote_capability_cache_wait_*`, and `runtime_cache_object_readbacks` are
-  kept for output compatibility and always read 0)
 - the stderr failure report and `last_command`
 
 ## Snapshot Discovery Failures

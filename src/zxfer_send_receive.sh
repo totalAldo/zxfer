@@ -39,10 +39,11 @@
 # owns globals: the progress estimate and progress command results; the
 # send-job registry g_zxfer_send_jobs (job_id, pid, dest, status_file, snapshot,
 # scope), unpacked row fields g_zxfer_send_job_row_*, g_count_zfs_send_jobs,
-# job sequence, polling/abort knobs, conflict destination and abort diagnostic.
+# job sequence, abort grace knob, conflict destination and abort diagnostic.
 # Wrapped transfers publish quoting's g_zxfer_shell_command_result directly.
 # reads globals: send options (-D, -F, -j, -O, -T, -V, -w, -z), local and
-# endpoint zfs paths, safe codecs, and background-shell spawn helpers.
+# endpoint zfs paths, safe codecs, and background-shell spawn, polling, and
+# teardown-grace helpers from zxfer_exec.sh.
 # mutates caches: destination snapshot/property state after successful
 # receives, through zxfer_finish_destination_receive. Sets replication's
 # per-pass g_is_performed_send_destroy marker when a send is scheduled;
@@ -77,7 +78,6 @@ zxfer_reset_send_receive_state() {
 	g_zxfer_send_job_row_scope=""
 	g_zxfer_send_job_conflict_dest_dataset=""
 	g_zxfer_send_job_abort_grace_seconds=1
-	g_zxfer_send_job_poll_seconds=""
 	g_zxfer_send_job_abort_failure_message=""
 	g_zxfer_progress_size_estimate_result=""
 	g_zxfer_progress_bar_command_result=""
@@ -441,18 +441,6 @@ zxfer_send_job_conflicts_with_destination() {
 	return 1
 }
 
-# Purpose: Probe once whether sleep(1) accepts sub-second intervals.
-# Usage: Called before the first job-limit wait; suites may pre-set
-# $g_zxfer_send_job_poll_seconds.
-zxfer_init_send_job_poll_interval() {
-	[ -z "${g_zxfer_send_job_poll_seconds:-}" ] || return 0
-	if sleep 0.001 2>/dev/null; then
-		g_zxfer_send_job_poll_seconds=0.2
-	else
-		g_zxfer_send_job_poll_seconds=1
-	fi
-}
-
 # Purpose: Start one rendered send/receive pipeline as a supervised job.
 # Usage: zxfer_spawn_send_job EXEC_CMD SNAPSHOT DEST; appends the job row and
 # throws when the job shell cannot be started.
@@ -605,8 +593,8 @@ zxfer_wait_for_any_send_job() {
 			fi
 		done
 		[ "$l_wait_job_reaped" -eq 0 ] || return 0
-		zxfer_init_send_job_poll_interval
-		sleep "$g_zxfer_send_job_poll_seconds"
+		zxfer_init_poll_interval
+		sleep "$g_zxfer_poll_interval_seconds"
 	done
 }
 
@@ -651,6 +639,24 @@ zxfer_signal_send_job() {
 		"$l_signal_job_signal"
 }
 
+# Purpose: Return 0 while any send/receive job without a status file is live.
+# Usage: Passed as the poll check to zxfer_wait_for_teardown_grace from
+# zxfer_abort_all_send_jobs. Jobs with a status file have exited, so their
+# bare PIDs are never probed.
+zxfer_has_live_send_job() {
+	[ -n "${g_zxfer_send_jobs:-}" ] || return 1
+	zxfer_split_begin "$ZXFER_LF"
+	# shellcheck disable=SC2086 # Newline-delimited job rows; noglob active.
+	set -- $g_zxfer_send_jobs
+	zxfer_split_end
+	for l_live_job_row in "$@"; do
+		zxfer_unpack_send_job_row "$l_live_job_row" || continue
+		[ ! -s "$g_zxfer_send_job_row_status_file" ] || continue
+		kill -s 0 "$g_zxfer_send_job_row_pid" 2>/dev/null && return 0
+	done
+	return 1
+}
+
 # Purpose: Stop every active job: TERM each job scope, wait up to the grace
 # window for the job shells to go away, KILL survivors, reap, and clear.
 # Usage: Called from trap exit before the run root is removed and before a
@@ -673,28 +679,9 @@ zxfer_abort_all_send_jobs() {
 
 	# Poll rather than sleep the whole grace window so an interrupted run
 	# exits as soon as the running job shells are gone.
-	zxfer_init_send_job_poll_interval
-	l_abort_job_ticks=${g_zxfer_send_job_abort_grace_seconds:-1}
-	zxfer_is_uint "$l_abort_job_ticks" || l_abort_job_ticks=1
-	[ "$g_zxfer_send_job_poll_seconds" != 0.2 ] ||
-		l_abort_job_ticks=$((l_abort_job_ticks * 5))
-	while [ "$l_abort_job_ticks" -gt 0 ]; do
-		# Refresh child status before kill -0 so dead-on-TERM zombies in
-		# dash, ksh93, and FreeBSD sh do not stall the grace window.
-		command jobs >/dev/null 2>&1 || :
-		l_abort_job_live=0
-		for l_abort_job_row in "$@"; do
-			zxfer_unpack_send_job_row "$l_abort_job_row" || continue
-			[ ! -s "$g_zxfer_send_job_row_status_file" ] || continue
-			if kill -s 0 "$g_zxfer_send_job_row_pid" 2>/dev/null; then
-				l_abort_job_live=1
-				break
-			fi
-		done
-		[ "$l_abort_job_live" -eq 1 ] || break
-		sleep "$g_zxfer_send_job_poll_seconds"
-		l_abort_job_ticks=$((l_abort_job_ticks - 1))
-	done
+	zxfer_wait_for_teardown_grace \
+		"${g_zxfer_send_job_abort_grace_seconds:-1}" 1 \
+		zxfer_has_live_send_job
 
 	l_abort_surviving_rows=""
 	l_abort_surviving_count=0

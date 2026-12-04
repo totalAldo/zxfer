@@ -27,14 +27,18 @@ setUp() {
 
 zxfer_property_plan_list() {
 	l_property_plan_list=""
-	{
-		while IFS="$ZXFER_TAB" read -r l_property_plan_list_verb l_property_plan_list_item; do
-			[ "$l_property_plan_list_verb" = "$2" ] || continue
-			l_property_plan_list_name=${l_property_plan_list_item%%=*}
-			l_property_plan_list_value=${l_property_plan_list_item#*=}
-			l_property_plan_list="$l_property_plan_list${l_property_plan_list:+,}$l_property_plan_list_name=${l_property_plan_list_value%%=*}"
-		done
-	} <"$1" || return "$?"
+	[ -n "$1" ] || {
+		printf '\n'
+		return 0
+	}
+	while IFS="$ZXFER_TAB" read -r l_property_plan_list_verb l_property_plan_list_item; do
+		[ "$l_property_plan_list_verb" = "$2" ] || continue
+		l_property_plan_list_name=${l_property_plan_list_item%%=*}
+		l_property_plan_list_value=${l_property_plan_list_item#*=}
+		l_property_plan_list="$l_property_plan_list${l_property_plan_list:+,}$l_property_plan_list_name=${l_property_plan_list_value%%=*}"
+	done <<EOF
+$1
+EOF
 	printf '%s\n' "$l_property_plan_list"
 }
 
@@ -483,51 +487,58 @@ test_property_plan_api_distinguishes_creation_from_an_empty_destination() {
 	for l_api_exists in 0 1; do
 		l_api_verb=create
 		[ "$l_api_exists" -eq 0 ] || l_api_verb='set'
-		zxfer_plan_property_changes 1 "$l_api_exists" filesystem 'compression=lz4=local' "" ""
+		zxfer_plan_property_changes 1 "$l_api_exists" filesystem 'compression=lz4=local' ""
 		assertEquals "Empty payload does not decide whether the dataset exists." \
-			"$l_api_verb${ZXFER_TAB}compression=lz4=local=${ZXFER_LF}__ZXFER_PROPERTY_ACTIONS__" \
-			"$(cat "$g_zxfer_property_plan_file")"
+			"$l_api_verb${ZXFER_TAB}compression=lz4=local=" \
+			"$g_zxfer_property_plan_actions_result"
 	done
 	# Policies are session inputs; changing one replaces the reused plan.
 	g_zxfer_property_readonly_policy=compression
-	zxfer_plan_property_changes 1 1 filesystem 'compression=lz4=local' "" ""
+	zxfer_plan_property_changes 1 1 filesystem 'compression=lz4=local' ""
 	assertEquals '0 0' "$g_zxfer_property_plan_summary_result"
 	g_zxfer_property_override_policy='compression=gzip=override'
 	g_option_P_transfer_property=0
 	g_option_I_ignore_properties=compression
-	zxfer_plan_property_changes 1 1 filesystem 'compression=lz4=local' "" ""
+	zxfer_plan_property_changes 1 1 filesystem 'compression=lz4=local' ""
 	assertEquals "An explicit override survives readonly and ignored policies without -P." \
-		"set${ZXFER_TAB}compression=gzip=override=gzip${ZXFER_LF}__ZXFER_PROPERTY_ACTIONS__" \
-		"$(cat "$g_zxfer_property_plan_file")"
+		"set${ZXFER_TAB}compression=gzip=override=gzip" \
+		"$g_zxfer_property_plan_actions_result"
 	g_zxfer_property_override_policy=""
 	g_zxfer_property_readonly_policy=""
 	g_option_I_ignore_properties=""
 	g_option_P_transfer_property=1
-	zxfer_plan_property_changes 1 1 filesystem 'compression=lz4=local' "" compression
-	assertEquals "The dataset-specific unsupported policy remains explicit." '0 0' "$g_zxfer_property_plan_summary_result"
+	g_option_U_skip_unsupported_properties=1
+	g_zxfer_unsupported_filesystem_properties=compression
+	g_zxfer_unsupported_volume_properties=""
+	zxfer_plan_property_changes 1 1 filesystem 'compression=lz4=local' ""
+	assertEquals "Filesystem unsupported policy skips compression on filesystems." '0 0' "$g_zxfer_property_plan_summary_result"
+	zxfer_plan_property_changes 1 1 volume 'compression=lz4=local' ""
+	assertEquals "Filesystem unsupported policy does not skip compression on volumes." '1 0' "$g_zxfer_property_plan_summary_result"
 }
 
 test_property_plan_api_rejects_ambiguous_state_before_staging() {
 	# Define the override outside command substitution: ksh otherwise retains
 	# the previously defined reporting function inside the substitution.
 	zxfer_throw_error() {
-		printf '%s|summary=%s\n' "$1" "$g_zxfer_property_plan_summary_result"
+		printf '%s|summary=%s|actions=%s\n' "$1" "$g_zxfer_property_plan_summary_result" "$g_zxfer_property_plan_actions_result"
 		exit 19
 	}
 	for l_api_bad_state in 2 -1 ''; do
 		l_api_failure=$(
 			g_zxfer_property_plan_summary_result='stale counts'
-			zxfer_plan_property_changes 1 "$l_api_bad_state" filesystem "" "" ""
+			g_zxfer_property_plan_actions_result='stale actions'
+			zxfer_plan_property_changes 1 "$l_api_bad_state" filesystem "" ""
 		)
 		assertEquals 19 "$?"
-		assertEquals 'Failed to plan dataset properties.|summary=' "$l_api_failure"
+		assertEquals 'Failed to plan dataset properties.|summary=|actions=' "$l_api_failure"
 	done
 	l_api_failure=$(
 		g_zxfer_property_plan_summary_result='stale counts'
-		zxfer_plan_property_changes 1 1 filesystem "" ""
+		g_zxfer_property_plan_actions_result='stale actions'
+		zxfer_plan_property_changes 1 1 filesystem ""
 	)
 	assertEquals "An omitted destination list is rejected even if empty was intended." 19 "$?"
-	assertEquals 'Failed to plan dataset properties.|summary=' "$l_api_failure"
+	assertEquals 'Failed to plan dataset properties.|summary=|actions=' "$l_api_failure"
 	assertEquals "Invalid inputs never allocate a staging file." "" "$g_zxfer_property_input_file"
 	unset -f zxfer_throw_error
 	zxfer_source_module zxfer_reporting.sh
@@ -537,17 +548,17 @@ test_property_plan_api_rejects_ambiguous_state_before_staging() {
 # with none of its results published (the fault injector cannot fail awk).
 test_property_plan_keeps_encoded_actions_and_selects_one_dataset_role() {
 	zxfer_property_test_plan 1 'compression=lz4=local,user:note=x%0Ay=local' "" 1 filesystem "" "" "" 'compression=off=local'
-	assertEquals 'compression=lz4,user:note=x%0Ay' "$(zxfer_property_plan_list "$g_zxfer_property_plan_file" set)"
+	assertEquals 'compression=lz4,user:note=x%0Ay' "$(zxfer_property_plan_list "$g_zxfer_property_plan_actions_result" set)"
 	assertEquals '2 0' "$g_zxfer_property_plan_summary_result"
 	assertEquals "Encoded values and source provenance stay in one action record." \
-		"set${ZXFER_TAB}compression=lz4=local=${ZXFER_LF}set${ZXFER_TAB}user:note=x%0Ay=local=${ZXFER_LF}__ZXFER_PROPERTY_ACTIONS__" \
-		"$(cat "$g_zxfer_property_plan_file")"
+		"set${ZXFER_TAB}compression=lz4=local=${ZXFER_LF}set${ZXFER_TAB}user:note=x%0Ay=local=" \
+		"$g_zxfer_property_plan_actions_result"
 	zxfer_property_test_plan 0 'compression=lz4=inherited' "" 1 filesystem "" "" "" 'compression=off=local'
 	assertEquals "A child gets the selected inheritance action." compression=lz4 \
-		"$(zxfer_property_plan_list "$g_zxfer_property_plan_file" inherit)"
-	assertEquals "A child does not retain an unused root set." "" "$(zxfer_property_plan_list "$g_zxfer_property_plan_file" set)"
+		"$(zxfer_property_plan_list "$g_zxfer_property_plan_actions_result" inherit)"
+	assertEquals "A child does not retain an unused root set." "" "$(zxfer_property_plan_list "$g_zxfer_property_plan_actions_result" set)"
 	zxfer_property_test_plan 1 "" "" 0 volume "" "" ""
-	assertEquals "A new empty plan replaces the previous actions." __ZXFER_PROPERTY_ACTIONS__ "$(cat "$g_zxfer_property_plan_file")"
+	assertEquals "A new empty plan replaces the previous actions." "" "$g_zxfer_property_plan_actions_result"
 	assertEquals '0 0' "$g_zxfer_property_plan_summary_result"
 }
 
@@ -641,12 +652,15 @@ test_property_plan_refuses_late_creation_mismatches_before_emitting_any_action()
 	l_creation_guard_plan=$g_zxfer_runtime_artifact_path_result
 	l_creation_guard_status=0
 	l_creation_guard_output=$(
-		ZXFER_PROPERTY_INPUT_FILE=$g_zxfer_property_input_file ZXFER_PROPERTY_PLAN_FILE=$l_creation_guard_plan \
-			ZXFER_AWK_REMOVE_LIST='' ZXFER_AWK_UNSUPPORTED_LIST='' \
+		ZXFER_PROPERTY_INPUT_FILE=$g_zxfer_property_input_file ZXFER_AWK_PLAN_BASE='' \
+			ZXFER_PROPERTY_PLAN_FILE=$l_creation_guard_plan \
+			ZXFER_AWK_REMOVE_LIST='' ZXFER_AWK_UNSUPPORTED_FILESYSTEM_LIST='' \
+			ZXFER_AWK_UNSUPPORTED_VOLUME_LIST='' \
 			"$g_cmd_awk" -v is_initial=1 -v has_destination=1 -v transfer_all_flag=1 \
-			-v source_dstype=filesystem -v required_creation_properties="$ZXFER_REQUIRED_CREATION_PROPERTIES" \
+			-v skip_unsupported=0 -v source_dstype=filesystem \
+			-v required_creation_properties="$ZXFER_REQUIRED_CREATION_PROPERTIES" \
 			-v noninheritable_properties="$ZXFER_NONINHERITABLE_PROPERTIES" \
-			"$ZXFER_PROPERTY_INPUT_AWK$ZXFER_PROPERTY_AWK_LIB$ZXFER_PROPERTY_RULES_AWK$ZXFER_PROPERTY_PLAN_AWK"
+			"$ZXFER_PROPERTY_AWK_LIB$ZXFER_PROPERTY_PLAN_AWK"
 	) || l_creation_guard_status=$?
 	assertEquals "Direct AWK writes the unified plan-file error record cleanly." 0 "$l_creation_guard_status"
 	assertEquals "Unified plan-file protocol writes no stdout header." "" "$l_creation_guard_output"
@@ -658,10 +672,10 @@ test_property_plan_refuses_late_creation_mismatches_before_emitting_any_action()
 			printf 'THROW_USAGE:%s\n' "$1"
 			exit 42
 		}
-		zxfer_validate_property_plan "$l_creation_guard_plan"
+		zxfer_load_property_plan "$l_creation_guard_plan"
 	)
 	l_validate_status=$?
-	assertEquals "Validating the error<TAB>3 plan file throws the creation-time usage error." 42 "$l_validate_status"
+	assertEquals "Loading the error<TAB>3 plan file throws the creation-time usage error." 42 "$l_validate_status"
 	assertContains "$l_validate_output" 'The property "casesensitivity" may only be set'
 }
 
@@ -713,28 +727,40 @@ test_property_plan_decodes_multiline_unsupported_warnings_in_single_dataset_mode
 		'CALL1[Destination does not support property overlay=line1\nline2]' \
 		"$(cat "$TEST_TMPDIR/multiline_warn.stderr")"
 
-	# Batch validation must still reject create<TAB> rows under the unified protocol.
+	# Batch loading must still reject create<TAB> rows under the unified protocol.
 	zxfer_property_test_write_actions create 'compression=lz4'
-	zxfer_validate_property_plan "$g_zxfer_property_plan_file" batch
+	zxfer_load_property_plan "$g_zxfer_property_plan_file" batch
 	l_batch_create_status=$?
-	assertEquals "Batch validation must continue rejecting create<TAB> rows." 1 "$l_batch_create_status"
+	assertEquals "Batch loading must continue rejecting create<TAB> rows." 1 "$l_batch_create_status"
 }
 
 # Matching roughly 640 kB lists exceed exec-size limits; only file paths cross
-# the environment. An ordinary no-op retains neither payload nor diagnostic rows.
+# the environment for planning, and in-shell parent resolution needs neither
+# awk nor temp files even on 640 kB+ parent lists.
 test_property_planners_accept_large_lists_without_exporting_values() {
 	l_large_list=$(awk 'BEGIN {
 		for (i = 0; i < 8000; i++) value = value "x"
 		for (i = 0; i < 80; i++) printf "%suser:p%d=%s=local", (i ? "," : ""), i, value
 	}')
+	l_large_val=$(awk 'BEGIN { for (i = 0; i < 8000; i++) printf "x" }')
 	zxfer_property_test_plan 1 "$l_large_list" "" 1 filesystem "" "" "" "$l_large_list"
-	l_large_input_file=$g_zxfer_property_input_file
 	assertEquals '0 0' "$g_zxfer_property_plan_summary_result"
+	assertEquals "" "$g_zxfer_property_plan_actions_result"
 	assertEquals __ZXFER_PROPERTY_ACTIONS__ "$(cat "$g_zxfer_property_plan_file")"
-	zxfer_property_test_write_actions inherit "compression=lz4" "" "compression=lz4=inherited"
-	zxfer_resolve_parent_property_plan "$g_zxfer_property_plan_file" "$l_large_list,compression=lz4=local" "" apply
-	assertEquals "Large parent reconciliation reuses the staged input." "$l_large_input_file" "$g_zxfer_property_input_file"
-	assertEquals "compression=lz4" "$(zxfer_property_plan_list "$g_zxfer_property_parent_plan_file" inherit)"
+	zxfer_property_test_write_actions inherit "compression=lz4,user:p79=$l_large_val" "" \
+		"compression=lz4=inherited,user:p79=$l_large_val=inherited"
+	l_files_before=$g_zxfer_profile_runtime_artifact_files_created
+	l_large_resolve=$(
+		g_cmd_awk="$TEST_TMPDIR/missing-awk"
+		zxfer_resolve_parent_property_plan "$l_large_list,compression=lz4=local" "" apply
+		printf 'status=%s|summary=%s|inherit=%s|set=%s\n' "$?" "$g_zxfer_property_plan_summary_result" \
+			"$(zxfer_property_plan_list "$g_zxfer_property_plan_actions_result" inherit)" \
+			"$(zxfer_property_plan_list "$g_zxfer_property_plan_actions_result" set)"
+	)
+	assertEquals "In-shell parent resolution resolves 640 kB+ parent lists without awk." \
+		"status=0|summary=2 0|inherit=compression=lz4,user:p79=$l_large_val|set=" "$l_large_resolve"
+	assertEquals "In-shell parent resolution allocates no scratch files." \
+		"$l_files_before" "$g_zxfer_profile_runtime_artifact_files_created"
 }
 
 test_property_input_allocation_and_write_failures_publish_no_plan() {
@@ -810,16 +836,27 @@ test_property_plan_rejects_malformed_truncated_and_unreadable_action_files() {
 		"error${ZXFER_TAB}3${ZXFER_TAB}casesensitivity${ZXFER_LF}view${ZXFER_TAB}apply=compression=lz4=local${ZXFER_LF}__ZXFER_PROPERTY_ACTIONS__" \
 		"__ZXFER_PROPERTY_ACTIONS__${ZXFER_LF}trailing"; do
 		printf '%s\n' "$l_bad_rows" >|"$l_bad_plan"
-		zxfer_validate_property_plan "$l_bad_plan"
+		g_zxfer_property_plan_actions_result=stale
+		zxfer_load_property_plan "$l_bad_plan"
 		l_plan_status=$?
 		assertEquals 1 "$l_plan_status"
-		assertEquals "Invalid plans clear the result." "" "$g_zxfer_property_plan_summary_result"
+		assertEquals "Invalid plans clear summary and actions." "|" \
+			"$g_zxfer_property_plan_summary_result|$g_zxfer_property_plan_actions_result"
 	done
+	# Truncated plan with a view row must emit no partial -V diagnostics.
+	printf 'view\toverride_pvs=compression=lz4=local\n' >|"$l_bad_plan"
+	l_partial_view_err=$(
+		g_option_V_very_verbose=1
+		zxfer_load_property_plan "$l_bad_plan" 2>&1
+	)
+	assertEquals "Truncated plan with views fails closed." 1 "$?"
+	assertEquals "Truncated plan emits no -V view lines." "" "$l_partial_view_err"
+
 	printf '__ZXFER_PROPERTY_ACTIONS__' >|"$l_bad_plan"
-	zxfer_validate_property_plan "$l_bad_plan"
+	zxfer_load_property_plan "$l_bad_plan"
 	l_plan_status=$?
 	assertEquals "The completion record must end with LF." 1 "$l_plan_status"
-	zxfer_validate_property_plan "$TEST_TMPDIR/missing-plan"
+	zxfer_load_property_plan "$TEST_TMPDIR/missing-plan"
 	l_plan_status=$?
 	assertEquals 1 "$l_plan_status"
 }
@@ -829,19 +866,17 @@ test_property_scratch_is_run_owned_reused_and_forgotten_on_reset() {
 	printf 'unowned\n' >"$l_unowned_input"
 	g_zxfer_property_input_file=$l_unowned_input
 	g_zxfer_property_plan_file=$l_unowned_input
-	g_zxfer_property_parent_plan_file=$l_unowned_input
 	zxfer_reset_property_runtime_state
-	assertEquals '||' "$g_zxfer_property_input_file|$g_zxfer_property_plan_file|$g_zxfer_property_parent_plan_file"
+	assertEquals '|' "$g_zxfer_property_input_file|$g_zxfer_property_plan_file"
 	zxfer_property_test_plan 0 'compression=lz4=inherited' "" 1 filesystem "" "" "" 'compression=off=local'
 	l_owned_input=$g_zxfer_property_input_file
 	l_owned_plan=$g_zxfer_property_plan_file
-	zxfer_resolve_parent_property_plan "$l_owned_plan" 'compression=lz4=local' "" apply
-	l_owned_parent=$g_zxfer_property_parent_plan_file
+	zxfer_resolve_parent_property_plan 'compression=lz4=local' "" apply
 	zxfer_property_test_plan 0 'compression=lz4=inherited' "" 1 filesystem "" "" "" 'compression=off=local'
-	zxfer_resolve_parent_property_plan "$g_zxfer_property_plan_file" 'compression=off=local' "" apply
-	assertEquals "$l_owned_input|$l_owned_plan|$l_owned_parent" "$g_zxfer_property_input_file|$g_zxfer_property_plan_file|$g_zxfer_property_parent_plan_file"
-	assertEquals 'compression=lz4' "$(zxfer_property_plan_list "$l_owned_parent" set)"
-	for l_owned_file in "$l_owned_input" "$l_owned_plan" "$l_owned_parent"; do
+	zxfer_resolve_parent_property_plan 'compression=off=local' "" apply
+	assertEquals "$l_owned_input|$l_owned_plan" "$g_zxfer_property_input_file|$g_zxfer_property_plan_file"
+	assertEquals 'compression=lz4' "$(zxfer_property_plan_list "$g_zxfer_property_plan_actions_result" set)"
+	for l_owned_file in "$l_owned_input" "$l_owned_plan"; do
 		case $l_owned_file in "$g_zxfer_run_tmp_root"/*) ;; *) fail "Outside run root: $l_owned_file" ;; esac
 		assertEquals 600 "$(zxfer_get_path_mode_octal "$l_owned_file")"
 	done
@@ -851,7 +886,7 @@ test_property_scratch_is_run_owned_reused_and_forgotten_on_reset() {
 test_property_filter_policy_control_characters_do_not_corrupt_input() {
 	zxfer_property_test_plan 1 "compression=lz4=local" "" 1 filesystem "" \
 		"compression${ZXFER_LF}user:other${ZXFER_TAB}value" "" "compression=off=local"
-	zxfer_validate_property_plan "$g_zxfer_property_plan_file"
+	zxfer_load_property_plan "$g_zxfer_property_plan_file"
 	l_plan_status=$?
 	assertEquals "Policy bytes never acquire action-record syntax." 0 "$l_plan_status"
 }
@@ -919,6 +954,7 @@ test_property_operation_owns_raw_and_effective_views_across_result_changes() {
 			g_zxfer_normalized_dataset_properties=clobbered
 			g_zxfer_required_properties_result=clobbered
 			g_zxfer_property_plan_file=clobbered
+			g_zxfer_property_plan_actions_result=clobbered
 			g_zxfer_property_plan_summary_result=clobbered
 			g_zxfer_property_row_payload_result=clobbered
 		}
@@ -995,20 +1031,14 @@ test_create_destination_dataset_uses_parent_create_when_no_properties_apply() {
 }
 
 test_create_destination_dataset_stops_before_any_create_when_the_child_override_filter_fails() {
-	l_failing_awk="$TEST_TMPDIR/failing-awk"
-	cat >"$l_failing_awk" <<'EOF'
-#!/bin/sh
-exit 6
-EOF
-	chmod 755 "$l_failing_awk"
 	set +e
 	output=$(
 		(
-			g_cmd_awk=$l_failing_awk
 			zxfer_probe_destination_existence() { zxfer_property_test_parent_exists "$@"; }
 			zxfer_load_normalized_dataset_properties() {
 				g_zxfer_normalized_dataset_properties="compression=lz4=local"
 			}
+			zxfer_resolve_parent_property_plan() { return 6; }
 			zxfer_run_destination_zfs_cmd() { printf 'unexpected zfs %s\n' "$*"; }
 			zxfer_throw_error() {
 				printf '%s|%s\n' "$1" "$2"
@@ -1057,9 +1087,9 @@ zxfer_property_test_adjust_with_parent() {
 	shift
 	(
 		zxfer_property_test_write_actions set "$2" "$3" "$1"
-		zxfer_resolve_parent_property_plan "$g_zxfer_property_plan_file" "$l_parent_pvs" "$ZXFER_BASE_READONLY_PROPERTIES" apply
-		zxfer_property_plan_list "$g_zxfer_property_parent_plan_file" set
-		zxfer_property_plan_list "$g_zxfer_property_parent_plan_file" inherit
+		zxfer_resolve_parent_property_plan "$l_parent_pvs" "$ZXFER_BASE_READONLY_PROPERTIES" apply
+		zxfer_property_plan_list "$g_zxfer_property_plan_actions_result" set
+		zxfer_property_plan_list "$g_zxfer_property_plan_actions_result" inherit
 	)
 }
 
@@ -1095,37 +1125,47 @@ atime=off" "$(
 		)"
 }
 
-# The shared resolver preserves creation's underlying status, reconciliation
-# diagnostics, and checked publication when a producer stops short.
-test_parent_resolution_preserves_failure_statuses_and_rejects_partial_output() {
-	zxfer_property_test_write_actions set "compression=lz4" "" "compression=lz4=inherited"
-	l_parent_input=$g_zxfer_property_plan_file
+# In-shell parent resolution rejects malformed or wrong-mode rows, distinguishes
+# empty parent values from absent properties, and prints -V adjusted lists inline.
+test_parent_resolution_rejects_bad_rows_handles_empty_values_and_prints_very_verbose() {
 	(
-		g_cmd_awk="$TEST_TMPDIR/missing-parent-awk"
-		zxfer_resolve_parent_property_plan "$l_parent_input" "compression=lz4=local" "" create 2>/dev/null
-	) >"$TEST_TMPDIR/parent-failure.out"
-	l_parent_status=$?
-	assertEquals "Creation preserves the underlying command status." 127 "$l_parent_status"
+		g_zxfer_property_plan_actions_result="set${ZXFER_TAB}compression=lz4=inherited="
+		g_zxfer_property_plan_summary_result="stale"
+		zxfer_resolve_parent_property_plan "compression=lz4=local" "" create
+		printf '%s|<%s>|<%s>\n' "$?" "$g_zxfer_property_plan_summary_result" "$g_zxfer_property_plan_actions_result"
+	) >"$TEST_TMPDIR/parent-wrong-mode.out"
+	assertEquals "A set row in create mode returns 1 and clears results." '1|<>|<>' "$(cat "$TEST_TMPDIR/parent-wrong-mode.out")"
+
 	(
-		g_cmd_awk="$TEST_TMPDIR/missing-parent-awk"
+		g_zxfer_property_plan_actions_result="create${ZXFER_TAB}compression=lz4=local="
 		zxfer_test_stub_throw_error_to_stdout
-		zxfer_resolve_parent_property_plan "$l_parent_input" "compression=lz4=local" "" apply 2>/dev/null
-	) >"$TEST_TMPDIR/parent-failure.out"
-	l_parent_status=$?
-	assertEquals "Reconciliation retains its original diagnostic and status." 1 "$l_parent_status"
-	assertEquals "Failed to reconcile child property inheritance." "$(cat "$TEST_TMPDIR/parent-failure.out")"
-	cat >"$TEST_TMPDIR/short-parent-awk" <<'EOF'
-#!/bin/sh
-printf 'set\tcompression=lz4=inherited=lz4\n' >"$ZXFER_PROPERTY_PLAN_OUTPUT"
-EOF
-	chmod 755 "$TEST_TMPDIR/short-parent-awk"
+		zxfer_resolve_parent_property_plan "compression=lz4=local" "" apply
+	) >"$TEST_TMPDIR/parent-apply-bad.out"
+	assertEquals "A create row in apply mode throws." 1 "$?"
+	assertEquals "Failed to reconcile child property inheritance." "$(cat "$TEST_TMPDIR/parent-apply-bad.out")"
+
 	(
-		g_cmd_awk="$TEST_TMPDIR/short-parent-awk"
-		zxfer_resolve_parent_property_plan "$l_parent_input" "compression=lz4=local" "" create
-		l_parent_status=$?
-		printf '%s|<%s>\n' "$l_parent_status" "$g_zxfer_property_plan_summary_result"
-	) >"$TEST_TMPDIR/parent-short.out"
-	assertEquals "A partial plan never publishes a count summary." '1|<>' "$(cat "$TEST_TMPDIR/parent-short.out")"
+		g_zxfer_property_plan_actions_result="malformed_row"
+		zxfer_test_stub_throw_error_to_stdout
+		zxfer_resolve_parent_property_plan "compression=lz4=local" "" apply
+	) >"$TEST_TMPDIR/parent-malformed.out"
+	assertEquals "A malformed row in apply mode throws." 1 "$?"
+	assertEquals "Failed to reconcile child property inheritance." "$(cat "$TEST_TMPDIR/parent-malformed.out")"
+
+	# Empty parent value matches empty desired value; absent property does not.
+	assertEquals "Empty value matches parent; absent empty property becomes set." "user:absent=
+user:empty=" "$(zxfer_property_test_adjust_with_parent "user:empty==local" \
+		"user:empty==inherited,user:absent==inherited" "" "user:empty=,user:absent=")"
+
+	# -V emits adjusted child_set and adjusted inherit inline without extra reads.
+	l_adj_err=$(
+		g_option_V_very_verbose=1
+		zxfer_property_test_write_actions set "quota=1G" "compression=lz4,atime=off" \
+			"quota=1G=local,compression=lz4=inherited,atime=off=inherited"
+		zxfer_resolve_parent_property_plan "compression=lz4=local,atime=on=local" "" apply 2>&1
+	)
+	assertEquals "zxfer_transfer_properties adjusted child_set: quota=1G,atime=off
+zxfer_transfer_properties adjusted inherit: compression=lz4" "$l_adj_err"
 }
 
 zxfer_property_test_apply() {
@@ -1139,7 +1179,7 @@ zxfer_property_test_apply() {
 			printf '%s\n' "${l_apply_line# }"
 		}
 		zxfer_property_test_write_actions set "$4" "$5"
-		zxfer_execute_property_plan apply "$g_zxfer_property_plan_file" "" "" "$1"
+		zxfer_execute_property_plan apply "$g_zxfer_property_plan_actions_result" "" "" "$1"
 	)
 }
 
@@ -1157,7 +1197,11 @@ test_property_transfer_helpers_preserve_caller_ifs_and_globbing() {
 	result=$(zxfer_property_test_apply "backup/dst/child" 0 "" "compression=lz4,atime=off" "checksum=sha256")
 	zxfer_property_test_plan 1 "compression=lz4=local,atime=off=local" "" 1 filesystem "" "" "" \
 		"compression=off=local"
-	l_initial_set=$(zxfer_property_plan_list "$g_zxfer_property_plan_file" set)
+	l_initial_set=$(zxfer_property_plan_list "$g_zxfer_property_plan_actions_result" set)
+	zxfer_property_test_plan 0 "compression=lz4=inherited" "" 1 filesystem "" "" "" \
+		"compression=off=local"
+	zxfer_resolve_parent_property_plan "compression=lz4=local" "" apply
+	l_resolved_inherit=$(zxfer_property_plan_list "$g_zxfer_property_plan_actions_result" inherit)
 	l_unsupported=$(
 		zxfer_probe_destination_existence() { g_zxfer_destination_exists_result=1; }
 		zxfer_run_source_zfs_cmd() { zxfer_property_test_fake_unsupported_scan source "$@"; }
@@ -1173,6 +1217,7 @@ test_property_transfer_helpers_preserve_caller_ifs_and_globbing() {
 	assertEquals "set compression=lz4 atime=off backup/dst/child
 inherit checksum backup/dst/child" "$result"
 	assertEquals "compression=lz4,atime=off" "$l_initial_set"
+	assertEquals "compression=lz4" "$l_resolved_inherit"
 	assertEquals "overlay,volmode" "$l_unsupported"
 	assertEquals "after_globbing=disabled" "$l_globbing"
 	assertEquals "," "$l_ifs_after"
@@ -1184,24 +1229,23 @@ test_empty_property_plan_is_silent_on_apply_and_still_creates_a_dataset() {
 		g_option_v_verbose=1
 		g_option_n_dryrun=0
 		zxfer_run_destination_zfs_cmd() { printf '%s\n' "$*"; }
-		zxfer_execute_property_plan apply "$g_zxfer_property_plan_file" "" "" backup/dst &&
-			zxfer_execute_property_plan create "$g_zxfer_property_plan_file" filesystem "" backup/dst
+		zxfer_execute_property_plan apply "$g_zxfer_property_plan_actions_result" "" "" backup/dst &&
+			zxfer_execute_property_plan create "$g_zxfer_property_plan_actions_result" filesystem "" backup/dst
 	)
 	assertEquals 0 "$?"
 	assertEquals "Only creation needs a ZFS command for an empty plan." "create backup/dst" "$output"
 }
 
-# No mutation may precede detection of a short or malformed action file.
+# No mutation may precede detection of malformed or wrong-mode action rows.
 test_property_executor_refuses_partial_or_wrong_mode_plans_before_mutation() {
 	zxfer_property_test_write_actions set 'compression=lz4'
-	l_execute_test_plan=$g_zxfer_property_plan_file
+	l_execute_test_actions=$g_zxfer_property_plan_actions_result
 	(
 		zxfer_run_destination_zfs_cmd() { printf 'unexpected command\n'; }
-		zxfer_execute_property_plan create "$l_execute_test_plan" filesystem "" backup/dst
+		zxfer_execute_property_plan create "$l_execute_test_actions" filesystem "" backup/dst
 		l_execute_test_status=$?
 		printf 'wrong-mode=%s\n' "$l_execute_test_status"
-		printf 'set\tcompression=lz4=local=\n' >|"$l_execute_test_plan"
-		zxfer_execute_property_plan apply "$l_execute_test_plan" "" "" backup/dst
+		zxfer_execute_property_plan apply "set${ZXFER_TAB}compression=lz4=local" "" "" backup/dst
 		l_execute_test_status=$?
 		printf 'partial=%s\n' "$l_execute_test_status"
 	) >"$TEST_TMPDIR/executor-invalid.out"
@@ -1275,27 +1319,26 @@ Failed to reconcile inherited child properties for destination [backup/dst/child
 	done
 }
 
-# A staged-file read failure belongs to the operation: never continue into
-# capture or the next dataset when the consumer cannot read its retained file.
-test_property_owner_stops_before_capture_when_the_action_file_disappears() {
+# A staged-file read failure during plan loading stops before any mutation or capture.
+test_property_owner_stops_before_capture_when_the_action_file_cannot_be_loaded() {
 	(
 		g_option_P_transfer_property=1
 		zxfer_property_destination_exists() { return 0; }
 		zxfer_load_normalized_dataset_properties() {
 			g_zxfer_normalized_dataset_properties='type=volume=-,volsize=8192=-,compression=lz4=local'
 		}
-		zxfer_show_property_plan() { rm -f "$1"; }
+		zxfer_load_property_plan() { return 1; }
 		zxfer_run_destination_zfs_cmd() { printf 'unexpected mutation\n'; }
 		zxfer_capture_backup_metadata_for_completed_transfer() { printf 'unexpected capture\n'; }
 		zxfer_throw_error() {
 			printf '%s|%s\n' "$1" "$2"
-			exit "$2"
+			exit "${2:-1}"
 		}
 		zxfer_transfer_properties tank/src
 	) >"$TEST_TMPDIR/missing-action-file.out"
 	l_owner_test_status=$?
 	assertEquals 1 "$l_owner_test_status"
-	assertEquals 'Failed to read dataset property plan.|1' "$(cat "$TEST_TMPDIR/missing-action-file.out")"
+	assertEquals 'Failed to plan dataset properties.|' "$(cat "$TEST_TMPDIR/missing-action-file.out")"
 }
 
 test_property_owner_skips_plan_execution_on_zero_actions_when_plan_file_is_readable() {
@@ -1331,7 +1374,7 @@ EOF
 	chmod 755 "$1"
 }
 
-test_batch_property_planning_plans_prefetched_pairs_in_one_awk_with_0600_files() {
+test_batch_property_planning_plans_prefetched_pairs_in_one_awk_with_fileless_noops_and_0600_files() {
 	l_awk_log="$TEST_TMPDIR/batch_one_awk.log"
 	l_awk_bin="$TEST_TMPDIR/batch_counting_awk"
 	: >"$l_awk_log"
@@ -1371,19 +1414,94 @@ backup/dst/vol1"
 			zxfer_transfer_properties "$l_ds"
 		done
 		printf 'umask=%s\n' "$(umask)"
-		for l_pos in 1 2 3; do
-			printf 'mode.%s=%s\n' "$l_pos" "$(zxfer_get_path_mode_octal "$g_zxfer_property_batch_plan_base.$l_pos.p")"
-		done
+		printf 'mode.1=%s\n' "$(zxfer_get_path_mode_octal "$g_zxfer_property_batch_plan_base.1.p")"
+		[ ! -e "$g_zxfer_property_batch_plan_base.0.p" ] && printf 'no_pos0_file=yes\n'
+		[ ! -e "$g_zxfer_property_batch_plan_base.2.p" ] && printf 'no_pos2_file=yes\n'
+		zxfer_find_property_row "$g_zxfer_property_batch_plan_index" tank/src
+		printf 'root_pos=%s\n' "${g_zxfer_property_row_result%%:*}"
+		zxfer_find_property_row "$g_zxfer_property_batch_plan_index" tank/src/child1
+		printf 'child1_pos=%s\n' "${g_zxfer_property_row_result%%:*}"
+		zxfer_find_property_row "$g_zxfer_property_batch_plan_index" tank/src/vol1
+		printf 'vol1_pos=%s\n' "${g_zxfer_property_row_result%%:*}"
 	) >"$TEST_TMPDIR/batch_one_awk.out"
 	assertEquals "Batch property transfer must succeed." 0 "$?"
-	assertEquals "Three prefetched datasets use exactly one batch awk plus one parent reconcile awk for vol1." \
-		2 "$(wc -l <"$l_awk_log" | tr -d ' ')"
+	assertEquals "Three prefetched datasets use exactly one batch awk and zero parent reconcile awks." \
+		1 "$(wc -l <"$l_awk_log" | tr -d ' ')"
 	assertContains "$(cat "$TEST_TMPDIR/batch_one_awk.out")" "zfs:set compression=lz4 backup/dst/vol1"
 	assertContains "$(cat "$TEST_TMPDIR/batch_one_awk.out")" "mode.1=600"
-	assertContains "$(cat "$TEST_TMPDIR/batch_one_awk.out")" "mode.2=600"
-	assertContains "$(cat "$TEST_TMPDIR/batch_one_awk.out")" "mode.3=600"
+	assertContains "$(cat "$TEST_TMPDIR/batch_one_awk.out")" "no_pos0_file=yes"
+	assertContains "$(cat "$TEST_TMPDIR/batch_one_awk.out")" "no_pos2_file=yes"
+	assertContains "$(cat "$TEST_TMPDIR/batch_one_awk.out")" "root_pos=0"
+	assertContains "$(cat "$TEST_TMPDIR/batch_one_awk.out")" "child1_pos=0"
+	assertContains "$(cat "$TEST_TMPDIR/batch_one_awk.out")" "vol1_pos=1"
 	assertContains "Caller umask must be safely restored even when g_zxfer_run_umask was empty." \
 		"$(cat "$TEST_TMPDIR/batch_one_awk.out")" "umask=0002"
+}
+
+test_batch_fast_path_skips_row_reads_when_k_inactive_and_skips_dest_read_with_k() {
+	(
+		g_option_P_transfer_property=1
+		g_option_k_backup_property_mode=0
+		g_initial_source="tank/src"
+		g_initial_source_had_trailing_slash=1
+		g_destination="backup/dst"
+		g_recursive_dest_list="backup/dst
+backup/dst/child1"
+		g_zxfer_source_property_tree_prefetch_state=1
+		g_zxfer_destination_property_tree_prefetch_state=1
+		l_fs_match="type=filesystem=-,casesensitivity=sensitive=-,normalization=none=-,utf8only=off=-,compression=lz4=local"
+		zxfer_property_test_table_add source "tank/src" "$l_fs_match"
+		zxfer_property_test_table_add source "tank/src/child1" "$l_fs_match"
+		zxfer_property_test_table_add destination "backup/dst" "$l_fs_match"
+		zxfer_property_test_table_add destination "backup/dst/child1" "$l_fs_match"
+
+		zxfer_load_normalized_dataset_properties() {
+			printf 'UNEXPECTED_LOAD:%s:%s\n' "$2" "$1"
+			return 1
+		}
+		zxfer_capture_backup_metadata_for_completed_transfer() { :; }
+		for l_ds in tank/src tank/src/child1; do
+			zxfer_map_destination_dataset "$l_ds"
+			g_actual_dest=$g_zxfer_destination_dataset_result
+			zxfer_transfer_properties "$l_ds"
+		done
+	) >"$TEST_TMPDIR/batch_fast_no_k.out"
+	assertEquals "Batch no-ops with -k inactive skip all shell row-file reads." 0 "$?"
+	assertEquals "" "$(cat "$TEST_TMPDIR/batch_fast_no_k.out")"
+
+	(
+		g_option_P_transfer_property=1
+		g_option_k_backup_property_mode=1
+		g_initial_source="tank/src"
+		g_initial_source_had_trailing_slash=1
+		g_destination="backup/dst"
+		g_recursive_dest_list="backup/dst
+backup/dst/child1"
+		g_zxfer_source_property_tree_prefetch_state=1
+		g_zxfer_destination_property_tree_prefetch_state=1
+		l_fs_match="type=filesystem=-,casesensitivity=sensitive=-,normalization=none=-,utf8only=off=-,compression=lz4=local"
+		zxfer_property_test_table_add source "tank/src" "$l_fs_match"
+		zxfer_property_test_table_add source "tank/src/child1" "$l_fs_match"
+		zxfer_property_test_table_add destination "backup/dst" "$l_fs_match"
+		zxfer_property_test_table_add destination "backup/dst/child1" "$l_fs_match"
+
+		zxfer_read_property_row() {
+			printf 'read_row:%s\n' "$1"
+			{ IFS= read -r g_zxfer_property_row_payload_result <"$g_zxfer_property_row_dir/$1"; } 2>/dev/null
+		}
+		zxfer_capture_backup_metadata_for_completed_transfer() { printf 'k:%s:%s\n' "$1" "$2"; }
+		for l_ds in tank/src tank/src/child1; do
+			zxfer_map_destination_dataset "$l_ds"
+			g_actual_dest=$g_zxfer_destination_dataset_result
+			zxfer_transfer_properties "$l_ds"
+		done
+	) >"$TEST_TMPDIR/batch_fast_with_k.out"
+	assertEquals "Batch no-ops with -k active still capture source and skip dest row reads." 0 "$?"
+	assertEquals "read_row:p1
+k:tank/src:type=filesystem=-,casesensitivity=sensitive=-,normalization=none=-,utf8only=off=-,compression=lz4=local
+read_row:p2
+k:tank/src/child1:type=filesystem=-,casesensitivity=sensitive=-,normalization=none=-,utf8only=off=-,compression=lz4=local" \
+		"$(cat "$TEST_TMPDIR/batch_fast_with_k.out")"
 }
 
 test_eligible_single_and_batch_property_plans_match_byte_for_byte() {
@@ -1409,14 +1527,14 @@ test_eligible_single_and_batch_property_plans_match_byte_for_byte() {
 			2>|"$TEST_TMPDIR/batch-warnings"
 		assertEquals "A prepared plan exists for $l_dataset." 0 "$?" || return 1
 		if [ "$l_dataset" = tank/src ]; then
-			zxfer_plan_property_changes 1 1 filesystem "$l_root_source" "$l_destination" overlay
+			zxfer_plan_property_changes 1 1 filesystem "$l_root_source" "$l_destination"
 		else
-			zxfer_plan_property_changes 0 1 filesystem "$l_child_source" "$l_destination" overlay
+			zxfer_plan_property_changes 0 1 filesystem "$l_child_source" "$l_destination"
 		fi 2>|"$TEST_TMPDIR/single-warnings"
 		cmp "$g_zxfer_property_batch_plan_file_result" "$g_zxfer_property_plan_file"
 		assertEquals "Actions, views, warnings and final marker match for $l_dataset." 0 "$?"
 		cmp "$TEST_TMPDIR/batch-warnings" "$TEST_TMPDIR/single-warnings"
-		assertEquals "Both paths replay the same warnings for $l_dataset." 0 "$?"
+		assertEquals "Both paths replay the same warnings and -V views for $l_dataset." 0 "$?"
 	done
 }
 
@@ -1544,28 +1662,42 @@ test_batch_property_planning_skips_missing_dest_restore_backfill_invalid_type_an
 		g_initial_source_had_trailing_slash=1
 		g_destination="backup/dst"
 		g_recursive_dest_list="backup/dst
+backup/dst/noop
 backup/dst/backfill
-backup/dst/badtype"
+backup/dst/badtype
+backup/dst/badvol"
 		g_zxfer_source_property_tree_prefetch_state=1
 		g_zxfer_destination_property_tree_prefetch_state=1
 
 		l_fs_full="type=filesystem=-,casesensitivity=sensitive=-,normalization=none=-,utf8only=off=-,compression=lz4=local"
+		l_fs_diff="type=filesystem=-,casesensitivity=sensitive=-,normalization=none=-,utf8only=off=-,compression=off=local"
 		l_fs_missing_req="type=filesystem=-,normalization=none=-,utf8only=off=-,compression=lz4=local"
 
 		zxfer_property_test_table_add source "tank/src" "$l_fs_full"
+		zxfer_property_test_table_add source "tank/src/noop" "$l_fs_full"
 		zxfer_property_test_table_add source "tank/src/missing" "$l_fs_full"
 		zxfer_property_test_table_add source "tank/src/backfill" "$l_fs_missing_req"
 		zxfer_property_test_table_add source "tank/src/badtype" "type=snapshot=-,compression=lz4=local"
-		zxfer_property_test_table_add destination "backup/dst" "$l_fs_full"
+		zxfer_property_test_table_add source "tank/src/badvol" "type=volume=-,volsize=-=-,compression=lz4=local"
+		zxfer_property_test_table_add destination "backup/dst" "$l_fs_diff"
+		zxfer_property_test_table_add destination "backup/dst/noop" "$l_fs_full"
 		zxfer_property_test_table_add destination "backup/dst/backfill" "$l_fs_full"
 		zxfer_property_test_table_add destination "backup/dst/badtype" "$l_fs_full"
+		zxfer_property_test_table_add destination "backup/dst/badvol" "type=volume=-,volsize=16384=-,compression=lz4=local"
 
 		zxfer_prepare_batch_property_plans
 		printf 'batch_state=%s\n' "$g_zxfer_property_batch_plan_state"
 		printf 'has_root=%s\n' "$(zxfer_find_property_row "$g_zxfer_property_batch_plan_index" tank/src && printf yes || printf no)"
+		printf 'has_noop=%s\n' "$(zxfer_find_property_row "$g_zxfer_property_batch_plan_index" tank/src/noop && printf yes || printf no)"
 		printf 'has_missing=%s\n' "$(zxfer_find_property_row "$g_zxfer_property_batch_plan_index" tank/src/missing && printf yes || printf no)"
 		printf 'has_backfill=%s\n' "$(zxfer_find_property_row "$g_zxfer_property_batch_plan_index" tank/src/backfill && printf yes || printf no)"
 		printf 'has_badtype=%s\n' "$(zxfer_find_property_row "$g_zxfer_property_batch_plan_index" tank/src/badtype && printf yes || printf no)"
+		printf 'has_badvol=%s\n' "$(zxfer_find_property_row "$g_zxfer_property_batch_plan_index" tank/src/badvol && printf yes || printf no)"
+
+		# Fileless no-op dataset hits instantaneously with pos=0 and no file.
+		zxfer_try_use_prepared_property_plan tank/src/noop backup/dst/noop
+		printf 'noop_hit=%s summary=<%s> file=<%s>\n' "$?" "$g_zxfer_property_plan_summary_result" \
+			"$g_zxfer_property_batch_plan_file_result"
 
 		# -e restore mode must never consume a batch plan.
 		g_option_e_restore_property_mode=1
@@ -1586,9 +1718,12 @@ backup/dst/badtype"
 	assertEquals 51 "$?"
 	assertEquals "batch_state=1
 has_root=yes
+has_noop=yes
 has_missing=no
 has_backfill=no
 has_badtype=no
+has_badvol=no
+noop_hit=0 summary=<0 0> file=<>
 restore_skipped=1
 corrupt_throw=Failed to plan dataset properties." "$(cat "$TEST_TMPDIR/batch_guards.out")"
 }
@@ -1695,13 +1830,13 @@ test_parse_action_row_dash_inherit_and_c1_warning_escaping() {
 	# 1. Direct zxfer_parse_property_action_row validation & stale-clear check.
 	zxfer_parse_property_action_row "set${ZXFER_TAB}compression=lz4=override=gzip"
 	assertEquals 0 "$?"
-	assertEquals "set|compression|lz4|override" \
-		"$g_zxfer_property_action_verb_result|$g_zxfer_property_action_name_result|$g_zxfer_property_action_value_result|$g_zxfer_property_action_source_result"
+	assertEquals "set|compression|lz4|override|gzip" \
+		"$g_zxfer_property_action_verb_result|$g_zxfer_property_action_name_result|$g_zxfer_property_action_value_result|$g_zxfer_property_action_source_result|$g_zxfer_property_action_desired_result"
 	for l_bad_row in "set${ZXFER_TAB}=lz4=local=" "set${ZXFER_TAB}compression=lz4=local" "set${ZXFER_TAB}a=b=c=d=e" "drop${ZXFER_TAB}a=b=c="; do
 		zxfer_parse_property_action_row "$l_bad_row"
 		assertEquals "Malformed action row [$l_bad_row] must return 1." 1 "$?"
 		assertEquals "Malformed action row [$l_bad_row] must clear action globals." "" \
-			"$g_zxfer_property_action_verb_result$g_zxfer_property_action_name_result$g_zxfer_property_action_value_result$g_zxfer_property_action_source_result"
+			"$g_zxfer_property_action_verb_result$g_zxfer_property_action_name_result$g_zxfer_property_action_value_result$g_zxfer_property_action_source_result$g_zxfer_property_action_desired_result"
 	done
 
 	# 2. inherit inserts -- only for dash-leading user property names.
@@ -1710,7 +1845,7 @@ test_parse_action_row_dash_inherit_and_c1_warning_escaping() {
 			g_option_v_verbose=0
 			zxfer_run_destination_zfs_cmd() { printf 'ZFS:%s\n' "$*"; }
 			zxfer_property_test_write_actions inherit '-x:y=1=inherited=' 'compression=lz4=inherited='
-			zxfer_execute_property_plan apply "$g_zxfer_property_plan_file" "" "" "backup/dst"
+			zxfer_execute_property_plan apply "$g_zxfer_property_plan_actions_result" "" "" "backup/dst"
 		)
 	)
 	assertEquals "ZFS:inherit -- -x:y backup/dst

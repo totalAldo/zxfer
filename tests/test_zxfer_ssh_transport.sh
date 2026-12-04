@@ -358,9 +358,7 @@ zxfer_test_run_ssh_command_mode() {
 			printf 'throw: %s\n' "$1"
 			exit 3
 		}
-		if [ "$1" = run ]; then
-			zxfer_invoke_ssh_shell_command_for_host "$2" "$3"
-		elif [ "$1" = publish ]; then
+		if [ "$1" = publish ]; then
 			zxfer_publish_prepared_ssh_shell_command_for_host_or_throw "$2" "$3"
 		else
 			zxfer_ssh_shell_command_for_host "$1" "$2" "$3"
@@ -444,7 +442,7 @@ test_zfs_role_commands_run_each_role_where_its_zfs_lives() {
 	l_rendered_unknown="$?|$l_rendered_unknown"
 	# An ssh command run without a side counts on the side of its host's role.
 	g_zxfer_profile_source_ssh_shell_invocations=0
-	zxfer_invoke_ssh_shell_command_for_host origin.example "'true'" 2>/dev/null
+	zxfer_ssh_shell_command_for_host run origin.example "'true'" 2>/dev/null
 	l_sideless_ssh=$g_zxfer_profile_source_ssh_shell_invocations
 	unset FAKE_SSH_LOG FAKE_SSH_SUPPRESS_STDOUT
 
@@ -592,7 +590,7 @@ test_zfs_and_ssh_runs_record_their_argv_as_the_last_command() {
 	l_local=$g_zxfer_failure_last_command
 	g_option_O_origin_host=backup@example.com
 	g_ssh_origin_control_socket="$TEST_TMPDIR/origin.sock"
-	zxfer_invoke_ssh_shell_command_for_host backup@example.com "zfs list -H tank/src" >/dev/null
+	zxfer_ssh_shell_command_for_host run backup@example.com "zfs list -H tank/src" >/dev/null
 	l_run=$g_zxfer_failure_last_command
 	: >"$l_ssh_log"
 	# Record mode stores the argv for a caller that runs ssh in a subshell.
@@ -679,9 +677,16 @@ EOF
 			"$g_zxfer_rendered_report_command_result"
 
 		g_cmd_ssh=/usr/bin/true
+		g_ssh_supports_control_sockets=1
+		g_ssh_origin_control_socket=""
+		g_ssh_target_control_socket=""
+		l_test_open_dir="$TEST_TMPDIR/openV-dir"
+		mkdir -p "$l_test_open_dir"
+		zxfer_ensure_ssh_control_socket_dir() {
+			g_zxfer_ssh_control_socket_dir_result=$l_test_open_dir
+		}
 		l_open_err="$TEST_TMPDIR/context-label-openV.err"
-		zxfer_run_ssh_control_socket_action open origin.example "$TEST_TMPDIR/openV.sock" 2>"$l_open_err"
-		wait "$g_zxfer_ssh_control_socket_action_pid" 2>/dev/null || :
+		zxfer_open_ssh_control_sockets 2>"$l_open_err"
 		printf 'openV=%s\n' "$(cat "$l_open_err")"
 		printf 'open_in_shell=%s\n' "$g_zxfer_remote_command_context_label_result"
 
@@ -701,7 +706,7 @@ remote
 origin/target: origin.example
 echoV=Running remote command [remote: misc.example doas]: '/bin/echo' 'a'\"'\"'b'
 in_shell=remote: misc.example doas|'/bin/echo' 'a'\"'\"'b'
-openV=Opening ssh control socket [origin/target: origin.example]: '/usr/bin/true' '-o' 'BatchMode=yes' '-o' 'StrictHostKeyChecking=yes' '-M' '-S' '$TEST_TMPDIR/openV.sock' '-fN' 'origin.example'
+openV=Opening ssh control socket [origin/target: origin.example]: '/usr/bin/true' '-o' 'BatchMode=yes' '-o' 'StrictHostKeyChecking=yes' '-M' '-S' '$TEST_TMPDIR/openV-dir/ssh-origin.sock' '-fN' 'origin.example'
 open_in_shell=origin/target: origin.example
 after_reset=<>
 stdout_bytes=0" "$l_out"
@@ -961,10 +966,7 @@ zxfer_test_open_failure_case() {
 				g_zxfer_ssh_control_socket_dir_result=$l_root/planted
 		}
 		if [ "$l_case" = rejected_start ]; then
-			zxfer_run_ssh_control_socket_action() {
-				g_zxfer_ssh_control_socket_action_stderr="host spec rejected"
-				return 1
-			}
+			g_option_O_origin_host='origin.example "pfexec"'
 		fi
 		zxfer_throw_error() {
 			printf '%s: throw=%s socket=<%s>\n' "$l_case" "$1" \
@@ -1116,65 +1118,80 @@ test_open_ssh_control_sockets_fails_closed_without_trusting_the_socket_path() {
 	assertEquals "A planted path, a missing socket directory and a rejected start should throw and forget the socket; a rejected start prints its diagnostic first." \
 		"planted_path: throw=Error creating ssh control socket for origin host. socket=<>
 no_socket_dir: throw=Error creating temporary directory for ssh control socket. socket=<>
-host spec rejected
+Host spec (-O/-T) must use literal whitespace-delimited tokens only; shell quotes and backslash escapes are not supported.
 rejected_start: throw=Error creating ssh control socket for origin host. socket=<>" "$l_output"
 	assertEquals "No master may be opened." "" "$(cat "$l_log")"
 	assertTrue "The planted path must be left alone." "[ -f '$l_root/planted/ssh-origin.sock' ]"
 }
 
-test_ssh_control_socket_actions_reject_bad_input_as_errors() {
+test_ssh_control_socket_close_rejects_bad_policy_host_spec_and_role() {
 	zxfer_test_remote_host_fixture_setup || return
+	l_ssh_log="$TEST_TMPDIR/close_reject_ssh.log"
+	: >"$l_ssh_log"
+	FAKE_SSH_LOG=$l_ssh_log
+	export FAKE_SSH_LOG
 	g_cmd_ssh="$FAKE_SSH_BIN"
+	l_socket="$TEST_TMPDIR/check.sock"
+
+	g_option_O_origin_host="origin.example"
+	g_ssh_origin_control_socket=$l_socket
 	ZXFER_SSH_USER_KNOWN_HOSTS_FILE=relative/known_hosts
-	zxfer_run_ssh_control_socket_action open "origin.example" "$TEST_TMPDIR/check.sock"
-	policy_result="$?:$g_zxfer_ssh_control_socket_action_result:$g_zxfer_ssh_control_socket_action_stderr:$g_zxfer_ssh_control_socket_action_pid"
+	policy_err=$(zxfer_close_ssh_control_socket_for_role origin 2>&1)
+	policy_result="$?:$policy_err:$g_ssh_origin_control_socket"
 	unset ZXFER_SSH_USER_KNOWN_HOSTS_FILE
-	zxfer_run_ssh_control_socket_action exit 'origin.example "doas"' "$TEST_TMPDIR/check.sock"
-	host_result="$?:$g_zxfer_ssh_control_socket_action_result:$g_zxfer_ssh_control_socket_action_stderr"
-	zxfer_run_ssh_control_socket_action check "origin.example" "$TEST_TMPDIR/check.sock"
-	check_status=$?
+
+	g_option_O_origin_host='origin.example "doas"'
+	host_err=$(zxfer_close_ssh_control_socket_for_role origin 2>&1)
+	host_result="$?:$host_err:$g_ssh_origin_control_socket"
+
+	g_option_O_origin_host="   "
+	ws_err=$(zxfer_close_ssh_control_socket_for_role origin 2>&1)
+	ws_result="$?:$ws_err:$g_ssh_origin_control_socket"
+
 	zxfer_close_ssh_control_socket_for_role invalid
 	role_status=$?
+	unset FAKE_SSH_LOG
 
-	assertEquals "An invalid ssh policy should be an action error with its diagnostic and start no ssh." \
-		"1:error:ZXFER_SSH_USER_KNOWN_HOSTS_FILE must be an absolute path.:" "$policy_result"
-	assertEquals "A host spec that needs shell quoting should be an action error with its diagnostic." \
-		"1:error:Host spec (-O/-T) must use literal whitespace-delimited tokens only; shell quotes and backslash escapes are not supported." \
+	assertEquals "An invalid ssh policy should fail close closed, emit its diagnostic, and retain the socket handle." \
+		"1:ZXFER_SSH_USER_KNOWN_HOSTS_FILE must be an absolute path.:$l_socket" "$policy_result"
+	assertEquals "A host spec that needs shell quoting should fail close closed, emit its diagnostic, and retain the socket handle." \
+		"1:Host spec (-O/-T) must use literal whitespace-delimited tokens only; shell quotes and backslash escapes are not supported.:$l_socket" \
 		"$host_result"
-	assertEquals "An unknown action, including the retired check, should fail closed." 1 "$check_status"
+	assertEquals "A whitespace-only host spec should fail close closed with the default diagnostic and retain the socket handle." \
+		"1:Error closing origin ssh control socket.:$l_socket" "$ws_result"
 	assertEquals "Closing an unknown role should fail closed." 1 "$role_status"
+	assertEquals "No rejected close should execute ssh." "" "$(cat "$l_ssh_log")"
 }
 
-test_ssh_control_socket_failure_helpers_classify_and_report() {
+test_ssh_control_socket_close_classifies_stale_masters_and_reports_errors() {
 	zxfer_test_remote_host_fixture_setup || return
 	l_socket="$TEST_TMPDIR/check.sock"
-	# Each row: close stderr|status of the stale-master check. Only a
-	# connect failure on the control socket itself means the master is gone.
-	while IFS='|' read -r l_stderr l_expected_status; do
-		zxfer_ssh_control_socket_failure_is_stale_master "$l_stderr"
-		assertEquals "[$l_stderr] stale-master status" "$l_expected_status" "$?"
+	g_cmd_ssh="$FAKE_SSH_BIN"
+	g_option_O_origin_host="origin.example"
+	FAKE_SSH_EXIT_STATUS=255
+	export FAKE_SSH_EXIT_STATUS
+	# Each row: close stderr|expected status|expected remaining socket|expected stderr.
+	# Only a connect failure on the control socket itself means the master is gone.
+	l_close_err_file="$TEST_TMPDIR/close_classify.err"
+	while IFS='|' read -r l_stderr l_expected_status l_expected_socket l_expected_err; do
+		g_ssh_origin_control_socket=$l_socket
+		FAKE_SSH_STDERR=$l_stderr
+		export FAKE_SSH_STDERR
+		zxfer_close_ssh_control_socket_for_role origin 2>"$l_close_err_file"
+		l_status=$?
+		assertEquals "[$l_stderr] close status" "$l_expected_status" "$l_status"
+		assertEquals "[$l_stderr] socket handle" "$l_expected_socket" "$g_ssh_origin_control_socket"
+		assertEquals "[$l_stderr] close stderr" "$l_expected_err" "$(cat "$l_close_err_file")"
 	done <<EOF
-Control socket connect($l_socket): No such file or directory|0
-Control socket connect($l_socket): Connection refused|0
-Control socket connect($l_socket): Connection reset by peer|0
-Control socket connect($l_socket): Broken pipe|0
-Host key verification failed.|1
-ssh: connect to host origin.example port 22: Connection refused|1
-|1
+Control socket connect($l_socket): No such file or directory|0||
+Control socket connect($l_socket): Connection refused|0||
+Control socket connect($l_socket): Connection reset by peer|0||
+Control socket connect($l_socket): Broken pipe|0||
+Host key verification failed.|1|$l_socket|Host key verification failed.
+ssh: connect to host origin.example port 22: Connection refused|1|$l_socket|ssh: connect to host origin.example port 22: Connection refused
+|1|$l_socket|Error closing origin ssh control socket.
 EOF
-	zxfer_reset_ssh_control_socket_action_state
-	blank_output=$(zxfer_emit_ssh_control_socket_action_failure_message)
-	blank_status=$?
-	default_output=$(zxfer_emit_ssh_control_socket_action_failure_message "default action failure.")
-	g_zxfer_ssh_control_socket_action_stderr="staged action failure"
-	staged_output=$(zxfer_emit_ssh_control_socket_action_failure_message "ignored default")
-
-	assertEquals "Without a staged stderr or a default nothing should print, successfully." \
-		"0:" "$blank_status:$blank_output"
-	assertEquals "Without a staged stderr the default should print." \
-		"default action failure." "$default_output"
-	assertEquals "A staged stderr should win over the default." \
-		"staged action failure" "$staged_output"
+	unset FAKE_SSH_EXIT_STATUS FAKE_SSH_STDERR
 }
 
 test_open_ssh_control_sockets_overlaps_masters_only_in_batch_mode() {
@@ -1371,7 +1388,7 @@ EOF
 		FAKE_CAP_STDOUT=""
 		FAKE_CAP_STDERR=""
 		FAKE_CAP_STATUS=0
-		zxfer_invoke_ssh_shell_command_for_host target.example "'true'" destination quiet >/dev/null 2>"$l_quiet_err"
+		zxfer_ssh_shell_command_for_host run_quiet target.example "'true'" destination >/dev/null 2>"$l_quiet_err"
 		printf 'quiet_status=%s|quiet_bytes=%s\n' "$?" "$(wc -c <"$l_quiet_err" | tr -d ' ')"
 
 		zxfer_run_zfs_cmd_capturing_stderr destination "" list -H backup/dst
@@ -1404,31 +1421,35 @@ empty=1|bad=1:zxfer: unknown zfs command role [unknown]." "$l_out"
 		"$(cat "$l_merge_trace")" "fd6-leaked"
 }
 
-test_ssh_control_socket_action_command_renders_only_for_very_verbose_exit() {
+test_ssh_control_socket_close_renders_command_only_under_very_verbose() {
 	zxfer_test_remote_host_fixture_setup || return
 	l_stub_ssh="$TEST_TMPDIR/cmd_gate_ssh"
 	printf '#!/bin/sh\nexit 0\n' >"$l_stub_ssh"
 	chmod +x "$l_stub_ssh"
+	l_quiet_err="$TEST_TMPDIR/cmd_gate_quiet.err"
+	l_verbose_err="$TEST_TMPDIR/cmd_gate_verbose.err"
 	l_out=$(
 		g_cmd_ssh=$l_stub_ssh
-		g_option_V_very_verbose=1
-		zxfer_run_ssh_control_socket_action open origin.example "$TEST_TMPDIR/cmd_gate.sock" 2>/dev/null
-		wait "$g_zxfer_ssh_control_socket_action_pid" 2>/dev/null || :
-		printf 'open_V=<%s>\n' "$g_zxfer_ssh_control_socket_action_command"
+		g_option_O_origin_host=origin.example
 
 		g_option_V_very_verbose=0
-		zxfer_run_ssh_control_socket_action exit origin.example "$TEST_TMPDIR/cmd_gate.sock" 2>/dev/null
-		printf 'exit_quiet=<%s>\n' "$g_zxfer_ssh_control_socket_action_command"
+		g_zxfer_profile_command_render_calls=0
+		g_ssh_origin_control_socket="$TEST_TMPDIR/cmd_gate.sock"
+		zxfer_close_ssh_control_socket_for_role origin 2>"$l_quiet_err"
+		printf 'quiet_renders=%s quiet_err=<%s>\n' \
+			"$g_zxfer_profile_command_render_calls" "$(cat "$l_quiet_err")"
 
 		g_option_V_very_verbose=1
-		zxfer_run_ssh_control_socket_action exit origin.example "$TEST_TMPDIR/cmd_gate.sock" 2>/dev/null
-		printf 'exit_V=<%s>\n' "$g_zxfer_ssh_control_socket_action_command"
+		g_zxfer_profile_command_render_calls=0
+		g_ssh_origin_control_socket="$TEST_TMPDIR/cmd_gate.sock"
+		zxfer_close_ssh_control_socket_for_role origin 2>"$l_verbose_err"
+		printf 'verbose_renders=%s verbose_err=<%s>\n' \
+			"$g_zxfer_profile_command_render_calls" "$(cat "$l_verbose_err")"
 	)
 
-	assertEquals "g_zxfer_ssh_control_socket_action_command must be rendered only for exit under -V." \
-		"open_V=<>
-exit_quiet=<>
-exit_V=<'$l_stub_ssh' '-o' 'BatchMode=yes' '-o' 'StrictHostKeyChecking=yes' '-S' '$TEST_TMPDIR/cmd_gate.sock' '-O' 'exit' 'origin.example'>" "$l_out"
+	assertEquals "Closing a control socket must render the ssh argv only under -V." \
+		"quiet_renders=0 quiet_err=<>
+verbose_renders=1 verbose_err=<Closing origin ssh control socket: '$l_stub_ssh' '-o' 'BatchMode=yes' '-o' 'StrictHostKeyChecking=yes' '-S' '$TEST_TMPDIR/cmd_gate.sock' '-O' 'exit' 'origin.example'>" "$l_out"
 }
 
 # shellcheck source=tests/shunit2/shunit2

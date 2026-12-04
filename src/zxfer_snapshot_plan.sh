@@ -41,54 +41,53 @@
 #   g_src_snapshot_transfer_final, g_dest_has_snapshots, g_zxfer_transfer_plan_file),
 #   written only by zxfer_publish_snapshot_transfer_plan, the delete/rollback
 #   markers (g_did_delete_dest_snapshots, g_deleted_dest_newer_snapshots), the
-#   g_zxfer_plan_* results of zxfer_plan_dataset_snapshots, the run-scoped
-#   scratch files g_zxfer_snapshot_plan_file, g_zxfer_snapshot_recheck_file,
-#   g_zxfer_snapshot_creation_file and g_zxfer_snapshot_slice_base, immutable
-#   pass plans, source slices and selection (g_zxfer_snapshot_slice_records,
-#   _key, _source, _destination), pass delete manifest and creation cache
-#   (g_zxfer_snapshot_delete_plans, g_zxfer_snapshot_delete_creation_cache_key,
-#   g_zxfer_snapshot_delete_creation_verdicts), and the divergence contract
-#   (g_zxfer_diverged_snapshot_count, g_zxfer_diverged_snapshot_examples,
+#   g_zxfer_plan_* results of zxfer_plan_dataset_snapshots (including
+#   g_zxfer_plan_deleted_dest_newer_snapshots), the run-scoped scratch files
+#   g_zxfer_snapshot_plan_file, g_zxfer_snapshot_recheck_file and
+#   g_zxfer_snapshot_slice_base, immutable pass plan provenance and selection
+#   (g_zxfer_snapshot_slice_records, _generation, _key, _source, _destination),
+#   the per-pass -g clock cache (g_zxfer_grandfather_now_epoch), and the
+#   divergence contract (g_zxfer_diverged_snapshot_count,
+#   g_zxfer_diverged_snapshot_examples,
 #   g_zxfer_diverged_snapshot_examples_result,
 #   g_zxfer_diverged_converged_datasets,
 #   g_zxfer_diverged_converged_marker_source).
 # reads globals: g_actual_dest (the dataset being planned), g_cmd_awk,
 #   g_initial_source, g_option_d_delete_destination_snapshots,
-#   g_option_F_force_rollback, g_option_g_grandfather_protection, verbosity, and
-#   discovery's snapshot record files.
-# mutates caches: pass-scoped delete creation verdicts (cleared with slices and
-#   on session reset); after a destroy g_did_delete_dest_snapshots tells
+#   g_option_F_force_rollback, g_option_g_grandfather_protection, verbosity,
+#   g_zxfer_snapshot_discovery_generation, and discovery's snapshot record files.
+# mutates caches: pass-scoped -g clock cache (cleared with pass plans and on
+#   session reset); after a destroy g_did_delete_dest_snapshots tells
 #   replication to mark the pass as having done work.
 # returns via stdout: creation-date display text, divergence examples and
 #   verbose transfer skip reasons; plans and destroy targets use owned state.
 #
-# Replication prepares the pass plans once, loads each with
-# zxfer_inspect_delete_snap, and re-plans a dataset whose -d destroy ran with
-# zxfer_reconcile_live_destination_snapshot_state before its send, and
+# Replication prepares the pass plans once in a single awk pass, loads each
+# with zxfer_inspect_delete_snap, enforces -g directly from each plan's
+# discovery-captured creation epochs, re-plans a dataset whose -d destroy ran
+# with zxfer_reconcile_live_destination_snapshot_state before its send, and
 # records a seed receive as the new anchor through
 # zxfer_publish_snapshot_transfer_plan.
 
-# Purpose: Forget the prepared pass, delete creation cache, and current selection.
+# Purpose: Forget the prepared pass plans, -g clock cache, and selection.
 # Usage: zxfer_forget_snapshot_slices; the planner then reads the whole
-# record files until the next preparation.
+# record files directly until the next preparation.
 zxfer_forget_snapshot_slices() {
 	g_zxfer_snapshot_slice_records=""
+	g_zxfer_snapshot_slice_generation=""
 	g_zxfer_snapshot_slice_key=""
 	g_zxfer_snapshot_slice_source=""
 	g_zxfer_snapshot_slice_destination=""
-	g_zxfer_snapshot_delete_plans=""
-	g_zxfer_snapshot_delete_creation_cache_key=""
-	g_zxfer_snapshot_delete_creation_verdicts=""
+	g_zxfer_grandfather_now_epoch=""
 }
 
-# Purpose: Reset all snapshot plan, slice, delete, divergence, and scratch
+# Purpose: Reset all snapshot plan, pass, delete, divergence, and scratch
 # state for a new session.
 # Usage: zxfer_reset_snapshot_plan_session_state, from session initialization
 # and test resets.
 zxfer_reset_snapshot_plan_session_state() {
 	g_zxfer_snapshot_plan_file=""
 	g_zxfer_snapshot_recheck_file=""
-	g_zxfer_snapshot_creation_file=""
 	g_zxfer_snapshot_slice_base=""
 	zxfer_forget_snapshot_slices
 	zxfer_publish_snapshot_transfer_plan "" "" "" 0 ""
@@ -101,6 +100,7 @@ zxfer_reset_snapshot_plan_session_state() {
 	g_zxfer_plan_file=""
 	g_zxfer_plan_destroy_target=""
 	g_zxfer_plan_source_count=0
+	g_zxfer_plan_deleted_dest_newer_snapshots=0
 	# Per-dataset divergence scratch and the run-level "diverged and
 	# converged this run" markers read by post-receive verification.
 	g_zxfer_diverged_snapshot_count=0
@@ -127,28 +127,44 @@ zxfer_publish_snapshot_transfer_plan() {
 	g_zxfer_transfer_plan_file=${5:-}
 }
 
-# Key each listed dataset by its queue position, preserving both sides' row
-# order. The operands are "side=list - side=destination DEST_FILE
-# side=source SOURCE_FILE". Output is "POSITION<TAB>SIDE<TAB>LINE<TAB>row";
-# SIDE is 1 for destination and 2 for source, LINE 0 marks an empty side.
-# Exact dataset keys prevent prefix siblings from sharing rows. Mapping uses
-# ENVIRON so names never pass through awk -v escape interpretation. Invalid
-# identity stays in the stream for the planner to fail at its dataset boundary.
-# shellcheck disable=SC2016  # awk program should see literal $0.
-ZXFER_SNAPSHOT_SLICE_KEY_AWK='
+# Single-pass planner for both pass-level batch preparation and single-dataset /
+# live-recheck planning. Operands: "side=list - side=destination DEST_FILE
+# side=source SOURCE_FILE". Stdin carries "POSITION<TAB>SOURCE" rows; inputs
+# arrive through ENVIRON so awk -v never interprets backslash escapes.
+# Destination records are "dataset@snapshot<TAB>guid[<TAB>creation]" (arrival
+# order); source records are "dataset@snapshot<TAB>guid" (oldest first in
+# creation order). In END, each queued dataset is planned iterating destination
+# rows in arrival order and source rows in reverse (newest first), keeping <=1
+# output file open at a time with checked close().
+# Identity requires name AND guid. Exact common/send records stay file-backed
+# (newest-first), deletes stay in destination order with optional creation
+# epochs ("delete<TAB>PATH[<TAB>EPOCH]"). The fixed-order summary block ends
+# with __ZXFER_SNAPSHOT_PLAN__ so truncated output fails closed, and includes
+# deleted_dest_newer_snapshots (0|1, failing closed to 1 when any deleted or
+# common snapshot lacks a numeric epoch while a common snapshot exists).
+# Invalid identity emits "error<TAB>3" without a summary: batch preparation
+# continues to later datasets; single-dataset planning exits 3 immediately.
+# shellcheck disable=SC2016 # awk reads literal fields and ENVIRON.
+ZXFER_SNAPSHOT_PLAN_AWK='
 BEGIN {
 	initial_source = ENVIRON["ZXFER_AWK_INITIAL_SOURCE"]
 	destination_root = ENVIRON["ZXFER_AWK_DESTINATION_ROOT"]
 	root_length = length(destination_root)
+	base = ENVIRON["ZXFER_AWK_SLICE_BASE"]
+	single_plan_file = ENVIRON["ZXFER_AWK_PLAN_FILE"]
+	plan_verbose = (ENVIRON["ZXFER_AWK_PLAN_VERBOSE"] == "1")
 }
 side == "list" {
 	tab = index($0, "\t")
 	if (tab < 2)
 		next
-	position = substr($0, 1, tab - 1)
-	key[substr($0, tab + 1)] = position
-	print position "\t1\t0\t"
-	print position "\t2\t0\t"
+	pos = substr($0, 1, tab - 1)
+	src = substr($0, tab + 1)
+	if (src == "" || (src in key))
+		next
+	queue_count++
+	queue_pos[queue_count] = pos
+	key[src] = pos
 	next
 }
 {
@@ -164,154 +180,33 @@ side == "destination" {
 		dataset = initial_source substr(dataset, root_length + 1)
 	else
 		next
-	if (dataset in key)
-		print key[dataset] "\t1\t" FNR "\t" $0
+	if (dataset in key) {
+		pos = key[dataset]
+		dst_rec[pos, ++dst_n[pos]] = $0
+	}
 	next
 }
 dataset in key {
-	print key[dataset] "\t2\t" FNR "\t" $0
-}'
-
-# The grouped consumer shares the dataset planner below. It retains only one
-# dataset's arrays and two open files: its source slice for live rechecks and
-# its prepared plan. A guid-less row records error 3 in that dataset's plan;
-# the shell reports it at the original dataset/preflight boundary. File errors
-# fail the whole preparation, as they did when writing the input slices.
-# shellcheck disable=SC2016 # awk reads literal fields and ENVIRON.
-ZXFER_SNAPSHOT_GROUP_PLAN_AWK='
-BEGIN { base = ENVIRON["ZXFER_AWK_SLICE_BASE"] }
-function finish_group() {
-	if (position == "") return
-	plan_finish()
-	if (close(plan_file) != 0) failed = 1
-	if (close(source_file) != 0) failed = 1
-	if (!failed && plan_target != "")
-		print plan_file "\t" (source_count > 0 ? 1 : 0) (diverged_count > 0 ? 1 : 0) "\t" (common_name != "" ? substr(plan_target, 1, index(plan_target, "@")) common_name : "")
+	pos = key[dataset]
+	src_rec[pos, ++src_n[pos]] = $0
 }
-{
-	tab = index($0, "\t")
-	next_position = substr($0, 1, tab - 1)
-	rest = substr($0, tab + 1)
-	tab = index(rest, "\t")
-	role = substr(rest, 1, tab - 1)
-	rest = substr(rest, tab + 1)
-	tab = index(rest, "\t")
-	line = substr(rest, 1, tab - 1)
-	record = substr(rest, tab + 1)
-	if (next_position != position) {
-		finish_group()
-		if (failed) exit 2
-		plan_reset()
-		position = next_position
-		plan_file = base "." position ".p"
-		source_file = base "." position ".s"
-		printf "" >plan_file
-		printf "" >source_file
-	}
-	if (line == "0") next
-	if (role == "2") print record >source_file
-	plan_record(record, role == "1" ? "destination" : "source")
-}
-END {
-	if (!failed) finish_group()
-	if (failed) exit 2
-}'
-
-# Purpose: Prepare all snapshot plans and source slices in one grouped pass.
-# Usage: zxfer_prepare_snapshot_plans LIST, with "POSITION<TAB>SOURCE" rows.
-# One key/sort/group traversal writes BASE.POSITION.p plans and .s source
-# slices (0600). The group planner retains one dataset's snapshot arrays;
-# the key index holds one entry per listed dataset. A malformed identity is
-# stored as error 3, reported only when that dataset is inspected. File/stage
-# failures return their original status and publish no prepared plans.
-# Without readable input or listed datasets, publish nothing; direct planning
-# then reads and diagnoses the original record files as before.
-zxfer_prepare_snapshot_plans() {
-	l_split_list=$1
-	l_split_source_file=${g_zxfer_source_snapshot_record_cache_file:-}
-	l_split_destination_file=${g_zxfer_destination_snapshot_record_cache_file:-}
-
-	zxfer_forget_snapshot_slices
-	[ -n "$l_split_list" ] || return 0
-	[ -r "$l_split_source_file" ] && [ -r "$l_split_destination_file" ] ||
-		return 0
-	zxfer_ensure_runtime_artifact_file "${g_zxfer_snapshot_slice_base:-}" \
-		zxfer-snapshot-slices || return
-	g_zxfer_snapshot_slice_base=$g_zxfer_runtime_artifact_path_result
-
-	# Names travel through the environment: awk -v would reinterpret
-	# backslash escapes.
-	zxfer_map_destination_dataset
-	l_split_status=0
-	ZXFER_AWK_INITIAL_SOURCE=$g_initial_source \
-		ZXFER_AWK_DESTINATION_ROOT=$g_zxfer_destination_dataset_result \
-		"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_SLICE_KEY_AWK" side=list - \
-		side=destination "$l_split_destination_file" \
-		side=source "$l_split_source_file" \
-		>|"$g_zxfer_snapshot_slice_base" <<EOF || l_split_status=$?
-$l_split_list
-EOF
-	# POSIX lets sort -o name its own input file.
-	[ "$l_split_status" -ne 0 ] ||
-		LC_ALL=C sort -t "$ZXFER_TAB" -k1,1n -k2,2n -k3,3n \
-			-o "$g_zxfer_snapshot_slice_base" "$g_zxfer_snapshot_slice_base" ||
-		l_split_status=$?
-	l_split_delete_plans=""
-	if [ "$l_split_status" -eq 0 ]; then
-		l_split_delete_plans=$(
-			umask 077 &&
-				ZXFER_AWK_SLICE_BASE=$g_zxfer_snapshot_slice_base \
-					ZXFER_AWK_PLAN_VERBOSE=${g_option_v_verbose:-0} \
-					"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_PLAN_AWK$ZXFER_SNAPSHOT_GROUP_PLAN_AWK" \
-					"$g_zxfer_snapshot_slice_base"
-		) || l_split_status=$?
-	fi
-	[ "$l_split_status" -eq 0 ] || return "$l_split_status"
-	# The keyed copy is spent; a memory-backed temp root need not hold it.
-	zxfer_write_runtime_artifact_file "$g_zxfer_snapshot_slice_base" "" || :
-	g_zxfer_snapshot_delete_plans=$l_split_delete_plans
-	g_zxfer_snapshot_slice_records=$l_split_source_file$ZXFER_LF$l_split_destination_file
-}
-
-# Purpose: Select one listed dataset's prepared plan and source slice.
-# Usage: zxfer_select_snapshot_plan POSITION SOURCE, immediately before SOURCE
-# is inspected. Without a published pass or numeric position, select nothing.
-zxfer_select_snapshot_plan() {
-	g_zxfer_snapshot_slice_key=""
-	g_zxfer_snapshot_slice_source=""
-	g_zxfer_snapshot_slice_destination=""
-	[ -n "${g_zxfer_snapshot_slice_records:-}" ] || return 0
-	zxfer_is_uint "${1:-}" || return 0
-	zxfer_map_destination_dataset "$2"
-	g_zxfer_snapshot_slice_key=$1
-	g_zxfer_snapshot_slice_source=$2
-	g_zxfer_snapshot_slice_destination=$g_zxfer_destination_dataset_result
-}
-
-# Shared planning algorithm for grouped preparation and a single live recheck.
-# Input records are "dataset@snapshot<TAB>guid", source newest first. Identity
-# requires name AND guid. Exact common/send records stay file-backed (source
-# order), as do deletes (destination order). Summaries publish first/final,
-# divergence count and three examples, destroy target and destination presence.
-# A fixed-order summary block follows the identity rows; its final marker
-# makes partial output invalid. Empty values and record tabs remain literal.
-# Invalid identity emits error 3 without a completion row. The grouped driver
-# continues to later datasets; the single-dataset driver returns 3 immediately.
-# POSIX awk deletes entries individually to keep memory bounded by one dataset.
-# shellcheck disable=SC2016 # awk reads literal fields and ENVIRON.
-ZXFER_SNAPSHOT_PLAN_AWK='
-BEGIN { plan_verbose = ENVIRON["ZXFER_AWK_PLAN_VERBOSE"] == "1" }
 function plan_reset(    i) {
 	for (i in destination_path) delete destination_path[i]
 	for (i in destination_id) delete destination_id[i]
+	for (i in destination_creation) delete destination_creation[i]
 	for (i in seen_on_source) delete seen_on_source[i]
 	for (i in destination_guid) delete destination_guid[i]
+	for (i in destination_id_creation) delete destination_id_creation[i]
 	destination_count = source_count = found_common = missing_guid = diverged_count = 0
-	first = final = common_name = plan_target = ""
+	first = final = common_name = common_id = plan_target = ""
 }
-function plan_record(record, role,    at, tail, tab, name, guid, next_at, identity, shared) {
+function plan_record(record, role,    at, tail, tab, tab2, name, guid, creation, next_at, identity, shared) {
 	if (missing_guid) return
 	at = index(record, "@")
+	if (at < 2) {
+		missing_guid = 1
+		return
+	}
 	tail = substr(record, at + 1)
 	# Keep the original -F@ field interpretation for malformed input too.
 	next_at = index(tail, "@")
@@ -323,6 +218,18 @@ function plan_record(record, role,    at, tail, tab, name, guid, next_at, identi
 	}
 	name = substr(tail, 1, tab - 1)
 	guid = substr(tail, tab + 1)
+	creation = ""
+	if (role == "destination") {
+		tab2 = index(guid, "\t")
+		if (tab2 > 0) {
+			creation = substr(guid, tab2 + 1)
+			guid = substr(guid, 1, tab2 - 1)
+		}
+		if (guid == "") {
+			missing_guid = 1
+			return
+		}
+	}
 	identity = name "\t" guid
 	# Destination rows arrive first. Mark exact matches even past the anchor,
 	# so older shared snapshots are retained when computing deletions.
@@ -330,8 +237,10 @@ function plan_record(record, role,    at, tail, tab, name, guid, next_at, identi
 		destination_count++
 		destination_path[destination_count] = substr(record, 1, at) name
 		destination_id[destination_count] = identity
+		destination_creation[destination_count] = creation
 		seen_on_source[identity] = 0
 		destination_guid[name] = guid
+		destination_id_creation[identity] = creation
 		return
 	}
 	source_count++
@@ -352,23 +261,35 @@ function plan_record(record, role,    at, tail, tab, name, guid, next_at, identi
 	if (shared) {
 		found_common = 1
 		common_name = name
+		common_id = identity
 		print "common\t" record > plan_file
 		return
 	}
-	# Source records arrive newest first. Keep endpoints in memory and exact
+	# Source records are walked newest first. Keep endpoints in memory and exact
 	# pending identities on disk, without an array or a shell payload copy.
 	if (final == "") final = record
 	first = record
 	print "send\t" record > plan_file
 }
-function plan_finish(    i, at) {
+function plan_finish(    i, at, common_epoch, common_known, del_epoch, del_known, newer) {
 	if (missing_guid) {
 		print "error\t3" > plan_file
 		return 3
 	}
+	newer = 0
+	common_epoch = (common_id != "" && (common_id in destination_id_creation)) ? destination_id_creation[common_id] : ""
+	common_known = (common_epoch ~ /^[0123456789]+$/)
 	for (i = 1; i <= destination_count; i++)
-		if (!seen_on_source[destination_id[i]])
-			print "delete\t" destination_path[i] > plan_file
+		if (!seen_on_source[destination_id[i]]) {
+			del_epoch = destination_creation[i]
+			del_known = (del_epoch ~ /^[0123456789]+$/)
+			if (common_name != "" && (!del_known || !common_known || del_epoch + 0 > common_epoch + 0))
+				newer = 1
+			if (del_epoch != "")
+				print "delete\t" destination_path[i] "\t" del_epoch > plan_file
+			else
+				print "delete\t" destination_path[i] > plan_file
+		}
 	# Preserve the old reverse delete-list order in the single destroy argv.
 	plan_target = ""
 	for (i = destination_count; i >= 1; i--)
@@ -380,22 +301,99 @@ function plan_finish(    i, at) {
 		}
 	print "__ZXFER_SNAPSHOT_SUMMARY__" > plan_file
 	print first ORS final ORS plan_target > plan_file
-	print (destination_count > 0 ? 1 : 0) ORS (source_count + 0) ORS (diverged_count + 0) > plan_file
+	print (destination_count > 0 ? 1 : 0) ORS (source_count + 0) ORS (diverged_count + 0) ORS (newer + 0) > plan_file
 	print "__ZXFER_SNAPSHOT_PLAN__" > plan_file
 	return 0
+}
+function plan_dataset(pos, target_file,    i, k, dn, sn) {
+	plan_reset()
+	plan_file = target_file
+	printf "" > plan_file
+	dn = dst_n[pos] + 0
+	for (i = 1; i <= dn; i++) {
+		plan_record(dst_rec[pos, i], "destination")
+		delete dst_rec[pos, i]
+	}
+	sn = src_n[pos] + 0
+	for (k = sn; k >= 1; k--) {
+		plan_record(src_rec[pos, k], "source")
+		delete src_rec[pos, k]
+	}
+	return plan_finish()
+}
+END {
+	for (q = 1; q <= queue_count; q++) {
+		pos = queue_pos[q]
+		target_file = (single_plan_file != "") ? single_plan_file : (base "." pos ".p")
+		rc = plan_dataset(pos, target_file)
+		if (close(target_file) != 0)
+			exit 2
+		if (single_plan_file != "" && rc != 0)
+			exit rc
+	}
 }'
-# shellcheck disable=SC2016 # Append the single-dataset awk driver literally.
-ZXFER_PLAN_DATASET_SNAPSHOTS_AWK=$ZXFER_SNAPSHOT_PLAN_AWK'
-BEGIN {
-	plan_file = ENVIRON["ZXFER_AWK_PLAN_FILE"]
-	source_dataset = ENVIRON["ZXFER_AWK_SOURCE_DATASET"]
-	destination_dataset = ENVIRON["ZXFER_AWK_DESTINATION_DATASET"]
+
+# Purpose: Prepare all pass snapshot plans in one single-pass awk traversal.
+# Usage: zxfer_prepare_snapshot_plans LIST, with "POSITION<TAB>SOURCE" rows.
+# Writes 0600 BASE.POSITION.p plans directly from discovery's record files
+# (source oldest first, destination in listing order). A malformed identity is
+# stored as error 3, reported only when that dataset is inspected. File/stage
+# failures return their original status and publish no prepared plans.
+# Without readable input or listed datasets, publish nothing; direct planning
+# then reads and diagnoses the original record files as before.
+zxfer_prepare_snapshot_plans() {
+	l_split_list=$1
+	l_split_source_file=${g_zxfer_source_snapshot_record_cache_file:-}
+	l_split_destination_file=${g_zxfer_destination_snapshot_record_cache_file:-}
+
+	zxfer_forget_snapshot_slices
+	[ -n "$l_split_list" ] || return 0
+	[ -r "$l_split_source_file" ] && [ -r "$l_split_destination_file" ] ||
+		return 0
+	zxfer_ensure_runtime_artifact_file "${g_zxfer_snapshot_slice_base:-}" \
+		zxfer-snapshot-slices || return "$?"
+	g_zxfer_snapshot_slice_base=$g_zxfer_runtime_artifact_path_result
+
+	# Names travel through the environment: awk -v would reinterpret
+	# backslash escapes. Export in the umask subshell so stubs on FreeBSD sh
+	# and ksh93 also observe them.
+	zxfer_map_destination_dataset
+	l_split_status=0
+	(
+		umask 077 || exit "$?"
+		ZXFER_AWK_INITIAL_SOURCE=$g_initial_source
+		ZXFER_AWK_DESTINATION_ROOT=$g_zxfer_destination_dataset_result
+		ZXFER_AWK_SLICE_BASE=$g_zxfer_snapshot_slice_base
+		ZXFER_AWK_PLAN_FILE=""
+		ZXFER_AWK_PLAN_VERBOSE=${g_option_v_verbose:-0}
+		export ZXFER_AWK_INITIAL_SOURCE ZXFER_AWK_DESTINATION_ROOT \
+			ZXFER_AWK_SLICE_BASE ZXFER_AWK_PLAN_FILE ZXFER_AWK_PLAN_VERBOSE
+		"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_PLAN_AWK" \
+			side=list - \
+			side=destination "$l_split_destination_file" \
+			side=source "$l_split_source_file" <<EOF
+$l_split_list
+EOF
+	) || l_split_status=$?
+	[ "$l_split_status" -eq 0 ] || return "$l_split_status"
+	g_zxfer_snapshot_slice_records=$l_split_source_file$ZXFER_LF$l_split_destination_file
+	g_zxfer_snapshot_slice_generation=${g_zxfer_snapshot_discovery_generation:-0}
 }
-$1 == (side == "destination" ? destination_dataset : source_dataset) {
-	plan_record($0, side)
-	if (missing_guid) exit 3
+
+# Purpose: Select one listed dataset's prepared plan.
+# Usage: zxfer_select_snapshot_plan POSITION SOURCE, immediately before SOURCE
+# is inspected. Without a published pass or numeric position, select nothing.
+zxfer_select_snapshot_plan() {
+	g_zxfer_snapshot_slice_key=""
+	g_zxfer_snapshot_slice_source=""
+	g_zxfer_snapshot_slice_destination=""
+	[ -n "${g_zxfer_snapshot_slice_records:-}" ] || return 0
+	zxfer_is_uint "${1:-}" || return 0
+	zxfer_map_destination_dataset "$2"
+	g_zxfer_snapshot_slice_key=$1
+	g_zxfer_snapshot_slice_source=$2
+	g_zxfer_snapshot_slice_destination=$g_zxfer_destination_dataset_result
 }
-END { if (plan_finish() != 0) exit 3 }'
 
 # Purpose: Read the identity examples and fixed-order summary of a plan.
 # Usage: zxfer_load_snapshot_plan_summary PLAN_FILE, after clearing draft state.
@@ -419,11 +417,13 @@ zxfer_load_snapshot_plan_summary() {
 				IFS= read -r g_zxfer_plan_dest_has_snapshots &&
 				IFS= read -r g_zxfer_plan_source_count &&
 				IFS= read -r g_zxfer_diverged_snapshot_count &&
+				IFS= read -r g_zxfer_plan_deleted_dest_newer_snapshots &&
 				IFS= read -r l_plan_summary_row &&
 				[ "$l_plan_summary_row" = __ZXFER_SNAPSHOT_PLAN__ ] &&
 				zxfer_is_uint "$g_zxfer_plan_source_count" &&
 				zxfer_is_uint "$g_zxfer_diverged_snapshot_count" || return 1
 			case $g_zxfer_plan_dest_has_snapshots in 0 | 1) ;; *) return 1 ;; esac
+			case $g_zxfer_plan_deleted_dest_newer_snapshots in 0 | 1) ;; *) return 1 ;; esac
 			# The completion marker must end the file, including any partial row.
 			l_plan_summary_row=""
 			if IFS= read -r l_plan_summary_row || [ -n "$l_plan_summary_row" ]; then
@@ -436,28 +436,31 @@ zxfer_load_snapshot_plan_summary() {
 	return 1
 }
 
-# Purpose: Load one prepared plan, or plan a live/direct dataset with one awk.
+# Purpose: Load one prepared plan, or plan a live/direct dataset with the same
+# single-pass awk planner.
 # Usage: zxfer_plan_dataset_snapshots SOURCE DEST [DEST_RECORD_FILE]. A selected
-# plan is reused only while source, destination and input-file provenance match.
-# An explicit destination file always re-plans, using the selected source slice
-# when applicable; unselected callers read the whole immutable record files.
-# Publishes common/first/final records, destination presence, source count,
-# destroy target, the checked plan path, and the capped divergence summary.
-# Active transfer state is separate. Two reusable scratch files keep even a
-# direct caller's active plan intact during another receive's verification.
-# Aborts with the original status on invalid identity or incomplete output.
+# plan is reused only while source, destination, input-file provenance and
+# discovery generation match. An explicit destination file always re-plans
+# against the staged source record file; unselected callers also read the whole
+# record files directly. Publishes common/first/final records, destination
+# presence, source count, destroy target, rollback-newer flag, checked plan
+# path, and capped divergence summary. Active transfer state is separate. Two
+# reusable scratch files keep even a direct caller's active plan intact during
+# another receive's verification. Aborts with the original status on invalid
+# identity or incomplete output.
 zxfer_plan_dataset_snapshots() {
 	l_plan_source=$1
 	l_plan_dest=$2
 	l_plan_source_file=${g_zxfer_source_snapshot_record_cache_file:-}
 	l_plan_dest_file=${g_zxfer_destination_snapshot_record_cache_file:-}
 	l_plan_file=""
-	if [ -n "${g_zxfer_snapshot_slice_key:-}" ] &&
+	if [ -z "${3:-}" ] &&
+		[ -n "${g_zxfer_snapshot_slice_key:-}" ] &&
 		[ "$l_plan_source" = "$g_zxfer_snapshot_slice_source" ] &&
 		[ "$l_plan_dest" = "$g_zxfer_snapshot_slice_destination" ] &&
-		[ "$g_zxfer_snapshot_slice_records" = "$l_plan_source_file$ZXFER_LF$l_plan_dest_file" ]; then
-		l_plan_source_file=$g_zxfer_snapshot_slice_base.$g_zxfer_snapshot_slice_key.s
-		[ -n "${3:-}" ] || l_plan_file=$g_zxfer_snapshot_slice_base.$g_zxfer_snapshot_slice_key.p
+		[ "$g_zxfer_snapshot_slice_records" = "$l_plan_source_file$ZXFER_LF$l_plan_dest_file" ] &&
+		[ "${g_zxfer_snapshot_slice_generation:-}" = "${g_zxfer_snapshot_discovery_generation:-0}" ]; then
+		l_plan_file=$g_zxfer_snapshot_slice_base.$g_zxfer_snapshot_slice_key.p
 	fi
 	[ -z "${3:-}" ] || l_plan_dest_file=$3
 
@@ -467,7 +470,7 @@ zxfer_plan_dataset_snapshots() {
 		zxfer_throw_error "Failed to read staged destination snapshot record cache."
 	l_plan_status=0
 	if [ -z "$l_plan_file" ]; then
-		# Live rechecks and direct callers use the same algorithm. Their result
+		# Live rechecks and direct callers use the same planner. Their result
 		# stays separate from the immutable pass plans and active transfer state.
 		l_plan_use_recheck=0
 		l_plan_candidate=${g_zxfer_snapshot_plan_file:-}
@@ -484,13 +487,17 @@ zxfer_plan_dataset_snapshots() {
 		else
 			g_zxfer_snapshot_plan_file=$l_plan_file
 		fi
-		ZXFER_AWK_PLAN_FILE=$l_plan_file \
+		ZXFER_AWK_INITIAL_SOURCE=$l_plan_source \
+			ZXFER_AWK_DESTINATION_ROOT=$l_plan_dest \
+			ZXFER_AWK_SLICE_BASE="" \
+			ZXFER_AWK_PLAN_FILE=$l_plan_file \
 			ZXFER_AWK_PLAN_VERBOSE=${g_option_v_verbose:-0} \
-			ZXFER_AWK_SOURCE_DATASET=$l_plan_source \
-			ZXFER_AWK_DESTINATION_DATASET=$l_plan_dest \
-			"${g_cmd_awk:-awk}" -F@ "$ZXFER_PLAN_DATASET_SNAPSHOTS_AWK" \
-			side=destination "$l_plan_dest_file" side=source "$l_plan_source_file" ||
-			l_plan_status=$?
+			"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_PLAN_AWK" \
+			side=list - \
+			side=destination "$l_plan_dest_file" \
+			side=source "$l_plan_source_file" <<EOF || l_plan_status=$?
+1${ZXFER_TAB}$l_plan_source
+EOF
 	fi
 
 	g_zxfer_plan_common_snapshot=""
@@ -500,6 +507,7 @@ zxfer_plan_dataset_snapshots() {
 	g_zxfer_plan_destroy_target=""
 	g_zxfer_plan_source_count=""
 	g_zxfer_plan_dest_has_snapshots=""
+	g_zxfer_plan_deleted_dest_newer_snapshots=""
 	g_zxfer_diverged_snapshot_count=""
 	g_zxfer_diverged_snapshot_examples=""
 	[ "$l_plan_status" -ne 0 ] ||
@@ -611,195 +619,74 @@ zxfer_throw_grandfather_protection_error() {
             being encountered."
 }
 
-# Answer 1 or N delete plans' creation-time checks in one awk pass.
-# Operands: "side=creation FILE side=manifest -", where stdin carries
-# "PLAN_FILE<TAB>COMMON_DEST" rows (preserving spaces and backslashes).
-# Reads ZXFER_AWK_CREATION_{NOW,DAYS} from ENVIRON under LC_ALL=C; opens <=1
-# plan at a time with checked close(). Prints per row:
-#   PLAN<TAB>COMMON<TAB>NEWER[<TAB>PATH[<TAB>EPOCH<TAB>AGE_DAYS]]
-# shellcheck disable=SC2016  # awk program should see literal $0 and ENVIRON.
-ZXFER_SNAPSHOT_DELETE_CREATION_AWK='
-BEGIN { now = ENVIRON["ZXFER_AWK_CREATION_NOW"]; days = ENVIRON["ZXFER_AWK_CREATION_DAYS"] }
-side == "creation" {
-	tab = index($0, "\t")
-	if (tab > 1) epoch[substr($0, 1, tab - 1)] = substr($0, tab + 1)
-	next
-}
-{
-	tab = index($0, "\t")
-	if (tab < 2) exit 1
-	plan = substr($0, 1, tab - 1); common = substr($0, tab + 1)
-	newer = found = 0; protected = ""
-	common_value = (common != "" && (common in epoch)) ? epoch[common] : ""
-	common_known = (common_value ~ /^[0-9]+$/)
-	while ((rc = (getline row < plan)) > 0) {
-		if (substr(row, 1, 7) != "delete\t") continue
-		path = substr(row, 8)
-		if (path == "") continue
-		value = (path in epoch) ? epoch[path] : ""
-		known = (value ~ /^[0-9]+$/)
-		if (common != "" && (!known || !common_known || value + 0 > common_value + 0))
-			newer = 1
-		if (days == "" || found) continue
-		if (!known) { found = 1; protected = "\t" path }
-		else if (int((now - value) / 86400) >= days + 0) {
-			found = 1; protected = "\t" path "\t" value "\t" int((now - value) / 86400)
-		}
-	}
-	if ((close(plan) != 0) || rc < 0) exit 1
-	print plan "\t" common "\t" (newer + 0) protected
-}'
+# Purpose: Refuse a delete plan when -g protects any scheduled destination
+# snapshot or its discovery-captured creation epoch is missing/non-numeric.
+# Usage: zxfer_enforce_grandfather_protection_for_plan PLAN_FILE; no-op when
+# -g is unset. Lazily reads date +%s once per pass into
+# g_zxfer_grandfather_now_epoch, then walks the plan's delete rows in order.
+zxfer_enforce_grandfather_protection_for_plan() {
+	l_gf_plan_file=$1
+	[ -n "${g_option_g_grandfather_protection:-}" ] || return 0
+	[ -r "$l_gf_plan_file" ] ||
+		zxfer_throw_error "Failed to read the snapshot delete plan."
 
-# Purpose: Append one zfs get creation batch (<=128 paths) with stdin isolated.
-# Usage: zxfer_query_snapshot_creation_batch PATH...; no-op when empty.
-zxfer_query_snapshot_creation_batch() {
-	[ "$#" -gt 0 ] || return 0
-	zxfer_run_destination_zfs_cmd get -H -o name,value -p creation "$@" \
-		</dev/null >>"$g_zxfer_snapshot_creation_file" ||
-		zxfer_throw_error "Failed to query destination snapshot creation times while planning snapshot deletions. Review prior stderr for the transport or query error." "$?"
-}
-
-# Purpose: Query delete-plan creation times, record rollback eligibility, and enforce -g.
-# Usage: zxfer_prepare_snapshot_delete_creation_state PLAN_FILE, with
-# g_actual_dest and g_last_common_snap set. On a prepared pass, lazily batches
-# eligible pass delete plans (skipping source_count==0 without -g and
-# non-converging diverged plans) into a pass verdict cache keyed on slice
-# records, common path and -g so later rows and zxfer_delete_snaps reuse it.
-zxfer_prepare_snapshot_delete_creation_state() {
-	l_creation_plan=$1
-	l_creation_days=${g_option_g_grandfather_protection:-}
-	g_deleted_dest_newer_snapshots=0
-
-	# Rollback compares against the destination copy of the last common snapshot.
-	l_creation_common=""
-	if [ -n "${g_actual_dest:-}" ]; then
-		l_creation_common_source=${g_last_common_snap%%"$ZXFER_TAB"*}
-		case $l_creation_common_source in
-		*@?*) l_creation_common=$g_actual_dest@${l_creation_common_source#*@} ;;
-		esac
+	if [ -z "${g_zxfer_grandfather_now_epoch:-}" ]; then
+		l_gf_now=$(date +%s)
+		zxfer_is_uint "$l_gf_now" ||
+			zxfer_throw_error "Failed to read the current time for grandfather protection (-g)."
+		while :; do
+			case $l_gf_now in
+			0?*) l_gf_now=${l_gf_now#0} ;;
+			*) break ;;
+			esac
+		done
+		g_zxfer_grandfather_now_epoch=$l_gf_now
 	fi
-	[ -n "$l_creation_common$l_creation_days" ] || return 0
 
-	l_creation_pass_key=""
-	l_creation_table=""
-	if [ -n "${g_zxfer_snapshot_slice_records:-}" ] &&
-		[ "$g_zxfer_snapshot_slice_records" = "${g_zxfer_source_snapshot_record_cache_file:-}$ZXFER_LF${g_zxfer_destination_snapshot_record_cache_file:-}" ]; then
-		l_creation_pass_key=$g_zxfer_snapshot_slice_records$ZXFER_LF$l_creation_days
-		[ "$l_creation_pass_key" != "${g_zxfer_snapshot_delete_creation_cache_key:-}" ] ||
-			l_creation_table=$ZXFER_LF${g_zxfer_snapshot_delete_creation_verdicts:-}$ZXFER_LF
-	fi
-	l_creation_lookup_key=$ZXFER_LF$l_creation_plan$ZXFER_TAB$l_creation_common$ZXFER_TAB
-	l_creation_cache_batch=0
-	l_creation_status=0
-	case $l_creation_plan$l_creation_common in *"$ZXFER_TAB"* | *"$ZXFER_LF"*) l_creation_status=1 ;; esac
-	case $l_creation_status:$l_creation_table in
-	1:* | 0:*"$l_creation_lookup_key"*) ;;
-	*)
-		l_creation_manifest=""
-		if [ -n "$l_creation_pass_key" ] && [ -n "${g_zxfer_snapshot_delete_plans:-}" ]; then
-			while IFS="$ZXFER_TAB" read -r l_creation_row_plan l_creation_flags l_creation_row_common; do
-				[ -n "$l_creation_row_plan" ] || continue
-				case $l_creation_flags in ?1) [ -n "${g_option_F_force_rollback:-}" ] || continue ;; esac
-				[ -n "$l_creation_days" ] || case $l_creation_flags:$l_creation_row_common in 0?:* | *:) continue ;; esac
-				l_creation_manifest=${l_creation_manifest:+$l_creation_manifest$ZXFER_LF}$l_creation_row_plan$ZXFER_TAB$l_creation_row_common
-				[ "$l_creation_row_plan$ZXFER_TAB$l_creation_row_common" != "$l_creation_plan$ZXFER_TAB$l_creation_common" ] ||
-					l_creation_cache_batch=1
-			done <<EOF
-$g_zxfer_snapshot_delete_plans
-EOF
-		fi
-		[ "$l_creation_cache_batch" -eq 1 ] ||
-			l_creation_manifest=$l_creation_plan$ZXFER_TAB$l_creation_common
-
-		l_creation_now=""
-		if [ -n "$l_creation_days" ]; then
-			l_creation_now=$(date +%s)
-			zxfer_is_uint "$l_creation_now" ||
-				zxfer_throw_error "Failed to read the current time for grandfather protection (-g)."
-		fi
-
-		zxfer_ensure_runtime_artifact_file "${g_zxfer_snapshot_creation_file:-}" \
-			zxfer-snapshot-creation ||
-			zxfer_throw_error "Failed to allocate the snapshot creation-time file." "$?"
-		g_zxfer_snapshot_creation_file=$g_zxfer_runtime_artifact_path_result
-		zxfer_write_runtime_artifact_file "$g_zxfer_snapshot_creation_file" "" ||
-			zxfer_throw_error "Failed to reset the snapshot creation-time file." "$?"
-
-		# One zfs get per 128 paths: each plan's common snapshot then its deletes.
-		set --
-		while IFS="$ZXFER_TAB" read -r l_creation_row_plan l_creation_row_common; do
-			[ -r "$l_creation_row_plan" ] || zxfer_throw_error "Failed to read the snapshot delete plan."
-			[ -z "$l_creation_row_common" ] || set -- "$@" "$l_creation_row_common"
-			if [ "$#" -ge 128 ]; then
-				zxfer_query_snapshot_creation_batch "$@"
-				set --
-			fi
-			while IFS= read -r l_creation_record; do
-				case $l_creation_record in
-				"delete$ZXFER_TAB"*) set -- "$@" "${l_creation_record#"delete$ZXFER_TAB"}" ;;
-				*) continue ;;
+	while IFS= read -r l_gf_row; do
+		case $l_gf_row in
+		"delete$ZXFER_TAB"*)
+			l_gf_rest=${l_gf_row#"delete$ZXFER_TAB"}
+			case $l_gf_rest in
+			*"$ZXFER_TAB"*)
+				l_gf_path=${l_gf_rest%%"$ZXFER_TAB"*}
+				l_gf_epoch=${l_gf_rest#*"$ZXFER_TAB"}
+				;;
+			*)
+				l_gf_path=$l_gf_rest
+				l_gf_epoch=""
+				;;
+			esac
+			[ -n "$l_gf_path" ] || continue
+			zxfer_is_uint "$l_gf_epoch" ||
+				zxfer_throw_error "Couldn't determine creation time for destination snapshot $l_gf_path."
+			while :; do
+				case $l_gf_epoch in
+				0?*) l_gf_epoch=${l_gf_epoch#0} ;;
+				*) break ;;
 				esac
-				[ "$#" -ge 128 ] || continue
-				zxfer_query_snapshot_creation_batch "$@"
-				set --
-			done <"$l_creation_row_plan"
-		done <<EOF
-$l_creation_manifest
-EOF
-		zxfer_query_snapshot_creation_batch "$@"
-
-		l_creation_batch_output=$(
-			LC_ALL=C \
-				ZXFER_AWK_CREATION_NOW=$l_creation_now \
-				ZXFER_AWK_CREATION_DAYS=$l_creation_days \
-				"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_DELETE_CREATION_AWK" \
-				side=creation "$g_zxfer_snapshot_creation_file" side=manifest - <<EOF
-$l_creation_manifest
-EOF
-		) || l_creation_status=$?
-		[ "$l_creation_status" -ne 0 ] ||
-			l_creation_table=$ZXFER_LF$l_creation_batch_output$ZXFER_LF
-		;;
-	esac
-
-	l_creation_verdict=""
-	case $l_creation_table in
-	*"$l_creation_lookup_key"*)
-		l_creation_verdict=${l_creation_table#*"$l_creation_lookup_key"}
-		l_creation_verdict=${l_creation_verdict%%"$ZXFER_LF"*}
-		;;
-	esac
-	g_deleted_dest_newer_snapshots=${l_creation_verdict%%"$ZXFER_TAB"*}
-	case $l_creation_status:$g_deleted_dest_newer_snapshots in
-	0:0 | 0:1) ;;
-	*)
-		g_deleted_dest_newer_snapshots=1
-		[ "$l_creation_status" -ne 0 ] || l_creation_status=1
-		zxfer_throw_error "Failed to evaluate destination snapshot creation times while planning snapshot deletions." \
-			"$l_creation_status"
-		;;
-	esac
-	if [ "$l_creation_cache_batch" -eq 1 ]; then
-		g_zxfer_snapshot_delete_creation_cache_key=$l_creation_pass_key
-		g_zxfer_snapshot_delete_creation_verdicts=$l_creation_batch_output
-	fi
-
-	# -g: the verdict appends the first protected snapshot, if any.
-	case $l_creation_verdict in *"$ZXFER_TAB"*) ;; *) return 0 ;; esac
-	l_creation_protected=${l_creation_verdict#*"$ZXFER_TAB"}
-	l_creation_path=${l_creation_protected%%"$ZXFER_TAB"*}
-	[ "$l_creation_path" != "$l_creation_protected" ] ||
-		zxfer_throw_error "Couldn't determine creation time for destination snapshot $l_creation_path."
-	l_creation_protected=${l_creation_protected#*"$ZXFER_TAB"}
-	zxfer_throw_grandfather_protection_error "$l_creation_path" \
-		"${l_creation_protected%%"$ZXFER_TAB"*}" "${l_creation_protected#*"$ZXFER_TAB"}"
+			done
+			l_gf_age_seconds=$((g_zxfer_grandfather_now_epoch - l_gf_epoch))
+			l_gf_age_days=$((l_gf_age_seconds / 86400))
+			if [ "$l_gf_age_days" -ge "$g_option_g_grandfather_protection" ]; then
+				zxfer_throw_grandfather_protection_error \
+					"$l_gf_path" "$l_gf_epoch" "$l_gf_age_days"
+			fi
+			;;
+		__ZXFER_SNAPSHOT_SUMMARY__)
+			break
+			;;
+		esac
+	done <"$l_gf_plan_file" ||
+		zxfer_throw_error "Failed to read the snapshot delete plan." "$?"
 }
 
 # Purpose: Destroy one dataset's planned destination-only snapshots.
 # Usage: zxfer_delete_snaps SOURCE_DATASET, right after
 # zxfer_plan_dataset_snapshots checked the plan and published its destroy
-# target. When that plan found no source snapshots the source is rechecked live first. Records rollback
-# eligibility and applies -g before the destroy.
+# target. When that plan found no source snapshots the source is rechecked live
+# first. Enforces -g and publishes rollback eligibility from the checked plan
+# before the destroy.
 zxfer_delete_snaps() {
 	l_delete_source=$1
 
@@ -816,11 +703,14 @@ zxfer_delete_snaps() {
 		return 0
 	fi
 
-	zxfer_prepare_snapshot_delete_creation_state "$g_zxfer_plan_file"
+	[ -z "${g_option_g_grandfather_protection:-}" ] ||
+		zxfer_enforce_grandfather_protection_for_plan "$g_zxfer_plan_file"
 
-	# The destroy changes this dataset's snapshots: the marker makes the
-	# pre-send recheck re-plan it from a live listing, allows the -F rollback
-	# and tells replication that the pass did work (-Y).
+	# The destroy changes this dataset's snapshots: the markers make the
+	# pre-send recheck re-plan it from a live listing, allow the -F rollback
+	# when a deleted snapshot was newer than the anchor, and tell replication
+	# that the pass did work (-Y).
+	g_deleted_dest_newer_snapshots=${g_zxfer_plan_deleted_dest_newer_snapshots:-1}
 	g_did_delete_dest_snapshots=1
 	zxfer_run_destination_zfs_cmd destroy "$g_zxfer_plan_destroy_target" ||
 		zxfer_throw_error "Error when executing command." "$?"

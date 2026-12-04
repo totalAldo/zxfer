@@ -36,7 +36,7 @@ Profiles:
   bootstrap  download or refresh the pinned lint tools
 
 Examples:
-  ./tests/validate.sh quick src/zxfer_cli.sh
+  ./tests/validate.sh quick src/zxfer_session.sh
   ./tests/validate.sh quick
   ./tests/validate.sh doctor
   ./tests/validate.sh full

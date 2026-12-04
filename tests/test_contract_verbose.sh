@@ -133,7 +133,7 @@ test_very_verbose_profile_zeroes_hostile_inherited_counters() {
 		0 "$l_status"
 	assertFalse "No inherited profile value may be evaluated." "[ -e '$l_marker' ]"
 	assertEquals "The -V summary should print every key." \
-		48 "$(grep -c '^zxfer profile: ' "$CASE_DIR/zxfer.stderr")"
+		40 "$(grep -c '^zxfer profile: ' "$CASE_DIR/zxfer.stderr")"
 	assertEquals "Every summary value should be a plain count." \
 		"" "$(grep '^zxfer profile: ' "$CASE_DIR/zxfer.stderr" |
 			grep -v '^zxfer profile: [a-z_]*=[0-9][0-9]*$')"

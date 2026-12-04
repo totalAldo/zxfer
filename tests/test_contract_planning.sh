@@ -514,8 +514,10 @@ test_delete_option_live_destroys_only_extra_destination_snapshot() {
 		"$(grep -c '^MUTATE ' "$ZFS_LOG")"
 	assertFalse "an up-to-date destination must not be sent to" \
 		"grep -q '^send ' '$ZFS_LOG'"
-	assertTrue "deletion planning should query candidate creation times" \
-		"grep -q '^get -H -o name,value -p creation $ZXFER_MOCKBIN_DEST_MAPPED_ROOT@' '$ZFS_LOG'"
+	planning_assert_log_has_line \
+		"list -Hpr -o name,guid,creation -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
+	assertFalse "-d deletion planning should read creation epochs from discovery without zfs get" \
+		"grep -q '^get -H -o name,value -p creation ' '$ZFS_LOG'"
 	assertTrue "-v must identify the extra snapshot using its actual destination path" \
 		"grep -Fqx '  $ZXFER_MOCKBIN_DEST_MAPPED_ROOT@snap9 (GUID: 9999900009000000007)' '$CASE_DIR/zxfer.stdout'"
 }
@@ -532,6 +534,8 @@ test_recursive_target_only_datasets_do_not_block_synchronization() {
 			>>"$STATE_DIR/dst_datasets.list"
 		printf '%s@keep\t9999910000000000007\n%s/child@keep\t9999910000000000008\n' \
 			"$l_target_only_dest" "$l_target_only_dest" >>"$STATE_DIR/dst_snapshots.list"
+		printf '%s@keep\t9999910000000000007\t1700000001\n%s/child@keep\t9999910000000000008\t1700000002\n' \
+			"$l_target_only_dest" "$l_target_only_dest" >>"$STATE_DIR/dst_snapshots_creation.list"
 		set --
 		case $l_target_only_mode in
 		delete) set -- -d ;;
@@ -1517,34 +1521,38 @@ test_delete_option_rechecks_the_source_before_deleting_every_destination_snapsho
 	planning_assert_no_mutations
 }
 
-# Invariant (-d, fail closed): a failed creation-time query or destroy stops
-# the run with that zfs call's status and diagnostic, and no destroy starts.
+# Invariant (-d, fail closed): a failed creation-epoch destination listing or
+# destroy stops the run with that zfs call's status and diagnostic, and no
+# destroy starts.
 test_delete_failures_keep_the_zfs_status_and_diagnostic() {
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/noop" delete_failures
 	planning_add_extra_destination_snapshot
 
 	for l_delfail_case in \
-		"get -H -o name,value -p creation *|5|Failed to query destination snapshot creation times while planning snapshot deletions." \
-		"destroy *|6|Error when executing command."; do
+		"list -Hpr -o name,guid,creation -t snapshot *|5|snapshot discovery|Failed to retrieve snapshot list from the destination." \
+		"destroy *|6|replication|Error when executing command."; do
 		l_delfail_match=${l_delfail_case%%|*}
 		l_delfail_rest=${l_delfail_case#*|}
 		l_delfail_status=${l_delfail_rest%%|*}
+		l_delfail_rest=${l_delfail_rest#*|}
+		l_delfail_stage=${l_delfail_rest%%|*}
 		: >"$ZFS_LOG"
 		blackbox_run_with_fault zfs 1 "$l_delfail_match" "$l_delfail_status" \
 			"Permission denied (publickey)." planning_run_recursive "$STATE_DIR" -d
 		l_run_status=$?
 		assertEquals "a failed [$l_delfail_match] must keep its status; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
 			"$l_delfail_status" "$l_run_status"
-		planning_assert_failure_report replication "${l_delfail_rest#*|}"
+		planning_assert_failure_report "$l_delfail_stage" "${l_delfail_rest#*|}"
 		assertTrue "the zfs diagnostic must reach stderr [$l_delfail_match]" \
 			"grep -Fqx 'Permission denied (publickey).' '$CASE_DIR/zxfer.stderr'"
 		planning_assert_no_mutations
 	done
 }
 
-# Invariant (-d, names with spaces): the creation-time query, the destroy and
-# the re-list after it pass a dataset name holding a space as one argument.
+# Invariant (-d, names with spaces): the creation-epoch destination listing,
+# the destroy and the re-list after it pass a dataset name holding a space as
+# one argument.
 test_delete_option_keeps_dataset_names_with_spaces_whole() {
 	planning_use_fixture_roots "srcpool/my data" "$ZXFER_MOCKBIN_DEST_ROOT" \
 		"$ZXFER_MOCKBIN_DEST_ROOT/my data"
@@ -1559,7 +1567,7 @@ test_delete_option_keeps_dataset_names_with_spaces_whole() {
 	assertEquals "-d over names with spaces should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
 		0 "$l_run_status"
 	for l_spaces_argv in \
-		"[get] [-H] [-o] [name,value] [-p] [creation] [$l_spaces_root@snap3] [$l_spaces_root@snap9] " \
+		"[list] [-Hpr] [-o] [name,guid,creation] [-t] [snapshot] [$l_spaces_root] " \
 		"[destroy] [$l_spaces_root@snap9] " \
 		"[list] [-H] [-d] [1] [-o] [name,guid] [-t] [snapshot] [$l_spaces_root] "; do
 		assertTrue "zfs must get [$l_spaces_argv]; argv: $(cat "$ARGV_LOG")" \
@@ -1991,42 +1999,54 @@ test_remote_origin_compressed_parallel_discovery_replicates_every_dataset() {
 }
 
 # Invariant (no-op proof, destination side): a destination listing that
-# prints every row and then fails is never trusted. An operational error
-# fails the run closed with the listing's stderr and status before full
-# discovery starts; a listing that reports the root itself missing declines
-# the proof, and full discovery lists the destination again.
+# prints every row and then fails is never trusted. Whenever the live probe
+# confirms the destination root still exists, the run fails closed with the
+# listing's stderr and status before full discovery starts; when the live probe
+# confirms the root itself is missing, its partial rows are discarded, the
+# proof declines into full discovery, and the destination is not listed again.
 test_proof_destination_listing_that_fails_after_its_rows_fails_closed_unless_the_root_is_missing() {
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/noop" proof_destination_failure
 	l_proof_key="list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 
-	planning_fail_canned_zfs_after_output "$l_proof_key" 1 \
-		"cannot open '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1': permission denied"
-	planning_run_recursive "$STATE_DIR"
-	assertEquals "a failed destination listing must fail the run with its status" 1 $?
-	assertContains "the listing's stderr must reach the operator" \
-		"$(cat "$CASE_DIR/zxfer.stderr")" \
-		"cannot open '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1': permission denied"
-	planning_assert_failure_report "snapshot discovery" \
-		"Failed to retrieve snapshot list from the destination."
-	assertFalse "a failed proof must not continue into full discovery" \
-		"grep -q -- '-s creation' '$ZFS_LOG'"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	for l_proof_err in \
+		"cannot open '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1': permission denied" \
+		"cannot open '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT': dataset does not exist"; do
+		: >"$ZFS_LOG"
+		planning_fail_canned_zfs_after_output "$l_proof_key" 1 "$l_proof_err"
+		planning_run_recursive "$STATE_DIR"
+		assertEquals "a failed destination listing on an existing root must fail closed with its status" 1 $?
+		assertContains "the listing's stderr must reach the operator" \
+			"$(cat "$CASE_DIR/zxfer.stderr")" "$l_proof_err"
+		planning_assert_failure_report "snapshot discovery" \
+			"Failed to retrieve snapshot list from the destination."
+		assertFalse "a failed proof must not continue into full discovery" \
+			"grep -q -- '-s creation' '$ZFS_LOG'"
+		planning_assert_no_mutations
+		planning_assert_no_send_receive
+	done
 
 	: >"$ZFS_LOG"
+	blackbox_drop_destination_child 1
+	blackbox_drop_destination_child 2
+	printf "cannot open '%s': dataset does not exist\n" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
+		>"$STATE_DIR/missing_root.list" ||
+		fail "Unable to write missing root fixture."
+	printf '%s\n' "$ZXFER_MOCKBIN_DEST_ROOT" >"$STATE_DIR/dst_datasets.list" ||
+		fail "Unable to rewrite destination dataset inventory for missing root."
+	blackbox_prepend_manifest_rule "list -H $ZXFER_MOCKBIN_DEST_MAPPED_ROOT	missing_root.list	1"
 	planning_fail_canned_zfs_after_output "$l_proof_key" 1 \
 		"cannot open '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT': dataset does not exist"
 	planning_run_recursive "$STATE_DIR"
 	l_run_status=$?
-	assertEquals "a listing that reports the root missing must decline the proof, not fail; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
+	assertEquals "a genuinely missing destination root must discard partial rows and bootstrap cleanly; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
 		0 "$l_run_status"
 	planning_assert_log_has_line \
 		"list -Hr -o name,guid -s creation -t snapshot $ZXFER_MOCKBIN_SOURCE_ROOT"
-	assertEquals "full discovery must list the destination again" \
-		2 "$(grep -cFx "$l_proof_key" "$ZFS_LOG")"
+	assertEquals "single-owner discovery must not list the destination snapshot tree a second time" \
+		1 "$(grep -cFx "$l_proof_key" "$ZFS_LOG")"
+	planning_assert_log_has_line "receive $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	planning_assert_no_mutations
-	planning_assert_no_send_receive
 }
 
 # Invariant: a source listing that succeeds without a single snapshot is an

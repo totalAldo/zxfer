@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# shunit2 tests for src/zxfer_cli.sh: option defaults, switch parsing, and
+# shunit2 tests for CLI parsing in src/zxfer_session.sh: option defaults, switch parsing, and
 # the -z/-Z compression refresh it owns. Parser cases stub the resolver and
 # remote zfs refresh; command lookup is also exercised through the real resolver. The usage errors of the consistency check and the parser
 # are pinned by the golden transcripts in tests/test_contract_cli_golden.sh.

@@ -155,79 +155,6 @@ EOF
 		"$output" "sort=16 lists=<|||>"
 }
 
-test_reverse_file_lines_reverses_small_and_large_inputs() {
-	input_file="$TEST_TMPDIR/reverse_file_lines_input.txt"
-	printf '%s\n' "tank/src@snap-a" "" "tank/src@snap:b" "tank/src@snap-million" \
-		"tank/src@snap-c" >"$input_file"
-	expected="tank/src@snap-c
-tank/src@snap-million
-tank/src@snap:b
-
-tank/src@snap-a"
-
-	# No limit uses the linear awk reverse; a limit below the line count, or
-	# one that is not a number, takes the bounded numbered-sort fallback.
-	for l_reverse_limit in "" 1 bogus; do
-		output=$(
-			zxfer_reverse_file_lines "$input_file" "$l_reverse_limit"
-		)
-		assertEquals "The lines should come out last first [limit:$l_reverse_limit]." \
-			"$expected" "$output"
-	done
-}
-
-test_reverse_file_lines_preserves_awk_and_fallback_failures() {
-	set +e
-	input_file="$TEST_TMPDIR/reverse_failure_input.txt"
-	failing_awk="$TEST_TMPDIR/reverse_awk_fails"
-	printf '%s\n' "tank/src@snap-a" "tank/src@snap-b" >"$input_file"
-	cat >"$failing_awk" <<'EOF'
-#!/bin/sh
-exit 37
-EOF
-	chmod +x "$failing_awk"
-
-	output=$(
-		(
-			g_cmd_awk=$failing_awk
-			zxfer_reverse_file_lines "$input_file"
-			printf 'awk=%s\n' "$?"
-		)
-		(
-			zxfer_get_temp_file() {
-				return 45
-			}
-			zxfer_reverse_file_lines "$input_file" 1
-			printf 'tempfile=%s\n' "$?"
-		)
-		(
-			grep() { return 44; }
-			zxfer_reverse_file_lines "$input_file" 1
-			printf 'numbering=%s\n' "$?"
-		)
-		(
-			sort() { return 42; }
-			zxfer_reverse_file_lines "$input_file" 1
-			printf 'sort=%s\n' "$?"
-		)
-		(
-			cut() { return 43; }
-			zxfer_reverse_file_lines "$input_file" 1
-			printf 'cut=%s\n' "$?"
-		)
-	)
-
-	assertContains "Reverse awk failures should return the exact underlying status." \
-		"$output" "awk=37"
-	assertContains "The sort fallback should preserve temp-file allocation failures." \
-		"$output" "tempfile=45"
-	assertContains "The sort fallback should fail cleanly when numbering the file fails." \
-		"$output" "numbering=44"
-	assertContains "The fallback should propagate a failed sort." "$output" "sort=42"
-	assertContains "The fallback should propagate a failed cut." "$output" "cut=43"
-	assertNotContains "A failed sort must not publish snapshot records." "$output" "tank/src@"
-}
-
 test_failed_source_discovery_wait_stops_descendants_after_group_leader_exit() {
 	zxfer_init_background_shell_spawn_mode
 	if [ "$g_zxfer_background_shell_spawn_mode" = wrapper ]; then
@@ -266,12 +193,13 @@ test_failed_source_discovery_wait_stops_descendants_after_group_leader_exit() {
 					printf 'status=%s records=<%s>\n' \
 						"$fast_wait_status" "$g_zxfer_cleanup_pid_records"
 				else
+					g_option_R_recursive=""
 					zxfer_write_source_snapshot_list_to_file() {
 						g_source_snapshot_list_pid=$source_pid
 						printf 'source listing failed\n' >"$2"
 					}
 					zxfer_write_destination_snapshot_list_to_files() { :; }
-					zxfer_run_full_snapshot_discovery
+					zxfer_run_snapshot_discovery
 					full_wait_status=$?
 					printf 'status=%s records=<%s> diagnostic=<%s>\n' \
 						"$full_wait_status" "$g_zxfer_cleanup_pid_records" "$g_zxfer_snapshot_discovery_failure_result"
@@ -359,11 +287,12 @@ test_failed_source_discovery_never_signals_a_reaped_producer_pid() {
 					zxfer_wait_for_snapshot_discovery_producer "$VICTIM" "" source
 					;;
 				full)
+					g_option_R_recursive=""
 					zxfer_write_source_snapshot_list_to_file() {
 						g_source_snapshot_list_pid=$VICTIM
 					}
 					zxfer_write_destination_snapshot_list_to_files() { :; }
-					zxfer_run_full_snapshot_discovery
+					zxfer_run_snapshot_discovery
 					;;
 				deststart)
 					g_option_R_recursive=tank/src
@@ -374,10 +303,10 @@ test_failed_source_discovery_never_signals_a_reaped_producer_pid() {
 						g_last_background_pid=$VICTIM
 						return 0
 					}
-					zxfer_start_fast_noop_destination_producer() {
+					zxfer_write_destination_snapshot_list_to_files() {
 						return 7
 					}
-					zxfer_try_fast_recursive_noop_discovery
+					zxfer_run_snapshot_discovery
 					;;
 				esac
 				printf 'returned %s\n' "$?" >>"$LOG"
@@ -744,19 +673,13 @@ test_set_g_recursive_source_list_fails_closed_when_a_dataset_list_cannot_be_deri
 		output=$(
 			(
 				FAIL_STATUS=$l_status
-				FAIL_LIST=$(printf '%s' "$l_filtered" | tr ',' '\n')
 				# if, not case: bash 3.2 misparses case patterns inside $(...).
 				if [ "$l_step" = awk ]; then
 					g_cmd_awk=$fake_awk
-				elif [ "$l_step" = sort ]; then
+				else
 					sort() {
 						[ "$1" != "-u" ] || return "$FAIL_STATUS"
 						command sort "$@"
-					}
-				else
-					zxfer_filter_recursive_dataset_list_with_excludes() {
-						[ "$1" != "$FAIL_LIST" ] || return "$FAIL_STATUS"
-						g_zxfer_recursive_dataset_list_result=$1
 					}
 				fi
 				zxfer_set_g_recursive_source_list "$source_tmp" "$dest_tmp"
@@ -777,8 +700,6 @@ awk|8|tank/src@snap1,tank/src@snap2|tank/src@snap1||Failed to diff source and de
 awk|9|tank/src@snap1|tank/src/child@extra,tank/src@snap1||Failed to diff source and destination snapshots for recursive delta planning.
 awk|10|tank/src@snap1|tank/src@snap1||Failed to derive recursive source dataset inventory.
 sort|7|tank/src@snap1|tank/src@snap1||Failed to derive recursive source dataset inventory.
-filter|2|tank/src@snap1|tank/src/child@extra,tank/src@snap1|tank/src/child|Failed to filter recursive destination dataset delete list against exclude patterns.
-filter|2|tank/src@snap1,tank/src/child@snap2|tank/src@snap1|tank/src,tank/src/child|Failed to filter recursive source dataset inventory against exclude patterns.
 EOF
 }
 
@@ -917,64 +838,41 @@ test_get_zfs_list_reports_destination_inventory_stderr_readback_failures() {
 		"[ -s '$probe_log' ]"
 }
 
-test_get_zfs_list_reports_source_snapshot_record_cache_stage_failures() {
-	set +e
+test_get_zfs_list_publishes_oldest_first_source_cache_directly_without_reversing() {
 	output=$(
 		(
-			l_read_count=0
-			l_temp_count=0
+			rm_calls=0
+			rm() {
+				rm_calls=$((rm_calls + 1))
+				command rm "$@"
+			}
 			zxfer_write_source_snapshot_list_to_file() {
-				printf '%s\n' "tank/src@snapA" >"$1"
+				printf 'tank/src@snap1\t101\ntank/src@snap2\t102\n' >"$1"
+				: >"$2"
+				printf 'tank/src@snap1\t101\ntank/src@snap2\t102\n' >"$3"
+				g_source_snapshot_list_pid=""
 			}
 			zxfer_write_destination_snapshot_list_to_files() {
-				printf '%s\n' "backup/dst@snapA" >"$1"
-				printf '%s\n' "tank/src@snapA" >"$2"
-			}
-			zxfer_set_g_recursive_source_list() {
-				g_recursive_source_list="tank/src"
-				g_recursive_source_dataset_list="tank/src"
+				printf 'backup/dst@snap1\t101\n' >"$1"
+				printf 'tank/src@snap1\t101\n' >"$2"
 			}
 			zxfer_run_destination_zfs_cmd() {
-				if [ "$1" = "list" ] && [ "$2" = "-t" ] && [ "$3" = "filesystem,volume" ] &&
-					[ "$4" = "-Hr" ] && [ "$5" = "-o" ] && [ "$6" = "name" ] &&
-					[ "$7" = "backup/dst" ]; then
-					printf '%s\n' "backup/dst"
-					return 0
-				fi
-				return 1
-			}
-			zxfer_read_runtime_artifact_file() {
-				l_read_count=$((l_read_count + 1))
-				if [ "$l_read_count" -eq 1 ]; then
-					g_zxfer_runtime_artifact_read_result="backup/dst"
-				else
-					return 1
-				fi
+				printf '%s\n' "backup/dst"
 				return 0
-			}
-			zxfer_get_temp_file() {
-				l_temp_count=$((l_temp_count + 1))
-				g_zxfer_runtime_artifact_path_result="$TEST_TMPDIR/get-zfs-source-cache-stage-$l_temp_count.tmp"
-				: >"$g_zxfer_runtime_artifact_path_result"
-				return 0
-			}
-			zxfer_reverse_file_lines() {
-				return 1
-			}
-			zxfer_throw_error() {
-				printf 'msg=%s\n' "$1"
-				exit "${2:-1}"
 			}
 			zxfer_get_zfs_list
+			sorted_empty=1
+			[ ! -s "$g_zxfer_discovery_source_sorted_file" ] || sorted_empty=0
+			mapped_empty=1
+			[ ! -s "$g_zxfer_discovery_dest_mapped_file" ] || mapped_empty=0
+			printf 'rm=%s sorted_empty=%s mapped_empty=%s\n' "$rm_calls" "$sorted_empty" "$mapped_empty"
+			cat "$g_zxfer_source_snapshot_record_cache_file"
 		)
 	)
-	status=$?
-	set -e
-
-	assertEquals "Source snapshot record-cache staging failures should abort snapshot discovery." \
-		1 "$status"
-	assertContains "Source snapshot record-cache staging failures should report the staged source-cache context." \
-		"$output" "msg=Failed to stage source snapshot record cache."
+	assertEquals "Discovery must publish raw oldest-first source records directly without reversing or invoking rm." \
+		"rm=0 sorted_empty=1 mapped_empty=1
+tank/src@snap1	101
+tank/src@snap2	102" "$output"
 }
 
 # Probe zxfer_fast_recursive_noop_options_are_eligible with a clean option
@@ -1036,16 +934,16 @@ test_fast_recursive_noop_discovery_eligibility_gates() {
 	done
 }
 
-test_try_fast_recursive_noop_discovery_preserves_setup_failures() {
+test_run_snapshot_discovery_preserves_fast_proof_setup_failures() {
 	temp_status=$(
 		(
 			g_option_O_origin_host="origin.example"
 			g_option_R_recursive="tank/src"
-			zxfer_create_runtime_artifact_workspace() {
+			zxfer_ensure_runtime_artifact_file() {
 				return 42
 			}
 			set +e
-			zxfer_try_fast_recursive_noop_discovery
+			zxfer_run_snapshot_discovery
 			printf '%s\n' "$?"
 		)
 	)
@@ -1057,7 +955,7 @@ test_try_fast_recursive_noop_discovery_preserves_setup_failures() {
 				return 43
 			}
 			set +e
-			zxfer_try_fast_recursive_noop_discovery
+			zxfer_run_snapshot_discovery
 			printf '%s\n' "$?"
 		)
 	)
@@ -1072,7 +970,7 @@ test_try_fast_recursive_noop_discovery_preserves_setup_failures() {
 				return 44
 			}
 			set +e
-			zxfer_try_fast_recursive_noop_discovery
+			zxfer_run_snapshot_discovery
 			printf '%s\n' "$?"
 		)
 	)
@@ -1089,7 +987,7 @@ test_try_fast_recursive_noop_discovery_preserves_setup_failures() {
 				zxfer_register_cleanup_pid "$g_last_background_pid" "background source snapshot no-op proof helper" || :
 				return 0
 			}
-			zxfer_start_fast_noop_destination_producer() {
+			zxfer_write_destination_snapshot_list_to_files() {
 				return 45
 			}
 			zxfer_abort_direct_child_pid() {
@@ -1097,23 +995,23 @@ test_try_fast_recursive_noop_discovery_preserves_setup_failures() {
 				return 0
 			}
 			set +e
-			zxfer_try_fast_recursive_noop_discovery
+			zxfer_run_snapshot_discovery
 			printf '%s\n' "$?"
 		)
 	)
 
-	assertEquals "Fast no-op proof should preserve temp-file allocation failures." \
+	assertEquals "Fast no-op proof should preserve run-root file allocation failures." \
 		42 "$temp_status"
 	assertEquals "Fast no-op proof should preserve source command render failures." \
 		43 "$build_status"
 	assertEquals "Fast no-op proof should preserve background source launch failures." \
 		44 "$execute_status"
-	assertEquals "Fast no-op proof should preserve destination discovery failures and abort the background source proof." \
+	assertEquals "Fast no-op proof should preserve foreground destination discovery failures and abort the background source proof." \
 		45 "$destination_status"
 }
 
 # A failed stderr readback stops the proof before any source diagnostic.
-test_try_fast_recursive_noop_discovery_reports_source_failures() {
+test_run_snapshot_discovery_reports_fast_proof_source_failures() {
 	stderr_read_status=0
 	stderr_read_output=$(
 		(
@@ -1122,9 +1020,9 @@ test_try_fast_recursive_noop_discovery_reports_source_failures() {
 			zxfer_build_source_snapshot_name_list_cmd() {
 				g_zxfer_shell_command_result="sh -c 'exit 17'"
 			}
-			zxfer_start_fast_noop_destination_producer() {
-				ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED=""
-				zxfer_test_start_fast_noop_destination_fifo_producer "$@"
+			zxfer_write_destination_snapshot_list_to_files() {
+				: >"$1"
+				: >"$2"
 			}
 			# The staged stderr is the first file this proof reads back.
 			zxfer_read_runtime_artifact_file() {
@@ -1134,7 +1032,7 @@ test_try_fast_recursive_noop_discovery_reports_source_failures() {
 				printf 'throw:%s:%s\n' "$1" "${2:-1}"
 				exit "${2:-1}"
 			}
-			zxfer_try_fast_recursive_noop_discovery
+			zxfer_get_zfs_list
 		) 2>&1
 	) || stderr_read_status=$?
 	assertContains "Fast no-op proof should report staged stderr readback failures before surfacing source failure context." \
@@ -1153,122 +1051,53 @@ test_fast_recursive_noop_compares_the_whole_unterminated_source_record() {
 			zxfer_build_source_snapshot_name_list_cmd() {
 				g_zxfer_shell_command_result="printf '%s' 'tank/src@snapA${ZXFER_TAB}123'"
 			}
-			zxfer_start_fast_noop_destination_producer() {
-				ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED="tank/src@snapA${ZXFER_TAB}$destination_guid"
-				zxfer_test_start_fast_noop_destination_fifo_producer "$@"
+			zxfer_write_destination_snapshot_list_to_files() {
+				printf 'backup/dst/src@snapA\t%s\n' "$destination_guid" >"$1"
+				printf 'tank/src@snapA\t%s\n' "$destination_guid" >"$2"
 			}
-			zxfer_try_fast_recursive_noop_discovery
+			# Reaching full discovery proves the fast proof declined.
+			zxfer_write_source_snapshot_list_to_file() {
+				return 77
+			}
+			zxfer_run_snapshot_discovery
 		) || proof_status=$?
 		expected_status=0
-		[ "$destination_guid" = 123 ] || expected_status=1
+		[ "$destination_guid" = 123 ] || expected_status=77
 		assertEquals "The proof accepts only a complete identity match for GUID $destination_guid." \
 			"$expected_status" "$proof_status"
 	done
 }
 
-# The proof's destination producer writes its listing exit status to the status
-# file before normalizing: a malformed status file fails the proof closed, a
-# failed stderr readback keeps its own status, and a failed producer exit keeps
-# its status.
-test_try_fast_recursive_noop_discovery_reports_destination_fifo_status_failures() {
-	malformed_status=0
-	malformed_output=$(
-		(
-			g_option_O_origin_host="origin.example"
-			g_option_R_recursive="tank/src"
-			zxfer_build_source_snapshot_name_list_cmd() {
-				g_zxfer_shell_command_result="printf '%s\n' 'tank/src@snapA'"
-			}
-			zxfer_start_fast_noop_destination_producer() {
-				ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED="tank/src@snapA"
-				ZXFER_TEST_FAST_NOOP_DESTINATION_LIST_STATUS="bad"
-				zxfer_test_start_fast_noop_destination_fifo_producer "$@"
-			}
-			zxfer_throw_error() {
-				printf 'throw:%s:%s\n' "$1" "${2:-1}"
-				exit "${2:-1}"
-			}
-			zxfer_try_fast_recursive_noop_discovery
-		)
-	) || malformed_status=$?
-	assertContains "Fast no-op proof should fail closed on a malformed destination listing status." \
-		"$malformed_output" "throw:Failed to validate destination snapshot status for recursive no-op proof.:1"
-	assertEquals "Fast no-op proof should return failure for a malformed destination listing status." \
-		1 "$malformed_status"
-	destination_stderr_read_status=0
-	destination_stderr_read_output=$(
-		(
-			g_option_O_origin_host="origin.example"
-			g_option_R_recursive="tank/src"
-			zxfer_build_source_snapshot_name_list_cmd() {
-				g_zxfer_shell_command_result="printf '%s\n' 'tank/src@snapA'"
-			}
-			zxfer_start_fast_noop_destination_producer() {
-				ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED="tank/src@snapA"
-				ZXFER_TEST_FAST_NOOP_DESTINATION_LIST_STATUS=17
-				ZXFER_TEST_FAST_NOOP_DESTINATION_STDERR="permission denied"
-				zxfer_test_start_fast_noop_destination_fifo_producer "$@"
-			}
-			# The staged destination stderr is the first file read back.
-			zxfer_read_runtime_artifact_file() {
-				return 70
-			}
-			zxfer_throw_error() {
-				printf 'throw:%s:%s\n' "$1" "${2:-1}"
-				exit "${2:-1}"
-			}
-			zxfer_try_fast_recursive_noop_discovery
-		) 2>&1
-	) || destination_stderr_read_status=$?
-	sort_status=$(
-		(
-			g_option_O_origin_host="origin.example"
-			g_option_R_recursive="tank/src"
-			zxfer_build_source_snapshot_name_list_cmd() {
-				g_zxfer_shell_command_result="printf '%s\n' 'tank/src@snapA'"
-			}
-			zxfer_start_fast_noop_destination_producer() {
-				ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED="tank/src@snapA"
-				ZXFER_TEST_FAST_NOOP_DESTINATION_STREAM_STATUS=23
-				zxfer_test_start_fast_noop_destination_fifo_producer "$@"
-			}
-			zxfer_try_fast_recursive_noop_discovery >/dev/null
-			printf '%s\n' "$?"
-		)
-	)
-	destination_wait_status=$(
-		(
-			g_option_O_origin_host="origin.example"
-			g_option_R_recursive="tank/src"
-			zxfer_build_source_snapshot_name_list_cmd() {
-				g_zxfer_shell_command_result="printf '%s\n' 'tank/src@snapA'"
-			}
-			zxfer_start_fast_noop_destination_producer() {
-				l_fifo=$1
-				l_err_file=$2
-				l_status_file=$3
-				(
-					printf '%s\n' "tank/src@snapA" >"$l_fifo"
-					: >"$l_err_file"
-					printf '%s\n' "0" >"$l_status_file"
-					exit 31
-				) &
-				g_last_background_pid=$!
-				zxfer_register_cleanup_pid "$g_last_background_pid" "test destination snapshot no-op proof helper"
-			}
-			zxfer_try_fast_recursive_noop_discovery >/dev/null
-			printf '%s\n' "$?"
-		)
-	)
+test_write_destination_snapshot_list_to_files_requests_creation_epochs_only_with_d() {
+	raw_file="$TEST_TMPDIR/dest_d_raw.txt"
+	sorted_file="$TEST_TMPDIR/dest_d_sorted.txt"
+	DEST_LIST_LOG="$TEST_TMPDIR/dest_d_list.log"
 
-	assertContains "Fast no-op proof should report destination stderr readback failures before surfacing destination snapshot context." \
-		"$destination_stderr_read_output" "throw:Failed to read staged destination snapshot stderr.:70"
-	assertEquals "Fast no-op proof should preserve destination stderr readback failure status." \
-		70 "$destination_stderr_read_status"
-	assertEquals "Fast no-op proof should preserve destination stream failures." \
-		23 "$sort_status"
-	assertEquals "Fast no-op proof should preserve destination producer wait failures." \
-		31 "$destination_wait_status"
+	: >"$DEST_LIST_LOG"
+	(
+		g_option_d_delete_destination_snapshots=0
+		DEST_LIST_STDOUT="backup/dst/src@snap1${ZXFER_TAB}111"
+		zxfer_test_stub_destination_listing
+		zxfer_write_destination_snapshot_list_to_files "$raw_file" "$sorted_file"
+	)
+	assertEquals "Without -d, destination listing must keep list -Hr -o name,guid." \
+		"list -Hr -o name,guid -t snapshot backup/dst/src" "$(cat "$DEST_LIST_LOG")"
+	assertEquals "Without -d, normalized output keeps name@snap<TAB>guid." \
+		"tank/src@snap1	111" "$(cat "$sorted_file")"
+
+	: >"$DEST_LIST_LOG"
+	(
+		g_option_d_delete_destination_snapshots=1
+		DEST_LIST_STDOUT="backup/dst/src@snap1${ZXFER_TAB}111${ZXFER_TAB}1700000001"
+		zxfer_test_stub_destination_listing
+		zxfer_write_destination_snapshot_list_to_files "$raw_file" "$sorted_file"
+	)
+	assertEquals "With -d, destination listing must request parsable creation epochs (-Hpr -o name,guid,creation)." \
+		"list -Hpr -o name,guid,creation -t snapshot backup/dst/src" "$(cat "$DEST_LIST_LOG")"
+	assertEquals "Raw destination cache must retain the 3rd creation column under -d." \
+		"backup/dst/src@snap1	111	1700000001" "$(cat "$raw_file")"
+	assertEquals "Normalized destination diff file must strip the 3rd creation column for comm/cmp." \
+		"tank/src@snap1	111" "$(cat "$sorted_file")"
 }
 
 test_try_fast_recursive_noop_discovery_reports_compare_failures() {
@@ -1280,9 +1109,9 @@ test_try_fast_recursive_noop_discovery_reports_compare_failures() {
 			zxfer_build_source_snapshot_name_list_cmd() {
 				g_zxfer_shell_command_result="printf '%s\n' 'tank/src@snapA'"
 			}
-			zxfer_start_fast_noop_destination_producer() {
-				ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED="tank/src@snapA"
-				zxfer_test_start_fast_noop_destination_fifo_producer "$@"
+			zxfer_write_destination_snapshot_list_to_files() {
+				printf 'backup/dst/src@snapA\n' >"$1"
+				printf 'tank/src@snapA\n' >"$2"
 			}
 			cmp() {
 				return 2
@@ -1292,7 +1121,7 @@ test_try_fast_recursive_noop_discovery_reports_compare_failures() {
 				exit "${2:-1}"
 			}
 			set +e
-			zxfer_try_fast_recursive_noop_discovery
+			zxfer_get_zfs_list
 		)
 	) || compare_status=$?
 
@@ -1306,11 +1135,8 @@ test_get_zfs_list_throws_on_stage_failures_that_did_not_throw() {
 	set +e
 	output=$(
 		(
-			zxfer_try_fast_recursive_noop_discovery() {
+			zxfer_run_snapshot_discovery() {
 				return 58
-			}
-			zxfer_write_source_snapshot_list_to_file() {
-				printf '%s\n' "unexpected full discovery"
 			}
 			zxfer_throw_error() {
 				printf 'throw:%s:%s\n' "$1" "$2"
@@ -1320,9 +1146,7 @@ test_get_zfs_list_throws_on_stage_failures_that_did_not_throw() {
 		)
 		printf 'fast_status=%s\n' "$?"
 		(
-			zxfer_try_fast_recursive_noop_discovery() {
-				return 1
-			}
+			g_option_R_recursive=""
 			zxfer_write_source_snapshot_list_to_file() {
 				:
 			}
@@ -1341,13 +1165,13 @@ test_get_zfs_list_throws_on_stage_failures_that_did_not_throw() {
 		printf 'full_status=%s\n' "$?"
 	)
 
-	assertNotContains "A fast no-op proof hard failure should not continue into full discovery." \
+	assertNotContains "A discovery failure before wait should not run source wait." \
 		"$output" "unexpected"
-	assertContains "Its callers ignore the status, so discovery should throw a fast proof hard failure." \
+	assertContains "Its callers ignore the status, so discovery should throw a non-zero discovery status." \
 		"$output" "throw:Failed to discover source and destination snapshots.:58"
-	assertContains "The thrown failure should keep the fast proof status." \
+	assertContains "The thrown failure should keep the discovery status." \
 		"$output" "fast_status=58"
-	assertContains "Discovery should throw a full-discovery stage failure that returned without throwing." \
+	assertContains "Discovery should throw a stage failure that returned without throwing." \
 		"$output" "throw:Failed to discover source and destination snapshots.:9"
 	assertContains "The thrown failure should keep the stage status." \
 		"$output" "full_status=9"
@@ -1388,9 +1212,6 @@ test_get_zfs_list_tracks_stage_timings_when_very_verbose() {
 				g_recursive_source_list=""
 				g_recursive_source_dataset_list=""
 			}
-			zxfer_reverse_file_lines() {
-				cat "$1"
-			}
 			g_option_V_very_verbose=1
 			zxfer_run_destination_zfs_cmd() {
 				if [ "$1" = "list" ] && [ "$2" = "-t" ] && [ "$3" = "filesystem,volume" ] &&
@@ -1416,37 +1237,8 @@ test_get_zfs_list_tracks_stage_timings_when_very_verbose() {
 		"$output" "diff_ms=550"
 }
 
-# Status is a completed-producer result, consumed by both raw-list handoff and
-# proof validation. A second parse would make their view of one operation differ.
-test_fast_recursive_noop_reads_destination_status_once() {
-	output=$(
-		(
-			g_option_R_recursive="-R"
-			status_reads=0
-			zxfer_build_source_snapshot_name_list_cmd() {
-				g_zxfer_shell_command_result="printf '%s\n' 'tank/src@snapA'"
-			}
-			zxfer_start_fast_noop_destination_producer() {
-				ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED="tank/src@snapA"
-				zxfer_test_start_fast_noop_destination_fifo_producer "$@"
-			}
-			read() {
-				if [ "$*" = '-r l_fast_noop_owner_list_status' ]; then
-					status_reads=$((status_reads + 1))
-				fi
-				# shellcheck disable=SC2162 # Forward the production read arguments.
-				command read "$@"
-			}
-			zxfer_try_fast_recursive_noop_discovery >/dev/null
-			printf 'status=%s reads=%s\n' "$?" "$status_reads"
-		)
-	)
-	assertEquals "A successful proof consumes one completed status record." \
-		"status=0 reads=1" "$output"
-}
-
 # The operation owner must retain the failure status and diagnostic before it
-# clears staged state. Cleanup deliberately returns a different status here.
+# truncates staged scratch. Truncation deliberately returns a different status.
 test_fast_recursive_noop_owner_reports_failure_after_releasing_scratch() {
 	status=0
 	output=$(
@@ -1455,12 +1247,12 @@ test_fast_recursive_noop_owner_reports_failure_after_releasing_scratch() {
 			zxfer_build_source_snapshot_name_list_cmd() {
 				g_zxfer_shell_command_result="printf '%s\n' 'original source failure' >&2; exit 37"
 			}
-			zxfer_start_fast_noop_destination_producer() {
-				ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED=""
-				zxfer_test_start_fast_noop_destination_fifo_producer "$@"
+			zxfer_write_destination_snapshot_list_to_files() {
+				: >"$1"
+				: >"$2"
 			}
 			release_called=0
-			zxfer_cleanup_runtime_artifact_path_list() {
+			zxfer_truncate_discovery_transient_files() {
 				release_called=1
 				return 91
 			}
@@ -1469,206 +1261,108 @@ test_fast_recursive_noop_owner_reports_failure_after_releasing_scratch() {
 					"$2" "$1" "$release_called"
 				exit "$2"
 			}
-			zxfer_try_fast_recursive_noop_discovery
+			zxfer_get_zfs_list
 		)
 	) || status=$?
-	assertEquals "Cleanup cannot overwrite the original failed producer status." 37 "$status"
-	assertEquals "The diagnostic survives scratch reset and is reported afterwards." \
+	assertEquals "Scratch truncation cannot overwrite the original failed producer status." 37 "$status"
+	assertEquals "The diagnostic survives scratch truncation and is reported afterwards." \
 		"status=37 diagnostic=<Failed to retrieve snapshots from the source: original source failure> released=1" "$output"
 }
 
-# Allocation scratch and result channels may change while the producers run.
-# The owner must still wait with the right timers, release its proof
-# files and retain the successful raw listing when the streams differ.
-test_fast_recursive_noop_owner_keeps_paths_pids_and_timers_across_helper_scratch_mutation() {
-	output=$(
-		(
-			g_option_R_recursive="-R"
-			owner_clock=0
-			owner_timers=""
-			zxfer_profile_start_timer() {
-				owner_clock=$((owner_clock + 1))
-				g_zxfer_profile_clock_ms=$owner_clock
-			}
-			zxfer_profile_stop_timer() {
-				owner_timers=${owner_timers:+$owner_timers,}$1
-				owner_clock=$((owner_clock + 1))
-				g_zxfer_profile_clock_ms=$owner_clock
-				g_zxfer_profile_elapsed_ms=0
-				g_last_background_pid=clobbered
-			}
-			zxfer_build_source_snapshot_name_list_cmd() {
-				owner_proof_paths=$g_zxfer_temp_file_group_result
-				g_zxfer_shell_command_result="printf '%s\n' 'tank/src@snapA'"
-			}
-			zxfer_start_fast_noop_destination_producer() {
-				owner_sorted_path=$1
-				owner_raw_path=$4
-				ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED="tank/src@snapB"
-				ZXFER_TEST_FAST_NOOP_DESTINATION_RAW="tank/dst@snapB"
-				zxfer_test_start_fast_noop_destination_fifo_producer "$@"
-				l_fast_noop_owner_source_file=clobbered
-				l_fast_noop_owner_status_file=clobbered
-				g_zxfer_runtime_artifact_path_result=clobbered
-				g_zxfer_temp_file_group_result=clobbered
-			}
-			status=0
-			zxfer_try_fast_recursive_noop_discovery || status=$?
-			printf 'status=%s timers=%s\n' "$status" "$owner_timers"
-			while IFS= read -r owner_proof_path; do
-				[ "$owner_proof_path" != "$owner_raw_path" ] || continue
-				[ "$owner_proof_path" != "$owner_sorted_path" ] || continue
-				[ ! -e "$owner_proof_path" ] || printf 'unreleased=%s\n' "$owner_proof_path"
-			done <<EOF
-$owner_proof_paths
-EOF
-			if [ "$g_zxfer_snapshot_discovery_destination_listing_file" = "$owner_raw_path" ] &&
-				[ "$(cat "$owner_raw_path")" = "tank/dst@snapB" ]; then
-				printf 'raw retained\n'
-			fi
-			if [ "$g_zxfer_snapshot_discovery_destination_sorted_file" = "$owner_sorted_path" ] &&
-				[ "$(cat "$owner_sorted_path")" = "tank/src@snapB" ]; then
-				printf 'sorted retained\n'
-			fi
-			printf 'producer records=<%s>\n' "$g_zxfer_cleanup_pid_records"
-		)
-	)
-	assertEquals "Fallback retains its raw and pre-sorted listings and releases reaped proof resources despite helper scratch changes." \
-		"status=1 timers=1,1,3
-raw retained
-sorted retained
-producer records=<>" "$output"
-}
-
-test_fast_noop_fallback_reuses_sorted_destination_only_when_unfiltered_and_clean() {
-	# Unfiltered clean fallback reuses .destination without re-normalizing,
-	# sets the destination existence cache, retains .raw as record cache when
-	# work is found, and releases .destination on both success and failure.
+test_single_owner_discovery_reuses_foreground_destination_listing_on_proof_fallback() {
+	# When the fast proof declines, full discovery reuses the foreground
+	# destination raw & mapped files without calling destination listing again,
+	# truncates spent scratch in-shell with zero rm forks, and retains only
+	# published source/destination record caches.
 	reuse_output=$(
 		(
 			g_option_R_recursive="-R"
 			g_option_x_exclude_datasets=""
+			dest_calls=0
+			rm_calls=0
+			rm() {
+				rm_calls=$((rm_calls + 1))
+				command rm "$@"
+			}
 			zxfer_build_source_snapshot_name_list_cmd() {
 				g_zxfer_shell_command_result="printf '%s\n' 'tank/src@snapA${ZXFER_TAB}101' 'tank/src@snapB${ZXFER_TAB}102'"
 			}
-			zxfer_start_fast_noop_destination_producer() {
-				reused_sorted_path=$1
-				reused_raw_path=$4
-				ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED="tank/src@snapA${ZXFER_TAB}101"
-				ZXFER_TEST_FAST_NOOP_DESTINATION_RAW="backup/dst/src@snapA${ZXFER_TAB}101"
-				zxfer_test_start_fast_noop_destination_fifo_producer "$@"
+			zxfer_write_destination_snapshot_list_to_files() {
+				dest_calls=$((dest_calls + 1))
+				reused_raw_path=$1
+				reused_mapped_path=$2
+				printf 'backup/dst/src@snapA\t101\n' >"$1"
+				printf 'tank/src@snapA\t101\n' >"$2"
+				zxfer_set_destination_existence_cache_entry backup/dst/src 1
 			}
-			proof_status=0
-			zxfer_try_fast_recursive_noop_discovery || proof_status=$?
 			zxfer_write_source_snapshot_list_to_file() {
 				printf 'tank/src@snapA\t101\ntank/src@snapB\t102\n' >"$1"
 				: >"$2"
 				printf 'tank/src@snapA\t101\ntank/src@snapB\t102\n' >"$3"
 				g_source_snapshot_list_pid=""
 			}
-			zxfer_normalize_destination_snapshot_list() {
-				printf 'unexpected normalize\n'
-				return 99
-			}
-			zxfer_write_destination_snapshot_list_to_files() {
-				printf 'unexpected dest list\n'
-				return 98
-			}
 			zxfer_run_destination_zfs_cmd() {
 				printf '%s\n' "backup/dst" "backup/dst/src"
 			}
-			full_status=0
-			zxfer_run_full_snapshot_discovery || full_status=$?
-			sorted_exists=0
-			[ ! -e "$reused_sorted_path" ] || sorted_exists=1
+			run_status=0
+			zxfer_run_snapshot_discovery || run_status=$?
+			mapped_nonempty=0
+			[ ! -s "$reused_mapped_path" ] || mapped_nonempty=1
 			raw_retained=0
 			[ "$g_zxfer_destination_snapshot_record_cache_file" != "$reused_raw_path" ] ||
-				[ ! -f "$reused_raw_path" ] || raw_retained=1
+				[ ! -s "$reused_raw_path" ] || raw_retained=1
 			cache_exists=0
 			zxfer_destination_exists backup/dst/src cache && cache_exists=1 || :
-			printf 'proof=%s full=%s list=<%s> cache=%s sorted_exists=%s raw_retained=%s handoff=<%s|%s>\n' \
-				"$proof_status" "$full_status" "$g_recursive_source_list" "$cache_exists" \
-				"$sorted_exists" "$raw_retained" \
-				"$g_zxfer_snapshot_discovery_destination_listing_file" \
-				"$g_zxfer_snapshot_discovery_destination_sorted_file"
+			printf 'status=%s dest_calls=%s rm=%s list=<%s> cache=%s mapped_nonempty=%s raw_retained=%s pids=<%s>\n' \
+				"$run_status" "$dest_calls" "$rm_calls" "$g_recursive_source_list" \
+				"$cache_exists" "$mapped_nonempty" "$raw_retained" "$g_zxfer_cleanup_pid_records"
 		)
 	)
-	assertEquals "Unfiltered clean fallback should skip destination re-normalization and release the reused sorted file." \
-		"proof=1 full=0 list=<tank/src> cache=1 sorted_exists=0 raw_retained=1 handoff=<|>" "$reuse_output"
+	assertEquals "Single-owner fallback must list destination once, reuse its files, truncate transient scratch without rm, and keep caches." \
+		"status=0 dest_calls=1 rm=0 list=<tank/src> cache=1 mapped_nonempty=0 raw_retained=1 pids=<>" "$reuse_output"
 
-	# On full-discovery failure, both handed-off .raw and .destination are removed.
+	# On Phase 2 failure, caches are cleared and reusable scratch files are truncated in-shell.
 	failure_output=$(
 		(
 			g_option_R_recursive="-R"
 			zxfer_build_source_snapshot_name_list_cmd() {
 				g_zxfer_shell_command_result="printf '%s\n' 'tank/src@snapA${ZXFER_TAB}101'"
 			}
-			zxfer_start_fast_noop_destination_producer() {
-				fail_sorted_path=$1
-				fail_raw_path=$4
-				ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED="tank/src@snapB${ZXFER_TAB}102"
-				ZXFER_TEST_FAST_NOOP_DESTINATION_RAW="backup/dst/src@snapB${ZXFER_TAB}102"
-				zxfer_test_start_fast_noop_destination_fifo_producer "$@"
+			zxfer_write_destination_snapshot_list_to_files() {
+				fail_raw_path=$1
+				fail_mapped_path=$2
+				printf 'backup/dst/src@snapB\t102\n' >"$1"
+				printf 'tank/src@snapB\t102\n' >"$2"
 			}
-			zxfer_try_fast_recursive_noop_discovery || :
 			zxfer_write_source_snapshot_list_to_file() { return 53; }
 			fail_status=0
-			zxfer_run_full_snapshot_discovery || fail_status=$?
-			leftover=0
-			[ ! -e "$fail_sorted_path" ] && [ ! -e "$fail_raw_path" ] || leftover=1
-			printf 'status=%s leftover=%s\n' "$fail_status" "$leftover"
+			zxfer_run_snapshot_discovery || fail_status=$?
+			nonempty=0
+			[ ! -s "$fail_mapped_path" ] && [ ! -s "$fail_raw_path" ] || nonempty=1
+			printf 'status=%s nonempty=%s caches=<%s|%s>\n' "$fail_status" "$nonempty" \
+				"$g_zxfer_source_snapshot_record_cache_file" \
+				"$g_zxfer_destination_snapshot_record_cache_file"
 		)
 	)
-	assertEquals "Full-discovery failure must release both handed-off proof files." \
-		"status=53 leftover=0" "$failure_output"
+	assertEquals "Phase 2 failure must clear published caches and truncate reusable scratch files." \
+		"status=53 nonempty=0 caches=<|>" "$failure_output"
 
-	# When -x is set or destination normalization failed, .destination must NOT
-	# be handed off (only .raw may survive).
-	for skip_case in exclude dest_error; do
-		skip_output=$(
-			(
-				g_option_R_recursive="-R"
-				[ "$skip_case" != exclude ] || g_option_x_exclude_datasets="/skip$"
-				zxfer_build_source_snapshot_name_list_cmd() {
-					g_zxfer_shell_command_result="printf '%s\n' 'tank/src@snapA${ZXFER_TAB}101'"
-				}
-				zxfer_start_fast_noop_destination_producer() {
-					skip_sorted_path=$1
-					skip_raw_path=$4
-					ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED="tank/src@snapB${ZXFER_TAB}102"
-					ZXFER_TEST_FAST_NOOP_DESTINATION_RAW="backup/dst/src@snapB${ZXFER_TAB}102"
-					[ "$skip_case" != dest_error ] || ZXFER_TEST_FAST_NOOP_DESTINATION_STREAM_STATUS=19
-					zxfer_test_start_fast_noop_destination_fifo_producer "$@"
-				}
-				proof_status=0
-				zxfer_try_fast_recursive_noop_discovery || proof_status=$?
-				sorted_exists=0
-				[ ! -e "$skip_sorted_path" ] || sorted_exists=1
-				raw_match=0
-				[ "$g_zxfer_snapshot_discovery_destination_listing_file" != "$skip_raw_path" ] || raw_match=1
-				printf 'proof=%s raw=%s sorted_global=<%s> sorted_exists=%s\n' \
-					"$proof_status" "$raw_match" \
-					"$g_zxfer_snapshot_discovery_destination_sorted_file" "$sorted_exists"
-			)
-		)
-		assertEquals "Fast proof [$skip_case] must not hand off .destination." \
-			"proof=1 raw=1 sorted_global=<> sorted_exists=0" "$skip_output"
-	done
-
-	# Reset clears the pre-sorted handoff and delta count result.
-	g_zxfer_snapshot_discovery_destination_sorted_file="/tmp/stale.sorted"
+	# Reset bumps discovery generation and clears transient pass state.
+	prev_gen=${g_zxfer_snapshot_discovery_generation:-0}
+	g_zxfer_destination_listing_root_missing=1
 	g_zxfer_snapshot_delta_counts_result="3 4"
 	zxfer_reset_snapshot_discovery_state
-	assertEquals "Discovery reset should clear pre-sorted handoff and delta counts." \
-		"|" \
-		"$g_zxfer_snapshot_discovery_destination_sorted_file|$g_zxfer_snapshot_delta_counts_result"
+	assertEquals "Discovery reset should bump generation and clear root-missing and delta counts." \
+		"$((prev_gen + 1))|0|" \
+		"$g_zxfer_snapshot_discovery_generation|$g_zxfer_destination_listing_root_missing|$g_zxfer_snapshot_delta_counts_result"
 }
 
 # A destination/setup failure can reach release before source wait. Keep the
-# unreaped producer's files for the immediate failure throw's ordered EXIT trap.
+# unreaped producer's files intact for the immediate failure throw's EXIT trap.
 test_full_discovery_release_preserves_unreaped_producer_files() {
 	for producer_pending in 1 0; do
 		output=$(
+			g_option_R_recursive=""
 			zxfer_write_source_snapshot_list_to_file() {
 				source_file=$1
 				error_file=$2
@@ -1679,23 +1373,24 @@ test_full_discovery_release_preserves_unreaped_producer_files() {
 			}
 			zxfer_write_destination_snapshot_list_to_files() { return 29; }
 			status=0
-			zxfer_run_full_snapshot_discovery || status=$?
-			retained=0
-			[ ! -f "$source_file" ] || retained=1
-			printf 'status=%s retained=%s\n' "$status" "$retained"
+			zxfer_run_snapshot_discovery || status=$?
+			nonempty=0
+			[ ! -s "$source_file" ] || nonempty=1
+			printf 'status=%s nonempty=%s\n' "$status" "$nonempty"
 			[ "$producer_pending" -eq 0 ] || [ -f "$error_file" ] || printf 'error file lost\n'
 		)
-		assertEquals "Only an unreaped producer keeps its stages for trap teardown." \
-			"status=29 retained=$producer_pending" "$output"
+		assertEquals "Only an unreaped producer keeps its staged contents untruncated for trap teardown." \
+			"status=29 nonempty=$producer_pending" "$output"
 	done
 }
 
-# Helper scratch and shared allocator result channels must not become the
-# operation's file registry: stages can overwrite them without losing ownership.
+# Helper scratch and shared allocator result channels must not disturb owned
+# run-root file paths: stages can overwrite scratch without losing truncation.
 test_full_discovery_keeps_owned_paths_across_helper_scratch_mutation() {
 	output=$(
 		(
 			g_option_R_recursive="-R"
+			zxfer_fast_recursive_noop_options_are_eligible() { return 1; }
 			zxfer_write_source_snapshot_list_to_file() {
 				source_seen=$1
 				error_seen=$2
@@ -1703,79 +1398,84 @@ test_full_discovery_keeps_owned_paths_across_helper_scratch_mutation() {
 				printf 'tank/src@snapA\n' >"$1"
 				: >"$2"
 				printf 'tank/src@snapA\n' >"$3"
-				l_full_owner_source_file=clobbered
-				l_full_owner_sorted_file=clobbered
-				g_zxfer_temp_file_group_result=clobbered
+				g_zxfer_runtime_artifact_path_result=clobbered
 			}
 			zxfer_write_destination_snapshot_list_to_files() {
 				destination_seen=$1
 				destination_sorted_seen=$2
-				: >"$1"
-				: >"$2"
+				printf 'backup/dst@snapA\n' >"$1"
+				printf 'tank/src@snapA\n' >"$2"
 				g_zxfer_runtime_artifact_path_result=clobbered
 			}
 			zxfer_set_g_recursive_source_list() {
-				[ "$#" -eq 3 ] && [ "$1" = "$sorted_seen" ] && [ "$2" = "$destination_sorted_seen" ] && [ "$3" = defer ] || return 73
+				[ "$#" -eq 2 ] && [ "$1" = "$sorted_seen" ] && [ "$2" = "$destination_sorted_seen" ] || return 73
 				g_recursive_source_list=""
 				g_recursive_source_dataset_list=""
 			}
-			zxfer_run_full_snapshot_discovery
+			zxfer_run_snapshot_discovery
 			printf 'status=%s\n' "$?"
 			for owned_path in "$source_seen" "$error_seen" "$sorted_seen" \
 				"$destination_seen" "$destination_sorted_seen"; do
-				[ ! -e "$owned_path" ] || printf 'unreleased=%s\n' "$owned_path"
+				[ ! -s "$owned_path" ] || printf 'untruncated=%s\n' "$owned_path"
 			done
 		)
 	)
-	assertEquals "The owner retains and releases its real paths after helpers mutate scratch." \
+	assertEquals "The owner truncates all unretained run-root scratch files after helpers mutate scratch." \
 		"status=0" "$output"
 }
 
-# A failed best-effort release leaves artifacts for the run-root trap, while
-# the owner returns the discovery failure that made release necessary.
+# A failed best-effort truncation leaves artifacts for the run-root trap, while
+# the owner returns the discovery failure that made cleanup necessary.
 test_full_discovery_cleanup_failure_keeps_the_operation_status() {
 	output=$(
+		g_option_R_recursive=""
 		zxfer_write_source_snapshot_list_to_file() { printf 'tank/src@snapA\n' >"$1"; }
 		zxfer_write_destination_snapshot_list_to_files() { return 37; }
-		zxfer_cleanup_runtime_artifact_path_list() { return 43; }
+		zxfer_write_runtime_artifact_file() { return 43; }
 		zxfer_cleanup_snapshot_record_cache_files() { printf 'caches discarded\n'; }
 		status=0
-		zxfer_run_full_snapshot_discovery || status=$?
+		zxfer_run_snapshot_discovery || status=$?
 		printf 'status=%s\n' "$status"
 	)
-	assertEquals "Release failure cannot replace discovery's failure or skip cache disposal." \
+	assertEquals "Truncation failure cannot replace discovery's failure or skip cache disposal." \
 		"caches discarded
 status=37" "$output"
 }
 
-# Published records outlive full discovery even when a producer changes the
-# allocator result; transient files are still released before returning.
+# Published records outlive discovery even when a producer changes the
+# allocator result; transient files are still truncated before returning.
 test_full_discovery_retains_only_published_record_caches() {
 	output=$(
+		g_option_R_recursive=""
 		zxfer_write_source_snapshot_list_to_file() {
-			transient_source=$1
+			retained_source=$1
 			printf 'tank/src@snapA\t101\n' >"$1"
+			printf 'tank/src@snapA\t101\n' >"$3"
 		}
 		zxfer_write_destination_snapshot_list_to_files() {
 			retained_destination=$1
 			printf 'backup/dst@snapA\t101\n' >"$1"
+			printf 'tank/src@snapA\t101\n' >"$2"
 			g_zxfer_runtime_artifact_path_result=clobbered
 		}
 		zxfer_set_g_recursive_source_list() { g_recursive_source_list=""; }
-		zxfer_run_full_snapshot_discovery || exit "$?"
-		[ ! -e "$transient_source" ] || printf 'source stage leaked\n'
+		zxfer_run_snapshot_discovery || exit "$?"
+		[ ! -s "$g_zxfer_discovery_source_sorted_file" ] || printf 'sorted stage leaked\n'
+		[ ! -s "$g_zxfer_discovery_dest_mapped_file" ] || printf 'mapped stage leaked\n'
+		[ "$retained_source" = "$g_zxfer_source_snapshot_record_cache_file" ] || printf 'source cache lost\n'
 		[ "$retained_destination" = "$g_zxfer_destination_snapshot_record_cache_file" ] || printf 'destination cache lost\n'
 		cat "$g_zxfer_source_snapshot_record_cache_file" "$g_zxfer_destination_snapshot_record_cache_file"
 	)
-	assertEquals "Planning retains the validated records, with transient source staging released." \
+	assertEquals "Planning retains the validated source and destination caches while truncating transient stages." \
 		"$(printf 'tank/src@snapA\t101\nbackup/dst@snapA\t101')" "$output"
 }
 
-# Exercise retention through full discovery, using real delta planning,
+# Exercise retention through discovery, using real delta planning,
 # inventory publication and cache staging over canned endpoint records.
 test_full_discovery_retention_follows_dataset_work_and_nonrecursive_mode() {
 	zxfer_test_run_full_discovery_retention_case() {
 		g_option_R_recursive="tank/src"
+		zxfer_fast_recursive_noop_options_are_eligible() { return 1; }
 		case $retention_case in
 		nonrecursive | nonrecursive_transfer) g_option_R_recursive="" ;;
 		delete) g_option_d_delete_destination_snapshots=1 ;;
@@ -1799,7 +1499,7 @@ test_full_discovery_retention_follows_dataset_work_and_nonrecursive_mode() {
 		}
 		zxfer_run_source_zfs_cmd() { printf '%s\n' tank/src; }
 		zxfer_run_destination_zfs_cmd() { printf '%s\n' backup/dst backup/dst/src; }
-		zxfer_run_full_snapshot_discovery || exit "$?"
+		zxfer_run_snapshot_discovery || exit "$?"
 		inventory_present=0
 		[ -z "$g_recursive_dest_list" ] || inventory_present=1
 		records_present=0
@@ -1826,6 +1526,7 @@ test_full_discovery_inventory_failure_never_publishes_record_caches() {
 		output=$(
 			g_option_R_recursive="tank/src"
 			[ "$retention_mode" != nonrecursive ] || g_option_R_recursive=""
+			zxfer_fast_recursive_noop_options_are_eligible() { return 1; }
 			zxfer_write_source_snapshot_list_to_file() {
 				printf 'tank/src@snapA\t101\n' >"$1"
 				printf 'tank/src@snapA\t101\n' >"$3"
@@ -1836,7 +1537,7 @@ test_full_discovery_inventory_failure_never_publishes_record_caches() {
 			}
 			zxfer_collect_destination_dataset_inventory() { return 37; }
 			status=0
-			zxfer_run_full_snapshot_discovery || status=$?
+			zxfer_run_snapshot_discovery || status=$?
 			printf 'status=%s source=<%s> destination=<%s>\n' "$status" \
 				"$g_zxfer_source_snapshot_record_cache_file" "$g_zxfer_destination_snapshot_record_cache_file"
 		)
@@ -1871,25 +1572,6 @@ tank/srcmore" "$g_recursive_destination_extra_dataset_list"
 	# 1 counts row + 3 missing + 2 extra + 3 inventory = 9 deduplicated rows.
 	assertEquals "Only one row per unique dataset in each role plus the counts header is staged for the sort." \
 		9 "$(grep -c '^' "$rows_file")"
-}
-
-test_recursive_dataset_list_filter_keeps_existing_exclusion_semantics() {
-	# pattern|list|filtered list|status; lists are comma-separated. grep's
-	# no-match status 1 empties the list, while its hard failure (2, an
-	# invalid BRE) fails closed with no list.
-	while IFS='|' read -r l_pattern l_list l_expected l_status; do
-		g_option_x_exclude_datasets=$l_pattern
-		zxfer_filter_recursive_dataset_list_with_excludes \
-			"$(printf '%s' "$l_list" | tr ',' '\n')" 2>/dev/null
-		assertEquals "The filter status [pattern:$l_pattern]." "$l_status" "$?"
-		assertEquals "The filtered list [pattern:$l_pattern]." \
-			"$(printf '%s' "$l_expected" | tr ',' '\n')" "$g_zxfer_recursive_dataset_list_result"
-	done <<'EOF'
-|tank/src,tank/src/child|tank/src,tank/src/child|0
-/exclude$|tank/src,tank/src/exclude,tank/src/child,tank/src/child/exclude|tank/src,tank/src/child|0
-^tank/src|tank/src||0
-\(|tank/src||2
-EOF
 }
 
 test_collect_snapshot_delta_lists_skips_empty_work_and_omits_unneeded_inventory() {
@@ -1930,14 +1612,25 @@ test_recursive_delta_workspace_allocates_filter_files_only_for_exclusions() {
 	source_tmp="$TEST_TMPDIR/sorted_source.txt"
 	printf '%s\n' "tank/src@snap1" >"$source_tmp"
 
-	for g_option_x_exclude_datasets in '' 'excluded$'; do
-		before_files=${g_zxfer_profile_runtime_artifact_files_created:-0}
-		zxfer_set_g_recursive_source_list "$source_tmp" "$source_tmp"
-		expected_files=4
-		[ -z "$g_option_x_exclude_datasets" ] || expected_files=6
-		assertEquals "Delta workspace allocation with exclude [$g_option_x_exclude_datasets]." \
-			"$expected_files" "$((g_zxfer_profile_runtime_artifact_files_created - before_files))"
-	done
+	# First pass without -x allocates only the 4 delta files; enabling -x adds
+	# only the 2 filter files while reusing the 4 delta files; a third pass
+	# reuses all 6 with zero new allocations.
+	g_option_x_exclude_datasets=""
+	before_files=${g_zxfer_profile_runtime_artifact_files_created:-0}
+	zxfer_set_g_recursive_source_list "$source_tmp" "$source_tmp"
+	assertEquals "Delta allocation without -x allocates 4 files." \
+		4 "$((g_zxfer_profile_runtime_artifact_files_created - before_files))"
+
+	g_option_x_exclude_datasets='excluded$'
+	before_files=${g_zxfer_profile_runtime_artifact_files_created:-0}
+	zxfer_set_g_recursive_source_list "$source_tmp" "$source_tmp"
+	assertEquals "Enabling -x allocates only the 2 filter files while reusing delta files." \
+		2 "$((g_zxfer_profile_runtime_artifact_files_created - before_files))"
+
+	before_files=${g_zxfer_profile_runtime_artifact_files_created:-0}
+	zxfer_set_g_recursive_source_list "$source_tmp" "$source_tmp"
+	assertEquals "Repeat delta pass reuses all 6 run-root files." \
+		0 "$((g_zxfer_profile_runtime_artifact_files_created - before_files))"
 }
 
 test_set_g_recursive_source_list_reports_destination_snapshot_exclude_filter_failures() {
@@ -2001,28 +1694,25 @@ test_set_g_recursive_source_list_reports_snapshot_compare_failures() {
 		"$output" "Failed to diff source and destination snapshots for recursive delta planning."
 }
 
-# Every staging file discovery allocates is checked: a failed allocation stops
-# discovery with its own status wherever it happens. zxfer_get_temp_file
-# throws on its own failures, so only a stub reaches these ladders.
+# Every run-root scratch file discovery allocates is checked: a failed
+# allocation stops discovery with its own status wherever it happens.
 test_get_zfs_list_keeps_the_status_of_each_failed_temp_file_allocation() {
-	# call:status for all five workspace files, six delta files with -x, and
-	# the source record cache. No failed sibling can be ignored.
+	# call:status for the 5 discovery files, 6 delta/filter files with -x, and
+	# the destination inventory stderr file.
 	for l_temp_case in 1:9 2:11 3:12 4:13 5:23 6:24 7:25 8:26 9:27 10:28 11:29 12:38; do
 		(
 			g_option_x_exclude_datasets='excluded$'
 			FAIL_AT=${l_temp_case%:*}
 			FAIL_STATUS=${l_temp_case#*:}
 			temp_calls=0
-			# shellcheck disable=SC2120 # Workspaces call this fault stub with names.
-			zxfer_get_temp_file() {
+			zxfer_ensure_runtime_artifact_file() {
 				temp_calls=$((temp_calls + 1))
 				[ "$temp_calls" -ne "$FAIL_AT" ] || return "$FAIL_STATUS"
-				# Stage cleanup removes only paths under the run root.
-				if [ -n "${2:-}" ]; then
-					g_zxfer_runtime_artifact_path_result="$g_zxfer_run_tmp_root/$1.$2"
-				else
-					g_zxfer_runtime_artifact_path_result="$g_zxfer_run_tmp_root/${1:-get_zfs_temp}.$temp_calls"
+				if [ -n "${1:-}" ]; then
+					g_zxfer_runtime_artifact_path_result=$1
+					return 0
 				fi
+				g_zxfer_runtime_artifact_path_result="$g_zxfer_run_tmp_root/${2:-get_zfs_temp}.$temp_calls"
 				: >"$g_zxfer_runtime_artifact_path_result"
 			}
 			zxfer_write_source_snapshot_list_to_file() {
@@ -2366,8 +2056,8 @@ test_source_listing_launchers_retain_commands_across_producer_rendering() {
 			}
 			if [ "$listing_mode" = fast ]; then
 				g_option_R_recursive=tank/src
-				zxfer_start_fast_noop_destination_producer() { return 1; }
-				zxfer_try_fast_recursive_noop_discovery || :
+				zxfer_write_destination_snapshot_list_to_files() { return 1; }
+				zxfer_run_snapshot_discovery || :
 			else
 				zxfer_write_source_snapshot_list_to_file out err sorted
 			fi
@@ -2394,8 +2084,8 @@ test_source_listing_launchers_account_parallel_by_listing_mode() {
 					}
 					if [ "$listing_mode" = fast ]; then
 						g_option_R_recursive=tank/src
-						zxfer_start_fast_noop_destination_producer() { return 1; }
-						zxfer_try_fast_recursive_noop_discovery || :
+						zxfer_write_destination_snapshot_list_to_files() { return 1; }
+						zxfer_run_snapshot_discovery || :
 					else
 						zxfer_write_source_snapshot_list_to_file out err sorted
 					fi >/dev/null
@@ -2459,10 +2149,10 @@ test_write_source_snapshot_list_to_file_keeps_the_status_of_a_failed_launch() {
 		)
 		(
 			temp_calls=0
-			zxfer_get_temp_file() {
+			zxfer_ensure_runtime_artifact_file() {
 				temp_calls=$((temp_calls + 1))
 				[ "$temp_calls" -eq 1 ] || return 33
-				g_zxfer_runtime_artifact_path_result="$TEST_TMPDIR/source_launch_failure.sorted"
+				g_zxfer_runtime_artifact_path_result="$g_zxfer_run_tmp_root/${2:-status}.$temp_calls"
 				: >"$g_zxfer_runtime_artifact_path_result"
 			}
 			zxfer_build_source_snapshot_list_cmd() {
@@ -2479,14 +2169,14 @@ status file=33 calls=2" "$output"
 }
 
 # A producer that cannot allocate its status files never starts and keeps
-# the allocation's status: the full listing's group, and the proof listing's
-# listing and optional exclusion-filter status files.
+# the allocation's status: the full listing's status files, and the proof
+# listing's listing and optional exclusion-filter status files.
 test_source_snapshot_producers_keep_the_status_of_a_failed_setup() {
 	sorted_file="$TEST_TMPDIR/producer_setup.sorted"
 
 	output=$(
 		(
-			zxfer_get_temp_file() {
+			zxfer_ensure_runtime_artifact_file() {
 				return 14
 			}
 			zxfer_start_source_snapshot_producer full "printf x" \
@@ -2498,10 +2188,10 @@ test_source_snapshot_producers_keep_the_status_of_a_failed_setup() {
 				FAIL_AT=${l_setup_case%:*}
 				FAIL_STATUS=${l_setup_case#*:}
 				temp_calls=0
-				zxfer_get_temp_file() {
+				zxfer_ensure_runtime_artifact_file() {
 					temp_calls=$((temp_calls + 1))
 					[ "$temp_calls" -ne "$FAIL_AT" ] || return "$FAIL_STATUS"
-					g_zxfer_runtime_artifact_path_result="$TEST_TMPDIR/producer_setup.$temp_calls"
+					g_zxfer_runtime_artifact_path_result="$g_zxfer_run_tmp_root/${2:-producer_setup}.$temp_calls"
 					: >"$g_zxfer_runtime_artifact_path_result"
 				}
 				g_option_x_exclude_datasets=skip
@@ -2702,7 +2392,7 @@ test_source_snapshot_producers_stop_an_unregistered_producer_and_its_descendants
 zxfer_test_stub_destination_listing() {
 	zxfer_run_destination_zfs_cmd() {
 		printf '%s\n' "$*" >>"$DEST_LIST_LOG"
-		if [ "$2" = "-Hr" ]; then
+		if [ "$2" = "-Hr" ] || [ "$2" = "-Hpr" ]; then
 			[ -z "${DEST_LIST_STDOUT:-}" ] || printf '%s\n' "$DEST_LIST_STDOUT"
 			[ -z "${DEST_LIST_STDERR:-}" ] || printf '%s\n' "$DEST_LIST_STDERR" >&2
 			return "${DEST_LIST_STATUS:-0}"
@@ -2734,45 +2424,6 @@ test_write_destination_snapshot_list_to_files_reports_empty_stage_failures_when_
 		42 "$ZXFER_TEST_CAPTURE_STATUS"
 	assertContains "Missing destination staging failures should preserve the empty-list staging context." \
 		"$ZXFER_TEST_CAPTURE_OUTPUT" "Failed to stage empty destination snapshot list."
-}
-
-# A destination proof producer whose cleanup registration fails is stopped
-# with explicit pid scope (never stale pgid/wrapper scope from the source
-# producer) via TERM -> KILL escalation and forgotten, failing closed.
-test_start_destination_snapshot_name_sorted_fifo_producer_stops_an_unregistered_producer() {
-	registration_output=$(
-		(
-			zxfer_get_temp_file >/dev/null || exit 1
-			test_output=$g_zxfer_runtime_artifact_path_result
-			g_zxfer_cleanup_pid_abort_grace_seconds=0
-			# Simulate stale scope left by the preceding source producer.
-			g_zxfer_background_shell_scope=pgid
-			zxfer_run_destination_zfs_cmd() {
-				printf '%s\n' "backup/dst/src@snapA"
-			}
-			zxfer_register_cleanup_pid() {
-				printf 'reg_scope=%s\n' "$3"
-				return 1
-			}
-			zxfer_signal_background_producer() {
-				printf 'sig=%s:%s\n' "$2" "$4"
-				[ "$2" = TERM ] || kill "$1" 2>/dev/null || :
-				return 0
-			}
-			zxfer_start_fast_noop_destination_producer \
-				"$test_output" \
-				"$TEST_TMPDIR/dest_fifo_registration.err" \
-				"$TEST_TMPDIR/dest_fifo_registration.status" \
-				"$TEST_TMPDIR/dest_fifo_registration.raw"
-			printf 'status=%s pid=<%s>\n' "$?" "$g_last_background_pid"
-		)
-	)
-
-	assertEquals "Destination proof producer must pass explicit pid scope, escalate TERM -> KILL, and clear g_last_background_pid." \
-		"reg_scope=pid
-sig=TERM:pid
-sig=KILL:pid
-status=1 pid=<>" "$registration_output"
 }
 
 test_signal_background_producer_covers_invalid_and_registered_first_paths() {
@@ -2875,9 +2526,10 @@ normalize|backup/dst|tank/src||backup/dst/child@snap2,backup/dst@snap1|tank/src/
 normalize|tank/dst|tank/dst||tank/dst@snapB,tank/dst@snapA|tank/dst@snapA,tank/dst@snapB
 normalize|backup/dst|tank/src||backup/dst/backup/dst/child@snap2=222,backup/dst@snap1=111|tank/src/backup/dst/child@snap2=222,tank/src@snap1=111
 normalize|backup/dst|tank/src||backup/dst-old@snap1,backup/dst@snap1|backup/dst-old@snap1,tank/src@snap1
+normalize|backup/dst|tank/src||backup/dst@snap1=111=1700000001,backup/dst/child@snap2=222=1700000002|tank/src/child@snap2=222,tank/src@snap1=111
 stream|backup/dst/src|tank/src|/replica$|backup/dst/src@snapA,backup/dst/src/replica@snapB|tank/src@snapA
 stream|backup/dst|tank/src||backup/dst@snapA|tank/src@snapA
-stream|backup/dst|tank/src|/replica$|backup/dst@snapA,backup/dst/replica@snapB|tank/src@snapA
+stream|backup/dst|tank/src|/replica$|backup/dst@snapA=111=1700000001,backup/dst/replica@snapB=222=1700000002|tank/src@snapA=111
 EOF
 }
 
@@ -3193,65 +2845,69 @@ EOF
 		"$(cat "$stderr_file")" "Running remote command [target: target.example]:"
 }
 
-# Regression (R2-P4 + R2-P6): full discovery batches discovery-delta cleanup
-# into its single end-of-discovery cleanup call (while standalone callers still
-# clean up immediately), and skips the destination timer when reusing .destination.
-test_full_discovery_batches_delta_cleanup_and_skips_reused_destination_timer() {
-	source_tmp="$TEST_TMPDIR/batched_cleanup_source.txt"
-	dest_tmp="$TEST_TMPDIR/batched_cleanup_dest.txt"
-	printf 'tank/src@s1\t1\n' >"$source_tmp"
-	printf 'tank/src@s1\t1\n' >"$dest_tmp"
-
-	standalone_cleanups=$(
-		clean_calls=0
-		zxfer_cleanup_runtime_artifact_path_list() {
-			clean_calls=$((clean_calls + 1))
-			rm -f "$@" 2>/dev/null || :
-		}
-		zxfer_set_g_recursive_source_list "$source_tmp" "$dest_tmp"
-		printf '%s\n' "$clean_calls"
-	)
-	assertEquals "Standalone zxfer_set_g_recursive_source_list must clean up its delta files immediately." \
-		1 "$standalone_cleanups"
-
-	batched_output=$(
+# Single-owner discovery reuses durable run-root files across passes with zero
+# rm forks and truncates transient files in-shell while retaining published caches.
+test_discovery_reuses_run_root_files_with_zero_rm_forks_and_truncates_in_shell() {
+	output=$(
 		(
 			g_option_R_recursive="-R"
 			g_option_V_very_verbose=1
-			g_option_x_exclude_datasets=""
-			reused_raw="$g_zxfer_run_tmp_root/reused.raw"
-			reused_sorted="$g_zxfer_run_tmp_root/reused.sorted"
-			printf 'backup/dst/src@s1\t1\n' >"$reused_raw"
-			printf 'tank/src@s1\t1\n' >"$reused_sorted"
-			g_zxfer_snapshot_discovery_destination_listing_file=$reused_raw
-			g_zxfer_snapshot_discovery_destination_sorted_file=$reused_sorted
-			clean_calls=0
-			start_calls=0
-			zxfer_profile_start_timer() {
-				start_calls=$((start_calls + 1))
-				g_zxfer_profile_clock_ms=$((start_calls * 1000))
+			rm_calls=0
+			dest_calls=0
+			rm() {
+				rm_calls=$((rm_calls + 1))
+				command rm "$@"
 			}
-			zxfer_profile_stop_timer() {
-				g_zxfer_profile_clock_ms=$((g_zxfer_profile_clock_ms + 100))
-				g_zxfer_profile_elapsed_ms=100
-			}
-			zxfer_cleanup_runtime_artifact_path_list() {
-				clean_calls=$((clean_calls + 1))
-				command rm -f "$reused_raw" "$reused_sorted" 2>/dev/null || :
+			zxfer_build_source_snapshot_name_list_cmd() {
+				g_zxfer_shell_command_result="printf 'tank/src@s1\t1\ntank/src@s2\t2\n'"
 			}
 			zxfer_write_source_snapshot_list_to_file() {
-				printf 'tank/src@s1\t1\n' >"$1"
+				printf 'tank/src@s1\t1\ntank/src@s2\t2\n' >"$1"
 				: >"$2"
-				printf 'tank/src@s1\t1\n' >"$3"
+				printf 'tank/src@s1\t1\ntank/src@s2\t2\n' >"$3"
 				g_source_snapshot_list_pid=""
 			}
-			zxfer_run_full_snapshot_discovery >/dev/null
-			printf 'clean_calls=%s start_calls=%s dest_ms=%s\n' \
-				"$clean_calls" "$start_calls" "$g_zxfer_profile_destination_snapshot_listing_ms"
+			zxfer_write_destination_snapshot_list_to_files() {
+				dest_calls=$((dest_calls + 1))
+				printf 'backup/dst/src@s1\t1\n' >"$1"
+				printf 'tank/src@s1\t1\n' >"$2"
+			}
+			zxfer_run_destination_zfs_cmd() {
+				printf '%s\n' "backup/dst" "backup/dst/src"
+			}
+
+			zxfer_get_zfs_list >/dev/null 2>&1
+			gen1=$g_zxfer_snapshot_discovery_generation
+			files_after_pass1=$g_zxfer_profile_runtime_artifact_files_created
+			src_path1=$g_zxfer_discovery_source_file
+			dst_path1=$g_zxfer_discovery_dest_raw_file
+
+			zxfer_get_zfs_list >/dev/null 2>&1
+			gen2=$g_zxfer_snapshot_discovery_generation
+			files_after_pass2=$g_zxfer_profile_runtime_artifact_files_created
+			same_paths=0
+			[ "$src_path1" != "$g_zxfer_discovery_source_file" ] ||
+				[ "$dst_path1" != "$g_zxfer_discovery_dest_raw_file" ] || same_paths=1
+			transient_nonempty=0
+			for l_tfile in "$g_zxfer_discovery_source_sorted_file" \
+				"$g_zxfer_discovery_dest_mapped_file" \
+				"$g_zxfer_discovery_delta_file" \
+				"$g_zxfer_discovery_delta_missing_file" \
+				"$g_zxfer_discovery_delta_extra_file" \
+				"$g_zxfer_discovery_delta_rows_file"; do
+				[ ! -s "$l_tfile" ] || transient_nonempty=1
+			done
+			caches_nonempty=0
+			[ ! -s "$g_zxfer_source_snapshot_record_cache_file" ] ||
+				[ ! -s "$g_zxfer_destination_snapshot_record_cache_file" ] || caches_nonempty=1
+			printf 'rm=%s dest=%s gens=%s,%s new_pass2=%s same=%s trans=%s caches=%s\n' \
+				"$rm_calls" "$dest_calls" "$gen1" "$gen2" \
+				"$((files_after_pass2 - files_after_pass1))" "$same_paths" \
+				"$transient_nonempty" "$caches_nonempty"
 		)
 	)
-	assertEquals "Full discovery must batch discovery-delta cleanup into 1 call and skip the destination timer on reused sorted input." \
-		"clean_calls=1 start_calls=1 dest_ms=0" "$batched_output"
+	assertEquals "Multi-pass discovery must reuse run-root scratch files with zero rm forks and truncate only transients." \
+		"rm=0 dest=2 gens=1,2 new_pass2=0 same=1 trans=0 caches=1" "$output"
 }
 
 test_stop_background_producer_ignores_empty_or_non_uint_pids() {

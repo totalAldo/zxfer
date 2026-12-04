@@ -34,7 +34,6 @@ zxfer_reset_runtime_artifact_state() {
 	g_zxfer_run_tmp_counter=0
 	g_zxfer_runtime_artifact_path_result=""
 	g_zxfer_runtime_artifact_read_result=""
-	g_zxfer_temp_file_group_result=""
 	return "$l_cleanup_status"
 }
 

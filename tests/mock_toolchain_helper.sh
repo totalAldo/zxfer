@@ -771,20 +771,26 @@ zxfer_mockbin_ssh_log_rows() {
 	' "$2"
 }
 
-# Purpose: Emit name<TAB>guid snapshot records for the fixture tree with
-# deterministic 19-digit guids derived from dataset and snapshot indexes.
+# Purpose: Emit name<TAB>guid[<TAB>creation] snapshot records for the fixture
+# tree with deterministic 19-digit guids derived from dataset and snapshot
+# indexes.
 # Usage: Internal generator shared by the fixture-state writer. Arguments:
-# <root-dataset> <dataset-count> <snap-count> <order> where order
-# "creation" interleaves snapshot-major (mimics `zfs list -s creation -r`)
-# and "dataset" groups dataset-major (mimics plain `zfs list -r`).
+# <root-dataset> <dataset-count> <snap-count> <order> [include-creation]
+# where order "creation" interleaves snapshot-major (mimics
+# `zfs list -s creation -r`), "dataset" groups dataset-major (mimics plain
+# `zfs list -r`), and include-creation=1 appends deterministic epoch creation
+# timestamps (1700000000 + snapshot index) for `zfs list -Hpr -o
+# name,guid,creation`.
 zxfer_mockbin_emit_snapshot_records() {
 	l_mockbin_emit_root=$1
 	l_mockbin_emit_datasets=$2
 	l_mockbin_emit_snaps=$3
 	l_mockbin_emit_order=$4
+	l_mockbin_emit_creation=${5:-0}
 
 	awk -v root="$l_mockbin_emit_root" -v n="$l_mockbin_emit_datasets" \
-		-v s="$l_mockbin_emit_snaps" -v order="$l_mockbin_emit_order" '
+		-v s="$l_mockbin_emit_snaps" -v order="$l_mockbin_emit_order" \
+		-v with_creation="$l_mockbin_emit_creation" '
 		function dataset_name(d) {
 			return (d == 0) ? root : root "/child" d
 		}
@@ -793,15 +799,21 @@ zxfer_mockbin_emit_snapshot_records() {
 		function guid(d, i) {
 			return sprintf("1%04d%05d%09d", d, i, 7)
 		}
+		function emit_row(d, i) {
+			if (with_creation == 1)
+				printf "%s@snap%d\t%s\t%d\n", dataset_name(d), i, guid(d, i), 1700000000 + i
+			else
+				printf "%s@snap%d\t%s\n", dataset_name(d), i, guid(d, i)
+		}
 		BEGIN {
 			if (order == "creation") {
 				for (i = 1; i <= s; i++)
 					for (d = 0; d <= n; d++)
-						printf "%s@snap%d\t%s\n", dataset_name(d), i, guid(d, i)
+						emit_row(d, i)
 			} else {
 				for (d = 0; d <= n; d++)
 					for (i = 1; i <= s; i++)
-						printf "%s@snap%d\t%s\n", dataset_name(d), i, guid(d, i)
+						emit_row(d, i)
 			}
 		}
 	'
@@ -830,6 +842,9 @@ zxfer_mockbin_write_fixture_state_dir() {
 	zxfer_mockbin_emit_snapshot_records "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
 		"$l_mockbin_state_datasets" "$l_mockbin_state_dst_snaps" dataset \
 		>"$l_mockbin_state_dir/dst_snapshots.list" || return 1
+	zxfer_mockbin_emit_snapshot_records "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
+		"$l_mockbin_state_datasets" "$l_mockbin_state_dst_snaps" dataset 1 \
+		>"$l_mockbin_state_dir/dst_snapshots_creation.list" || return 1
 	{
 		printf '%s\n' "$ZXFER_MOCKBIN_SOURCE_ROOT"
 		l_mockbin_state_index=1
@@ -887,6 +902,9 @@ zxfer_mockbin_write_fixture_state_dir() {
 		printf '%s\t%s\t%s\n' \
 			"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
 			dst_snapshots.list 0
+		printf '%s\t%s\t%s\n' \
+			"list -Hpr -o name,guid,creation -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
+			dst_snapshots_creation.list 0
 		printf '%s\t%s\t%s\n' \
 			"list -t filesystem,volume -Hr -o name $ZXFER_MOCKBIN_DEST_ROOT" \
 			dst_datasets.list 0

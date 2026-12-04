@@ -1,5 +1,5 @@
 ### prelude-with-symlink-guard
-'set' '--' '/secure/bin:/usr/bin' 'target.example doas' '/var/db/zxfer/tank/src/backup.meta' 'metadata' '98' 'id' 'ls' 'awk';
+'set' '--' '/secure/bin:/usr/bin' 'target.example doas' '/var/db/zxfer/tank/src/backup.meta' 'metadata' '98' 'id' 'ls';
 PATH=$1;
 export PATH;
 l_required_host=$2;
@@ -18,48 +18,84 @@ zxfer_require_remote_backup_tool() {
 for l_required_tool in "$@"; do
   zxfer_require_remote_backup_tool "$l_required_tool";
 done;
-
-l_scan_rest=$l_scan_path;
-l_scan_candidate='';
-case "$l_scan_rest" in
-/*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
-esac;
-while [ -n "$l_scan_rest" ]; do
-  l_scan_component=${l_scan_rest%%/*};
+zxfer_remote_is_uint() {
+  [ -n "$1" ] || return 1;
+  l_uint_rest=$1;
+  while [ -n "$l_uint_rest" ]; do
+    case "$l_uint_rest" in
+    [0123456789]*) l_uint_rest=${l_uint_rest#?} ;;
+    *) return 1 ;;
+    esac;
+  done;
+};
+zxfer_read_remote_ls_meta() {
+  l_ls_perms=''; l_ls_uid='';
+  case "$1" in -*) set -- "./$1" ;; esac;
+  l_ls_line=$(ls -ldn "$1" 2>/dev/null) || return 1;
+  l_ls_pair=$(printf '%s\n' "$l_ls_line" | { unset IFS; read -r l_ls_p l_ls_l l_ls_u l_ls_r && printf '%s %s\n' "$l_ls_p" "$l_ls_u"; }) || return 1;
+  l_ls_perms=${l_ls_pair%% *}; l_ls_uid=${l_ls_pair#* };
+  zxfer_remote_is_uint "$l_ls_uid" || return 1;
+  case "$l_ls_perms" in ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT] | ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT]?) ;; *) return 1 ;; esac;
+};
+zxfer_scan_remote_backup_path() {
+  l_scan_target=$1;
+  l_scan_rest=$l_scan_target;
+  l_scan_candidate='';
   case "$l_scan_rest" in
-  */*) l_scan_rest=${l_scan_rest#*/} ;;
-  *) l_scan_rest='' ;;
+  /*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
   esac;
-  [ -n "$l_scan_component" ] || continue;
-  case "$l_scan_candidate" in
-  '') l_scan_candidate=$l_scan_component ;;
-  /) l_scan_candidate=/$l_scan_component ;;
-  *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
-  esac;
-  [ -L "$l_scan_candidate" ] || continue;
-  case "$l_scan_candidate" in
-  /*/*) ;;
-  /*) continue ;;
-  esac;
-  case "$l_scan_kind:$l_scan_candidate" in
-  directory:"$l_scan_path")
-    echo 'Refusing to use symlinked zxfer backup directory.' >&2;
-    ;;
-  metadata:"$l_scan_path")
-    printf '%s\n' "Refusing to use backup metadata $l_scan_path because it is a symlink." >&2;
-    ;;
-  *)
-    if [ "$l_scan_kind" = directory ]; then
-      printf '%s\n' "Refusing to use backup directory $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
-    else
-      printf '%s\n' "Refusing to use backup metadata $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
+  while [ -n "$l_scan_rest" ]; do
+    l_scan_component=${l_scan_rest%%/*};
+    case "$l_scan_rest" in
+    */*) l_scan_rest=${l_scan_rest#*/} ;;
+    *) l_scan_rest='' ;;
+    esac;
+    [ -n "$l_scan_component" ] || continue;
+    case "$l_scan_candidate" in
+    '') l_scan_candidate=$l_scan_component ;;
+    /) l_scan_candidate=/$l_scan_component ;;
+    *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
+    esac;
+    [ -L "$l_scan_candidate" ] || continue;
+    l_scan_trim=$l_scan_rest;
+    while [ "${l_scan_trim#/}" != "$l_scan_trim" ]; do
+      l_scan_trim=${l_scan_trim#/};
+    done;
+    if [ -n "$l_scan_trim" ]; then
+      case "$l_scan_candidate" in
+      /*/* | /) ;;
+      /*)
+        if zxfer_read_remote_ls_meta "$l_scan_candidate" && [ "$l_ls_uid" = 0 ] && zxfer_read_remote_ls_meta / && [ "$l_ls_uid" = 0 ]; then
+          case "$l_ls_perms" in
+          ?????????[tT]*) continue ;;
+          ?????w* | ????????w*) ;;
+          *) continue ;;
+          esac;
+        fi;
+        ;;
+      esac;
     fi;
-    ;;
-  esac;
-  exit "$l_scan_status";
-done;
+    case "$l_scan_kind:$l_scan_candidate" in
+    directory:"$l_scan_target")
+      printf '%s\n' 'Refusing to use symlinked zxfer backup directory.' >&2;
+      ;;
+    metadata:"$l_scan_target")
+      printf '%s\n' "Refusing to use backup metadata $l_scan_target because it is a symlink." >&2;
+      ;;
+    *)
+      if [ "$l_scan_kind" = directory ]; then
+        printf '%s\n' "Refusing to use backup directory $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+      else
+        printf '%s\n' "Refusing to use backup metadata $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+      fi;
+      ;;
+    esac;
+    exit "$l_scan_status";
+  done;
+};
+[ -z "$l_scan_path" ] || zxfer_scan_remote_backup_path "$l_scan_path";
 ### directory-prepare
-'set' '--' '/secure/bin:/usr/bin' 'target.example doas' '/var/db/zxfer/tank/src' 'directory' '92' 'mkdir' 'chmod' 'id' 'ls' 'awk';
+'set' '--' '/secure/bin:/usr/bin' 'target.example doas' '' 'directory' '92' 'mkdir' 'chmod' 'id' 'ls';
 PATH=$1;
 export PATH;
 l_required_host=$2;
@@ -78,77 +114,100 @@ zxfer_require_remote_backup_tool() {
 for l_required_tool in "$@"; do
   zxfer_require_remote_backup_tool "$l_required_tool";
 done;
-
-l_scan_rest=$l_scan_path;
-l_scan_candidate='';
-case "$l_scan_rest" in
-/*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
-esac;
-while [ -n "$l_scan_rest" ]; do
-  l_scan_component=${l_scan_rest%%/*};
+zxfer_remote_is_uint() {
+  [ -n "$1" ] || return 1;
+  l_uint_rest=$1;
+  while [ -n "$l_uint_rest" ]; do
+    case "$l_uint_rest" in
+    [0123456789]*) l_uint_rest=${l_uint_rest#?} ;;
+    *) return 1 ;;
+    esac;
+  done;
+};
+zxfer_read_remote_ls_meta() {
+  l_ls_perms=''; l_ls_uid='';
+  case "$1" in -*) set -- "./$1" ;; esac;
+  l_ls_line=$(ls -ldn "$1" 2>/dev/null) || return 1;
+  l_ls_pair=$(printf '%s\n' "$l_ls_line" | { unset IFS; read -r l_ls_p l_ls_l l_ls_u l_ls_r && printf '%s %s\n' "$l_ls_p" "$l_ls_u"; }) || return 1;
+  l_ls_perms=${l_ls_pair%% *}; l_ls_uid=${l_ls_pair#* };
+  zxfer_remote_is_uint "$l_ls_uid" || return 1;
+  case "$l_ls_perms" in ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT] | ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT]?) ;; *) return 1 ;; esac;
+};
+zxfer_scan_remote_backup_path() {
+  l_scan_target=$1;
+  l_scan_rest=$l_scan_target;
+  l_scan_candidate='';
   case "$l_scan_rest" in
-  */*) l_scan_rest=${l_scan_rest#*/} ;;
-  *) l_scan_rest='' ;;
+  /*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
   esac;
-  [ -n "$l_scan_component" ] || continue;
-  case "$l_scan_candidate" in
-  '') l_scan_candidate=$l_scan_component ;;
-  /) l_scan_candidate=/$l_scan_component ;;
-  *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
-  esac;
-  [ -L "$l_scan_candidate" ] || continue;
-  case "$l_scan_candidate" in
-  /*/*) ;;
-  /*) continue ;;
-  esac;
-  case "$l_scan_kind:$l_scan_candidate" in
-  directory:"$l_scan_path")
-    echo 'Refusing to use symlinked zxfer backup directory.' >&2;
-    ;;
-  metadata:"$l_scan_path")
-    printf '%s\n' "Refusing to use backup metadata $l_scan_path because it is a symlink." >&2;
-    ;;
-  *)
-    if [ "$l_scan_kind" = directory ]; then
-      printf '%s\n' "Refusing to use backup directory $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
-    else
-      printf '%s\n' "Refusing to use backup metadata $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
+  while [ -n "$l_scan_rest" ]; do
+    l_scan_component=${l_scan_rest%%/*};
+    case "$l_scan_rest" in
+    */*) l_scan_rest=${l_scan_rest#*/} ;;
+    *) l_scan_rest='' ;;
+    esac;
+    [ -n "$l_scan_component" ] || continue;
+    case "$l_scan_candidate" in
+    '') l_scan_candidate=$l_scan_component ;;
+    /) l_scan_candidate=/$l_scan_component ;;
+    *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
+    esac;
+    [ -L "$l_scan_candidate" ] || continue;
+    l_scan_trim=$l_scan_rest;
+    while [ "${l_scan_trim#/}" != "$l_scan_trim" ]; do
+      l_scan_trim=${l_scan_trim#/};
+    done;
+    if [ -n "$l_scan_trim" ]; then
+      case "$l_scan_candidate" in
+      /*/* | /) ;;
+      /*)
+        if zxfer_read_remote_ls_meta "$l_scan_candidate" && [ "$l_ls_uid" = 0 ] && zxfer_read_remote_ls_meta / && [ "$l_ls_uid" = 0 ]; then
+          case "$l_ls_perms" in
+          ?????????[tT]*) continue ;;
+          ?????w* | ????????w*) ;;
+          *) continue ;;
+          esac;
+        fi;
+        ;;
+      esac;
     fi;
-    ;;
-  esac;
-  exit "$l_scan_status";
-done;
-'set' '--' '/var/db/zxfer/tank/src' '/var/db/zxfer/tank/src';
-l_prepare_dir=$1;
-l_prepare_ls_path=$2;
-if [ -L "$l_prepare_dir" ]; then
-  echo 'Refusing to use symlinked zxfer backup directory.' >&2;
-  exit 92;
-fi;
-if [ -e "$l_prepare_dir" ] && [ ! -d "$l_prepare_dir" ]; then
-  echo 'Backup path exists but is not a directory.' >&2;
-  exit 92;
-fi;
+    case "$l_scan_kind:$l_scan_candidate" in
+    directory:"$l_scan_target")
+      printf '%s\n' 'Refusing to use symlinked zxfer backup directory.' >&2;
+      ;;
+    metadata:"$l_scan_target")
+      printf '%s\n' "Refusing to use backup metadata $l_scan_target because it is a symlink." >&2;
+      ;;
+    *)
+      if [ "$l_scan_kind" = directory ]; then
+        printf '%s\n' "Refusing to use backup directory $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+      else
+        printf '%s\n' "Refusing to use backup metadata $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+      fi;
+      ;;
+    esac;
+    exit "$l_scan_status";
+  done;
+};
+[ -z "$l_scan_path" ] || zxfer_scan_remote_backup_path "$l_scan_path";
+'set' '--' '/var/db/zxfer/tank/src';
+zxfer_fail_remote_dir() { printf '%s\n' "$1" >&2; exit 92; };
+l_prepare_uid='';
 umask 077;
-if ! mkdir -p "$l_prepare_dir"; then
-  echo 'Error creating secure backup directory.' >&2;
-  exit 92;
-fi;
-l_dir_uid=$(ls -ldn "$l_prepare_ls_path" 2>/dev/null | awk '$3 ~ /^[0-9]+$/ { print $3 }');
-if [ "$l_dir_uid" = '' ]; then
-  echo 'Unable to determine backup directory owner.' >&2;
-  exit 92;
-fi;
-if [ "$l_dir_uid" != 0 ] && [ "$l_dir_uid" != "$(id -u)" ]; then
-  echo 'Backup directory must be owned by root or the ssh user.' >&2;
-  exit 92;
-fi;
-if ! chmod 700 "$l_prepare_dir"; then
-  echo 'Error securing backup directory.' >&2;
-  exit 92;
-fi;
+for l_prepare_dir in "$@"; do
+  zxfer_scan_remote_backup_path "$l_prepare_dir";
+  [ ! -e "$l_prepare_dir" ] || [ -d "$l_prepare_dir" ] || zxfer_fail_remote_dir 'Backup path exists but is not a directory.';
+  mkdir -p "$l_prepare_dir" || zxfer_fail_remote_dir 'Error creating secure backup directory.';
+  zxfer_read_remote_ls_meta "$l_prepare_dir" || zxfer_fail_remote_dir 'Unable to determine backup directory owner.';
+  if [ "$l_ls_uid" != 0 ]; then
+    [ -n "$l_prepare_uid" ] || l_prepare_uid=$(id -u 2>/dev/null);
+    zxfer_remote_is_uint "$l_prepare_uid" || zxfer_fail_remote_dir 'Unable to determine backup directory owner.';
+    [ "$l_ls_uid" = "$l_prepare_uid" ] || zxfer_fail_remote_dir 'Backup directory must be owned by root or the ssh user.';
+  fi;
+  chmod 700 "$l_prepare_dir" || zxfer_fail_remote_dir 'Error securing backup directory.';
+done;
 ### write
-'set' '--' '/secure/bin:/usr/bin' 'target.example doas' '/var/db/zxfer/tank/src' 'directory' '92' 'mkdir' 'chmod' 'id' 'ls' 'awk' 'mktemp' 'mv' 'rm';
+'set' '--' '/secure/bin:/usr/bin' 'target.example doas' '' 'directory' '92' 'mkdir' 'chmod' 'id' 'ls' 'awk' 'mktemp' 'mv' 'rm';
 PATH=$1;
 export PATH;
 l_required_host=$2;
@@ -167,163 +226,98 @@ zxfer_require_remote_backup_tool() {
 for l_required_tool in "$@"; do
   zxfer_require_remote_backup_tool "$l_required_tool";
 done;
-
-l_scan_rest=$l_scan_path;
-l_scan_candidate='';
-case "$l_scan_rest" in
-/*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
-esac;
-while [ -n "$l_scan_rest" ]; do
-  l_scan_component=${l_scan_rest%%/*};
-  case "$l_scan_rest" in
-  */*) l_scan_rest=${l_scan_rest#*/} ;;
-  *) l_scan_rest='' ;;
-  esac;
-  [ -n "$l_scan_component" ] || continue;
-  case "$l_scan_candidate" in
-  '') l_scan_candidate=$l_scan_component ;;
-  /) l_scan_candidate=/$l_scan_component ;;
-  *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
-  esac;
-  [ -L "$l_scan_candidate" ] || continue;
-  case "$l_scan_candidate" in
-  /*/*) ;;
-  /*) continue ;;
-  esac;
-  case "$l_scan_kind:$l_scan_candidate" in
-  directory:"$l_scan_path")
-    echo 'Refusing to use symlinked zxfer backup directory.' >&2;
-    ;;
-  metadata:"$l_scan_path")
-    printf '%s\n' "Refusing to use backup metadata $l_scan_path because it is a symlink." >&2;
-    ;;
-  *)
-    if [ "$l_scan_kind" = directory ]; then
-      printf '%s\n' "Refusing to use backup directory $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
-    else
-      printf '%s\n' "Refusing to use backup metadata $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
-    fi;
-    ;;
-  esac;
-  exit "$l_scan_status";
-done;
-'set' '--' '/var/db/zxfer/tank/src' '/var/db/zxfer/tank/src';
-l_prepare_dir=$1;
-l_prepare_ls_path=$2;
-if [ -L "$l_prepare_dir" ]; then
-  echo 'Refusing to use symlinked zxfer backup directory.' >&2;
-  exit 92;
-fi;
-if [ -e "$l_prepare_dir" ] && [ ! -d "$l_prepare_dir" ]; then
-  echo 'Backup path exists but is not a directory.' >&2;
-  exit 92;
-fi;
-umask 077;
-if ! mkdir -p "$l_prepare_dir"; then
-  echo 'Error creating secure backup directory.' >&2;
-  exit 92;
-fi;
-l_dir_uid=$(ls -ldn "$l_prepare_ls_path" 2>/dev/null | awk '$3 ~ /^[0-9]+$/ { print $3 }');
-if [ "$l_dir_uid" = '' ]; then
-  echo 'Unable to determine backup directory owner.' >&2;
-  exit 92;
-fi;
-if [ "$l_dir_uid" != 0 ] && [ "$l_dir_uid" != "$(id -u)" ]; then
-  echo 'Backup directory must be owned by root or the ssh user.' >&2;
-  exit 92;
-fi;
-if ! chmod 700 "$l_prepare_dir"; then
-  echo 'Error securing backup directory.' >&2;
-  exit 92;
-fi;
-'set' '--' '/secure/bin:/usr/bin' 'target.example doas' '/var/db/zxfer/backup/dst' 'directory' '92' 'mkdir' 'chmod' 'id' 'ls' 'awk' 'mktemp' 'mv' 'rm';
-PATH=$1;
-export PATH;
-l_required_host=$2;
-l_scan_path=$3;
-l_scan_kind=$4;
-l_scan_status=$5;
-shift 5;
-zxfer_require_remote_backup_tool() {
-  l_required_tool=$1;
-  if command -v "$l_required_tool" >/dev/null 2>&1; then
-    return 0;
-  fi;
-  printf 'Required dependency "%s" not found on host %s in secure PATH (%s). Set ZXFER_SECURE_PATH/ZXFER_SECURE_PATH_APPEND for the remote host or install the binary.\n' "$l_required_tool" "$l_required_host" "$PATH" >&2;
-  exit 99;
+zxfer_remote_is_uint() {
+  [ -n "$1" ] || return 1;
+  l_uint_rest=$1;
+  while [ -n "$l_uint_rest" ]; do
+    case "$l_uint_rest" in
+    [0123456789]*) l_uint_rest=${l_uint_rest#?} ;;
+    *) return 1 ;;
+    esac;
+  done;
 };
-for l_required_tool in "$@"; do
-  zxfer_require_remote_backup_tool "$l_required_tool";
-done;
-
-l_scan_rest=$l_scan_path;
-l_scan_candidate='';
-case "$l_scan_rest" in
-/*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
-esac;
-while [ -n "$l_scan_rest" ]; do
-  l_scan_component=${l_scan_rest%%/*};
+zxfer_read_remote_ls_meta() {
+  l_ls_perms=''; l_ls_uid='';
+  case "$1" in -*) set -- "./$1" ;; esac;
+  l_ls_line=$(ls -ldn "$1" 2>/dev/null) || return 1;
+  l_ls_pair=$(printf '%s\n' "$l_ls_line" | { unset IFS; read -r l_ls_p l_ls_l l_ls_u l_ls_r && printf '%s %s\n' "$l_ls_p" "$l_ls_u"; }) || return 1;
+  l_ls_perms=${l_ls_pair%% *}; l_ls_uid=${l_ls_pair#* };
+  zxfer_remote_is_uint "$l_ls_uid" || return 1;
+  case "$l_ls_perms" in ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT] | ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT]?) ;; *) return 1 ;; esac;
+};
+zxfer_scan_remote_backup_path() {
+  l_scan_target=$1;
+  l_scan_rest=$l_scan_target;
+  l_scan_candidate='';
   case "$l_scan_rest" in
-  */*) l_scan_rest=${l_scan_rest#*/} ;;
-  *) l_scan_rest='' ;;
+  /*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
   esac;
-  [ -n "$l_scan_component" ] || continue;
-  case "$l_scan_candidate" in
-  '') l_scan_candidate=$l_scan_component ;;
-  /) l_scan_candidate=/$l_scan_component ;;
-  *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
-  esac;
-  [ -L "$l_scan_candidate" ] || continue;
-  case "$l_scan_candidate" in
-  /*/*) ;;
-  /*) continue ;;
-  esac;
-  case "$l_scan_kind:$l_scan_candidate" in
-  directory:"$l_scan_path")
-    echo 'Refusing to use symlinked zxfer backup directory.' >&2;
-    ;;
-  metadata:"$l_scan_path")
-    printf '%s\n' "Refusing to use backup metadata $l_scan_path because it is a symlink." >&2;
-    ;;
-  *)
-    if [ "$l_scan_kind" = directory ]; then
-      printf '%s\n' "Refusing to use backup directory $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
-    else
-      printf '%s\n' "Refusing to use backup metadata $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
+  while [ -n "$l_scan_rest" ]; do
+    l_scan_component=${l_scan_rest%%/*};
+    case "$l_scan_rest" in
+    */*) l_scan_rest=${l_scan_rest#*/} ;;
+    *) l_scan_rest='' ;;
+    esac;
+    [ -n "$l_scan_component" ] || continue;
+    case "$l_scan_candidate" in
+    '') l_scan_candidate=$l_scan_component ;;
+    /) l_scan_candidate=/$l_scan_component ;;
+    *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
+    esac;
+    [ -L "$l_scan_candidate" ] || continue;
+    l_scan_trim=$l_scan_rest;
+    while [ "${l_scan_trim#/}" != "$l_scan_trim" ]; do
+      l_scan_trim=${l_scan_trim#/};
+    done;
+    if [ -n "$l_scan_trim" ]; then
+      case "$l_scan_candidate" in
+      /*/* | /) ;;
+      /*)
+        if zxfer_read_remote_ls_meta "$l_scan_candidate" && [ "$l_ls_uid" = 0 ] && zxfer_read_remote_ls_meta / && [ "$l_ls_uid" = 0 ]; then
+          case "$l_ls_perms" in
+          ?????????[tT]*) continue ;;
+          ?????w* | ????????w*) ;;
+          *) continue ;;
+          esac;
+        fi;
+        ;;
+      esac;
     fi;
-    ;;
-  esac;
-  exit "$l_scan_status";
-done;
-'set' '--' '/var/db/zxfer/backup/dst' '/var/db/zxfer/backup/dst';
-l_prepare_dir=$1;
-l_prepare_ls_path=$2;
-if [ -L "$l_prepare_dir" ]; then
-  echo 'Refusing to use symlinked zxfer backup directory.' >&2;
-  exit 92;
-fi;
-if [ -e "$l_prepare_dir" ] && [ ! -d "$l_prepare_dir" ]; then
-  echo 'Backup path exists but is not a directory.' >&2;
-  exit 92;
-fi;
+    case "$l_scan_kind:$l_scan_candidate" in
+    directory:"$l_scan_target")
+      printf '%s\n' 'Refusing to use symlinked zxfer backup directory.' >&2;
+      ;;
+    metadata:"$l_scan_target")
+      printf '%s\n' "Refusing to use backup metadata $l_scan_target because it is a symlink." >&2;
+      ;;
+    *)
+      if [ "$l_scan_kind" = directory ]; then
+        printf '%s\n' "Refusing to use backup directory $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+      else
+        printf '%s\n' "Refusing to use backup metadata $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+      fi;
+      ;;
+    esac;
+    exit "$l_scan_status";
+  done;
+};
+[ -z "$l_scan_path" ] || zxfer_scan_remote_backup_path "$l_scan_path";
+'set' '--' '/var/db/zxfer/tank/src' '/var/db/zxfer/backup/dst';
+zxfer_fail_remote_dir() { printf '%s\n' "$1" >&2; exit 92; };
+l_prepare_uid='';
 umask 077;
-if ! mkdir -p "$l_prepare_dir"; then
-  echo 'Error creating secure backup directory.' >&2;
-  exit 92;
-fi;
-l_dir_uid=$(ls -ldn "$l_prepare_ls_path" 2>/dev/null | awk '$3 ~ /^[0-9]+$/ { print $3 }');
-if [ "$l_dir_uid" = '' ]; then
-  echo 'Unable to determine backup directory owner.' >&2;
-  exit 92;
-fi;
-if [ "$l_dir_uid" != 0 ] && [ "$l_dir_uid" != "$(id -u)" ]; then
-  echo 'Backup directory must be owned by root or the ssh user.' >&2;
-  exit 92;
-fi;
-if ! chmod 700 "$l_prepare_dir"; then
-  echo 'Error securing backup directory.' >&2;
-  exit 92;
-fi;
+for l_prepare_dir in "$@"; do
+  zxfer_scan_remote_backup_path "$l_prepare_dir";
+  [ ! -e "$l_prepare_dir" ] || [ -d "$l_prepare_dir" ] || zxfer_fail_remote_dir 'Backup path exists but is not a directory.';
+  mkdir -p "$l_prepare_dir" || zxfer_fail_remote_dir 'Error creating secure backup directory.';
+  zxfer_read_remote_ls_meta "$l_prepare_dir" || zxfer_fail_remote_dir 'Unable to determine backup directory owner.';
+  if [ "$l_ls_uid" != 0 ]; then
+    [ -n "$l_prepare_uid" ] || l_prepare_uid=$(id -u 2>/dev/null);
+    zxfer_remote_is_uint "$l_prepare_uid" || zxfer_fail_remote_dir 'Unable to determine backup directory owner.';
+    [ "$l_ls_uid" = "$l_prepare_uid" ] || zxfer_fail_remote_dir 'Backup directory must be owned by root or the ssh user.';
+  fi;
+  chmod 700 "$l_prepare_dir" || zxfer_fail_remote_dir 'Error securing backup directory.';
+done;
 'set' '--' '/var/db/zxfer/tank/src/backup.meta' '/var/db/zxfer/backup/dst/backup.meta' 'backup/dst';
 l_pair_cat=cat;
 l_pair_primary=$1;
@@ -396,7 +390,7 @@ l_pair_published=1;
 l_pair_published=0;
 [ "$l_pair_signal" -eq 0 ] || exit "$l_pair_signal";
 ### read
-'set' '--' '/secure/bin:/usr/bin' 'origin.example doas' '/var/db/zxfer/tank/src/backup.meta' 'metadata' '98' 'id' 'ls' 'awk';
+'set' '--' '/secure/bin:/usr/bin' 'origin.example doas' '/var/db/zxfer/tank/src/backup.meta' 'metadata' '98' 'id' 'ls';
 PATH=$1;
 export PATH;
 l_required_host=$2;
@@ -415,77 +409,104 @@ zxfer_require_remote_backup_tool() {
 for l_required_tool in "$@"; do
   zxfer_require_remote_backup_tool "$l_required_tool";
 done;
-
-l_scan_rest=$l_scan_path;
-l_scan_candidate='';
-case "$l_scan_rest" in
-/*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
-esac;
-while [ -n "$l_scan_rest" ]; do
-  l_scan_component=${l_scan_rest%%/*};
+zxfer_remote_is_uint() {
+  [ -n "$1" ] || return 1;
+  l_uint_rest=$1;
+  while [ -n "$l_uint_rest" ]; do
+    case "$l_uint_rest" in
+    [0123456789]*) l_uint_rest=${l_uint_rest#?} ;;
+    *) return 1 ;;
+    esac;
+  done;
+};
+zxfer_read_remote_ls_meta() {
+  l_ls_perms=''; l_ls_uid='';
+  case "$1" in -*) set -- "./$1" ;; esac;
+  l_ls_line=$(ls -ldn "$1" 2>/dev/null) || return 1;
+  l_ls_pair=$(printf '%s\n' "$l_ls_line" | { unset IFS; read -r l_ls_p l_ls_l l_ls_u l_ls_r && printf '%s %s\n' "$l_ls_p" "$l_ls_u"; }) || return 1;
+  l_ls_perms=${l_ls_pair%% *}; l_ls_uid=${l_ls_pair#* };
+  zxfer_remote_is_uint "$l_ls_uid" || return 1;
+  case "$l_ls_perms" in ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT] | ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT]?) ;; *) return 1 ;; esac;
+};
+zxfer_scan_remote_backup_path() {
+  l_scan_target=$1;
+  l_scan_rest=$l_scan_target;
+  l_scan_candidate='';
   case "$l_scan_rest" in
-  */*) l_scan_rest=${l_scan_rest#*/} ;;
-  *) l_scan_rest='' ;;
+  /*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
   esac;
-  [ -n "$l_scan_component" ] || continue;
-  case "$l_scan_candidate" in
-  '') l_scan_candidate=$l_scan_component ;;
-  /) l_scan_candidate=/$l_scan_component ;;
-  *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
-  esac;
-  [ -L "$l_scan_candidate" ] || continue;
-  case "$l_scan_candidate" in
-  /*/*) ;;
-  /*) continue ;;
-  esac;
-  case "$l_scan_kind:$l_scan_candidate" in
-  directory:"$l_scan_path")
-    echo 'Refusing to use symlinked zxfer backup directory.' >&2;
-    ;;
-  metadata:"$l_scan_path")
-    printf '%s\n' "Refusing to use backup metadata $l_scan_path because it is a symlink." >&2;
-    ;;
-  *)
-    if [ "$l_scan_kind" = directory ]; then
-      printf '%s\n' "Refusing to use backup directory $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
-    else
-      printf '%s\n' "Refusing to use backup metadata $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
+  while [ -n "$l_scan_rest" ]; do
+    l_scan_component=${l_scan_rest%%/*};
+    case "$l_scan_rest" in
+    */*) l_scan_rest=${l_scan_rest#*/} ;;
+    *) l_scan_rest='' ;;
+    esac;
+    [ -n "$l_scan_component" ] || continue;
+    case "$l_scan_candidate" in
+    '') l_scan_candidate=$l_scan_component ;;
+    /) l_scan_candidate=/$l_scan_component ;;
+    *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
+    esac;
+    [ -L "$l_scan_candidate" ] || continue;
+    l_scan_trim=$l_scan_rest;
+    while [ "${l_scan_trim#/}" != "$l_scan_trim" ]; do
+      l_scan_trim=${l_scan_trim#/};
+    done;
+    if [ -n "$l_scan_trim" ]; then
+      case "$l_scan_candidate" in
+      /*/* | /) ;;
+      /*)
+        if zxfer_read_remote_ls_meta "$l_scan_candidate" && [ "$l_ls_uid" = 0 ] && zxfer_read_remote_ls_meta / && [ "$l_ls_uid" = 0 ]; then
+          case "$l_ls_perms" in
+          ?????????[tT]*) continue ;;
+          ?????w* | ????????w*) ;;
+          *) continue ;;
+          esac;
+        fi;
+        ;;
+      esac;
     fi;
-    ;;
-  esac;
-  exit "$l_scan_status";
-done;
-'set' '--' '/var/db/zxfer/tank/src/backup.meta' '/var/db/zxfer/tank/src/backup.meta' '/var/db/zxfer/tank/src' '/bin/cat';
+    case "$l_scan_kind:$l_scan_candidate" in
+    directory:"$l_scan_target")
+      printf '%s\n' 'Refusing to use symlinked zxfer backup directory.' >&2;
+      ;;
+    metadata:"$l_scan_target")
+      printf '%s\n' "Refusing to use backup metadata $l_scan_target because it is a symlink." >&2;
+      ;;
+    *)
+      if [ "$l_scan_kind" = directory ]; then
+        printf '%s\n' "Refusing to use backup directory $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+      else
+        printf '%s\n' "Refusing to use backup metadata $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+      fi;
+      ;;
+    esac;
+    exit "$l_scan_status";
+  done;
+};
+[ -z "$l_scan_path" ] || zxfer_scan_remote_backup_path "$l_scan_path";
+'set' '--' '/var/db/zxfer/tank/src/backup.meta' '/var/db/zxfer/tank/src' '/bin/cat';
 l_read_cmd_path=$1;
-l_read_cmd_ls_path=$2;
-l_read_cmd_parent=$3;
-l_read_cmd_cat=$4;
+l_read_cmd_parent=$2;
+l_read_cmd_cat=$3;
 if [ ! -f "$l_read_cmd_path" ]; then
   exit 94;
 fi;
-l_expected_uid=$(id -u 2>/dev/null | awk '/^[0-9]+$/');
-[ "$l_expected_uid" != '' ] || exit 97;
-l_parent_line=$(ls -ldn "$l_read_cmd_parent" 2>/dev/null) || exit 97;
-l_parent_uid=$(printf '%s\n' "$l_parent_line" | awk '$3 ~ /^[0-9]+$/ { print $3 }');
-[ "$l_parent_uid" != '' ] || exit 97;
-if [ "$l_parent_uid" != 0 ] && [ "$l_parent_uid" != "$l_expected_uid" ]; then
+l_expected_uid=$(id -u 2>/dev/null);
+zxfer_remote_is_uint "$l_expected_uid" || exit 97;
+zxfer_read_remote_ls_meta "$l_read_cmd_parent" || exit 97;
+if [ "$l_ls_uid" != 0 ] && [ "$l_ls_uid" != "$l_expected_uid" ]; then
   exit 91;
 fi;
-case "$l_parent_line" in
-?????w* | ????????w*)
-  case "$l_parent_line" in
-  ?????????[tT]*) ;;
-  *) exit 91 ;;
-  esac;
-  ;;
+case "$l_ls_perms" in
+?????????[tT]*) ;;
+?????w* | ????????w*) exit 91 ;;
 esac;
-l_file_line=$(ls -ldn "$l_read_cmd_ls_path" 2>/dev/null) || exit 97;
-l_file_uid=$(printf '%s\n' "$l_file_line" | awk '$3 ~ /^[0-9]+$/ { print $3 }');
-[ "$l_file_uid" != '' ] || exit 97;
-if [ "$l_file_uid" != 0 ] && [ "$l_file_uid" != "$l_expected_uid" ]; then
+zxfer_read_remote_ls_meta "$l_read_cmd_path" || exit 97;
+if [ "$l_ls_uid" != 0 ] && [ "$l_ls_uid" != "$l_expected_uid" ]; then
   exit 95;
 fi;
-case "$l_file_line" in
+case "$l_ls_perms" in
 -rw-------*) ;;
 *) exit 96 ;;
 esac;
@@ -510,46 +531,82 @@ zxfer_require_remote_backup_tool() {
 for l_required_tool in "$@"; do
   zxfer_require_remote_backup_tool "$l_required_tool";
 done;
-
-l_scan_rest=$l_scan_path;
-l_scan_candidate='';
-case "$l_scan_rest" in
-/*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
-esac;
-while [ -n "$l_scan_rest" ]; do
-  l_scan_component=${l_scan_rest%%/*};
+zxfer_remote_is_uint() {
+  [ -n "$1" ] || return 1;
+  l_uint_rest=$1;
+  while [ -n "$l_uint_rest" ]; do
+    case "$l_uint_rest" in
+    [0123456789]*) l_uint_rest=${l_uint_rest#?} ;;
+    *) return 1 ;;
+    esac;
+  done;
+};
+zxfer_read_remote_ls_meta() {
+  l_ls_perms=''; l_ls_uid='';
+  case "$1" in -*) set -- "./$1" ;; esac;
+  l_ls_line=$(ls -ldn "$1" 2>/dev/null) || return 1;
+  l_ls_pair=$(printf '%s\n' "$l_ls_line" | { unset IFS; read -r l_ls_p l_ls_l l_ls_u l_ls_r && printf '%s %s\n' "$l_ls_p" "$l_ls_u"; }) || return 1;
+  l_ls_perms=${l_ls_pair%% *}; l_ls_uid=${l_ls_pair#* };
+  zxfer_remote_is_uint "$l_ls_uid" || return 1;
+  case "$l_ls_perms" in ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT] | ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT]?) ;; *) return 1 ;; esac;
+};
+zxfer_scan_remote_backup_path() {
+  l_scan_target=$1;
+  l_scan_rest=$l_scan_target;
+  l_scan_candidate='';
   case "$l_scan_rest" in
-  */*) l_scan_rest=${l_scan_rest#*/} ;;
-  *) l_scan_rest='' ;;
+  /*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
   esac;
-  [ -n "$l_scan_component" ] || continue;
-  case "$l_scan_candidate" in
-  '') l_scan_candidate=$l_scan_component ;;
-  /) l_scan_candidate=/$l_scan_component ;;
-  *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
-  esac;
-  [ -L "$l_scan_candidate" ] || continue;
-  case "$l_scan_candidate" in
-  /*/*) ;;
-  /*) continue ;;
-  esac;
-  case "$l_scan_kind:$l_scan_candidate" in
-  directory:"$l_scan_path")
-    echo 'Refusing to use symlinked zxfer backup directory.' >&2;
-    ;;
-  metadata:"$l_scan_path")
-    printf '%s\n' "Refusing to use backup metadata $l_scan_path because it is a symlink." >&2;
-    ;;
-  *)
-    if [ "$l_scan_kind" = directory ]; then
-      printf '%s\n' "Refusing to use backup directory $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
-    else
-      printf '%s\n' "Refusing to use backup metadata $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
+  while [ -n "$l_scan_rest" ]; do
+    l_scan_component=${l_scan_rest%%/*};
+    case "$l_scan_rest" in
+    */*) l_scan_rest=${l_scan_rest#*/} ;;
+    *) l_scan_rest='' ;;
+    esac;
+    [ -n "$l_scan_component" ] || continue;
+    case "$l_scan_candidate" in
+    '') l_scan_candidate=$l_scan_component ;;
+    /) l_scan_candidate=/$l_scan_component ;;
+    *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
+    esac;
+    [ -L "$l_scan_candidate" ] || continue;
+    l_scan_trim=$l_scan_rest;
+    while [ "${l_scan_trim#/}" != "$l_scan_trim" ]; do
+      l_scan_trim=${l_scan_trim#/};
+    done;
+    if [ -n "$l_scan_trim" ]; then
+      case "$l_scan_candidate" in
+      /*/* | /) ;;
+      /*)
+        if zxfer_read_remote_ls_meta "$l_scan_candidate" && [ "$l_ls_uid" = 0 ] && zxfer_read_remote_ls_meta / && [ "$l_ls_uid" = 0 ]; then
+          case "$l_ls_perms" in
+          ?????????[tT]*) continue ;;
+          ?????w* | ????????w*) ;;
+          *) continue ;;
+          esac;
+        fi;
+        ;;
+      esac;
     fi;
-    ;;
-  esac;
-  exit "$l_scan_status";
-done;
+    case "$l_scan_kind:$l_scan_candidate" in
+    directory:"$l_scan_target")
+      printf '%s\n' 'Refusing to use symlinked zxfer backup directory.' >&2;
+      ;;
+    metadata:"$l_scan_target")
+      printf '%s\n' "Refusing to use backup metadata $l_scan_target because it is a symlink." >&2;
+      ;;
+    *)
+      if [ "$l_scan_kind" = directory ]; then
+        printf '%s\n' "Refusing to use backup directory $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+      else
+        printf '%s\n' "Refusing to use backup metadata $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+      fi;
+      ;;
+    esac;
+    exit "$l_scan_status";
+  done;
+};
+[ -z "$l_scan_path" ] || zxfer_scan_remote_backup_path "$l_scan_path";
 'set' '--' '/var/db/zxfer' 'tank/src' 'tank' 'tank/src';
 l_listing_store=$1;
 l_listing_root=$2;

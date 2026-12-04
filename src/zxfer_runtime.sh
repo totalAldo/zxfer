@@ -40,260 +40,16 @@
 #   temp root, its validated
 #   parent and its creation record (g_zxfer_owned_run_tmp_root_identity:
 #   inode, owner and mode); the caller umask recorded with the root
-#   (g_zxfer_run_umask); the cleanup-PID rows (g_zxfer_cleanup_pid_records);
-#   the allocation, reuse and readback results (g_zxfer_temp_file_group_result,
-#   g_zxfer_runtime_artifact_*_result).
+#   (g_zxfer_run_umask); the allocation, reuse and readback results
+#   (g_zxfer_runtime_artifact_*_result).
 #   Default selection publishes path-security's g_zxfer_temp_root_candidate_result.
-# reads globals: TMPDIR, g_option_V_very_verbose, ZXFER_SOURCE_MODULES_ROOT
-#   (once, when the module is sourced, for ZXFER_CLEANUP_CHILD_WRAPPER), and
-#   ZXFER_TAB/ZXFER_LF from zxfer_quoting.sh.
-# mutates caches: the cleanup-PID rows.
+# reads globals: TMPDIR, g_option_V_very_verbose, and ZXFER_TAB/ZXFER_LF from
+#   zxfer_quoting.sh.
+# mutates caches: delegates cleanup-PID reset to zxfer_exec.sh.
 # returns via stdout: the default temp-directory candidates only; every temp
 #   path is a result global.
 
 ZXFER_MAX_YIELD_ITERATIONS=8
-# The fallback child wrapper ships beside the modules. The launcher sets
-# ZXFER_SOURCE_MODULES_ROOT before it sources them, so the path is fixed for
-# the run and spawning never forks to find it; users check it is readable.
-ZXFER_CLEANUP_CHILD_WRAPPER="${ZXFER_SOURCE_MODULES_ROOT:-.}/src/zxfer_cleanup_child_wrapper.sh"
-
-################################################################################
-# CLEANUP-PID ROWS
-################################################################################
-
-# Each row of g_zxfer_cleanup_pid_records is PID<TAB>PURPOSE<TAB>SCOPE: a
-# zxfer-owned direct child (pid), a separate process group (pgid), or the
-# descendant cleanup wrapper (wrapper).
-
-# Purpose: Clear the cleanup-PID rows and the last abort result.
-# Usage: zxfer_reset_cleanup_pid_tracking; drops rows without signalling.
-zxfer_reset_cleanup_pid_tracking() {
-	g_zxfer_cleanup_pid_records=""
-	g_zxfer_cleanup_pid_record_purpose=""
-	g_zxfer_cleanup_pid_record_scope=""
-	g_zxfer_cleanup_pid_abort_failure_message=""
-	g_zxfer_cleanup_pid_abort_grace_seconds=2
-}
-
-# Purpose: Find one tracked cleanup-helper row by PID.
-# Usage: zxfer_find_cleanup_pid_record PID; publishes the row's purpose and
-# signal scope in g_zxfer_cleanup_pid_record_purpose and
-# g_zxfer_cleanup_pid_record_scope, or returns 1.
-zxfer_find_cleanup_pid_record() {
-	l_cleanup_find_pid=$1
-
-	g_zxfer_cleanup_pid_record_purpose=""
-	g_zxfer_cleanup_pid_record_scope=""
-
-	while IFS="$ZXFER_TAB" read -r l_cleanup_find_record_pid l_cleanup_find_record_purpose l_cleanup_find_record_scope || [ -n "${l_cleanup_find_record_pid}${l_cleanup_find_record_purpose}" ]; do
-		[ -n "$l_cleanup_find_record_pid" ] || continue
-		[ "$l_cleanup_find_record_pid" = "$l_cleanup_find_pid" ] || continue
-		g_zxfer_cleanup_pid_record_purpose=$l_cleanup_find_record_purpose
-		g_zxfer_cleanup_pid_record_scope=${l_cleanup_find_record_scope:-pid}
-		return 0
-	done <<-EOF
-		${g_zxfer_cleanup_pid_records:-}
-	EOF
-
-	return 1
-}
-
-# Purpose: Append one cleanup-PID row.
-# Usage: zxfer_track_cleanup_pid_record PID PURPOSE [SCOPE]; callers have
-# already validated PID and PURPOSE. SCOPE defaults to pid.
-zxfer_track_cleanup_pid_record() {
-	g_zxfer_cleanup_pid_records=${g_zxfer_cleanup_pid_records:+$g_zxfer_cleanup_pid_records$ZXFER_LF}$1$ZXFER_TAB$2$ZXFER_TAB${3:-pid}
-}
-
-# Purpose: Add a cleanup-PID row for one live zxfer-owned child.
-# Usage: zxfer_register_cleanup_pid PID [PURPOSE] [SCOPE]; called right after
-# a helper is spawned. SCOPE is pgid for a child spawned through
-# zxfer_spawn_background_shell as its own process group, wrapper for fallback
-# shells, otherwise pid. An invalid, own, dead or already tracked PID is
-# ignored; a PURPOSE with a tab or line break returns 1.
-# SAFETY: callers register only a zxfer-owned `$!` direct child and remove the
-# record after waiting and completing any failure teardown. This preserves
-# the supervision-lite tradeoff: it avoids process snapshots but does not claim
-# that every POSIX shell delays internal reap until that wait call.
-zxfer_register_cleanup_pid() {
-	l_cleanup_register_pid=$1
-	l_cleanup_register_purpose=${2:-cleanup helper}
-	l_cleanup_register_scope=${3:-pid}
-
-	zxfer_is_uint "$l_cleanup_register_pid" || return 0
-	[ "$l_cleanup_register_pid" = "$$" ] && return 0
-
-	zxfer_value_is_single_line "$l_cleanup_register_purpose" || return 1
-	if zxfer_find_cleanup_pid_record "$l_cleanup_register_pid"; then
-		return 0
-	fi
-	# A group can outlive its leader; immediately after launch the leader
-	# can also be alive before setsid creates the group. Keep either case.
-	if [ "$l_cleanup_register_scope" = pgid ] &&
-		zxfer_signal_process_group 0 "$l_cleanup_register_pid"; then
-		:
-	else
-		kill -s 0 "$l_cleanup_register_pid" 2>/dev/null || return 0
-	fi
-	zxfer_track_cleanup_pid_record \
-		"$l_cleanup_register_pid" "$l_cleanup_register_purpose" \
-		"$l_cleanup_register_scope"
-}
-
-# Purpose: Drop one PID's cleanup row.
-# Usage: zxfer_unregister_cleanup_pid PID; called after the helper was waited
-# for. A non-numeric PID is ignored.
-zxfer_unregister_cleanup_pid() {
-	l_cleanup_unregister_pid=$1
-	l_cleanup_unregister_remaining=""
-
-	zxfer_is_uint "$l_cleanup_unregister_pid" || return 0
-	while IFS= read -r l_cleanup_unregister_row; do
-		[ -n "$l_cleanup_unregister_row" ] || continue
-		[ "${l_cleanup_unregister_row%%"$ZXFER_TAB"*}" != "$l_cleanup_unregister_pid" ] ||
-			continue
-		l_cleanup_unregister_remaining=${l_cleanup_unregister_remaining:+$l_cleanup_unregister_remaining$ZXFER_LF}$l_cleanup_unregister_row
-	done <<EOF
-${g_zxfer_cleanup_pid_records:-}
-EOF
-	g_zxfer_cleanup_pid_records=$l_cleanup_unregister_remaining
-}
-
-# Purpose: Signal one zxfer-owned direct child helper before its caller waits.
-# Usage: zxfer_abort_direct_child_pid PID [SIGNAL] [PURPOSE] [SCOPE]; called
-# by callers that spawned a helper but could not register it (or registered
-# it elsewhere) and must stop it before failing, and by
-# zxfer_abort_cleanup_pid for registered helpers. A registered helper keeps
-# its row's scope. A pgid scope (from zxfer_spawn_background_shell) signals
-# the helper's whole process group. A PURPOSE holding a tab or line break is
-# replaced by "cleanup helper", so the signal is always tried. On failure it
-# returns 1 with g_zxfer_cleanup_pid_abort_failure_message and tracks an
-# unregistered child for the trap's retry.
-zxfer_abort_direct_child_pid() {
-	l_cleanup_direct_abort_pid=$1
-	l_cleanup_direct_abort_signal=${2:-TERM}
-	l_cleanup_direct_abort_purpose=${3:-cleanup helper}
-	l_cleanup_direct_abort_scope=${4:-pid}
-	l_cleanup_direct_abort_tracked=0
-
-	g_zxfer_cleanup_pid_abort_failure_message=""
-	zxfer_is_uint "$l_cleanup_direct_abort_pid" || return 0
-	[ "$l_cleanup_direct_abort_pid" = "$$" ] && return 1
-
-	zxfer_value_is_single_line "$l_cleanup_direct_abort_purpose" ||
-		l_cleanup_direct_abort_purpose="cleanup helper"
-	if zxfer_find_cleanup_pid_record "$l_cleanup_direct_abort_pid"; then
-		l_cleanup_direct_abort_tracked=1
-		l_cleanup_direct_abort_scope=$g_zxfer_cleanup_pid_record_scope
-	fi
-	if [ "$l_cleanup_direct_abort_scope" != pgid ] &&
-		! kill -s 0 "$l_cleanup_direct_abort_pid" 2>/dev/null; then
-		return 0
-	fi
-	if zxfer_signal_background_shell "$l_cleanup_direct_abort_pid" \
-		"$l_cleanup_direct_abort_scope" "$l_cleanup_direct_abort_signal"; then
-		return 0
-	fi
-	g_zxfer_cleanup_pid_abort_failure_message="Failed to signal cleanup helper [$l_cleanup_direct_abort_purpose] (PID $l_cleanup_direct_abort_pid)."
-	# Retain the owned direct-child handle under runtime for ordered trap retry.
-	if [ "$l_cleanup_direct_abort_tracked" -eq 0 ]; then
-		zxfer_track_cleanup_pid_record \
-			"$l_cleanup_direct_abort_pid" "$l_cleanup_direct_abort_purpose" \
-			"$l_cleanup_direct_abort_scope"
-	fi
-	return 1
-}
-
-# Purpose: Signal one registered cleanup helper before its owner waits.
-# Usage: zxfer_abort_cleanup_pid PID [SIGNAL]; an untracked PID returns 0, and
-# the row stays until the owner waits and unregisters it. The signal goes
-# through zxfer_abort_direct_child_pid with the row's purpose.
-# SAFETY: direct-child records retain the baseline `$!`/registered/no-user-wait
-# invariant and receive a liveness check immediately before signalling,
-# without a normal-path process-table spawn.
-zxfer_abort_cleanup_pid() {
-	g_zxfer_cleanup_pid_abort_failure_message=""
-	zxfer_find_cleanup_pid_record "$1" || return 0
-	zxfer_abort_direct_child_pid "$1" "${2:-TERM}" \
-		"$g_zxfer_cleanup_pid_record_purpose"
-}
-
-# Purpose: Give registered cleanup helpers one bounded opportunity to finish
-# their TERM handling before shutdown escalates survivors with KILL.
-# Usage: Called once per aggregate cleanup pass, never on normal execution
-# paths. Suites set the internal grace value to 0 for deterministic speed.
-zxfer_cleanup_pid_abort_grace_wait() {
-	case "${g_zxfer_cleanup_pid_abort_grace_seconds:-2}" in
-	0)
-		:
-		;;
-	'' | *[!0123456789]*)
-		sleep 2
-		;;
-	*)
-		sleep "$g_zxfer_cleanup_pid_abort_grace_seconds"
-		;;
-	esac
-	return 0
-}
-
-# Purpose: Stop every helper that still has a cleanup-PID row.
-# Usage: zxfer_kill_registered_cleanup_pids; called by zxfer_trap_exit. It
-# sends TERM to every row, waits once, then sends KILL to survivors, reaps
-# them and drops their rows. Returns the first KILL failure and keeps that
-# row and its message.
-zxfer_kill_registered_cleanup_pids() {
-	l_cleanup_kill_abort_status=0
-	l_cleanup_kill_first_failure_message=""
-	l_cleanup_kill_tracked_pids=""
-
-	# Take each valid non-self PID field first: the loops below signal, wait
-	# and unregister, so they must not read the rows through their own stdin.
-	while IFS= read -r l_cleanup_kill_row; do
-		[ -n "$l_cleanup_kill_row" ] || continue
-		l_cleanup_kill_pid=${l_cleanup_kill_row%%"$ZXFER_TAB"*}
-		zxfer_is_uint "$l_cleanup_kill_pid" || continue
-		[ "$l_cleanup_kill_pid" != "$$" ] || continue
-		l_cleanup_kill_tracked_pids="$l_cleanup_kill_tracked_pids $l_cleanup_kill_pid"
-	done <<EOF
-${g_zxfer_cleanup_pid_records:-}
-EOF
-
-	# TERM every owned helper (or its process group) first so they wind down
-	# concurrently. A TERM delivery failure is provisional: KILL below may
-	# still terminate the same owned direct child safely.
-	for l_cleanup_kill_pid in $l_cleanup_kill_tracked_pids; do
-		zxfer_abort_cleanup_pid "$l_cleanup_kill_pid" TERM >/dev/null 2>&1 || :
-	done
-
-	[ -z "$l_cleanup_kill_tracked_pids" ] ||
-		zxfer_cleanup_pid_abort_grace_wait
-
-	# Escalate every survivor once, then reap and unregister it. Only a helper
-	# that remains live after KILL failure is retained and reported; this keeps
-	# trap shutdown bounded without promoting a recoverable TERM failure.
-	for l_cleanup_kill_pid in $l_cleanup_kill_tracked_pids; do
-		zxfer_find_cleanup_pid_record "$l_cleanup_kill_pid" || continue
-		if [ "$g_zxfer_cleanup_pid_record_scope" = pgid ] ||
-			kill -s 0 "$l_cleanup_kill_pid" 2>/dev/null; then
-			l_cleanup_kill_status=0
-			zxfer_abort_cleanup_pid "$l_cleanup_kill_pid" KILL ||
-				l_cleanup_kill_status=$?
-			if [ "$l_cleanup_kill_status" -ne 0 ]; then
-				[ -n "$l_cleanup_kill_first_failure_message" ] ||
-					l_cleanup_kill_first_failure_message=$g_zxfer_cleanup_pid_abort_failure_message
-				[ "$l_cleanup_kill_abort_status" -ne 0 ] ||
-					l_cleanup_kill_abort_status=$l_cleanup_kill_status
-				continue
-			fi
-		fi
-		wait "$l_cleanup_kill_pid" 2>/dev/null || :
-		zxfer_unregister_cleanup_pid "$l_cleanup_kill_pid"
-	done
-
-	g_zxfer_cleanup_pid_abort_failure_message=$l_cleanup_kill_first_failure_message
-	return "$l_cleanup_kill_abort_status"
-}
 
 ################################################################################
 # TEMP DIRECTORY SELECTION
@@ -413,7 +169,6 @@ zxfer_discard_runtime_cleanup_state() {
 	g_zxfer_effective_tmpdir=""
 	g_zxfer_effective_tmpdir_requested=""
 	g_zxfer_tmpdir_fallback_note=""
-	g_zxfer_temp_file_group_result=""
 }
 
 # Purpose: Check that PATH is the run root this process created, by the
@@ -568,8 +323,8 @@ zxfer_remove_run_tmp_root() {
 ################################################################################
 
 # Purpose: Check whether a path is one direct child of the private run root.
-# Usage: Runtime allocations are deliberately flat; contained workspaces own
-# their descendants and are removed as one direct-child directory.
+# Usage: Runtime allocations are deliberately flat; private scratch directories
+# own their descendants and are removed as one direct-child directory.
 zxfer_runtime_artifact_path_is_run_root_child() {
 	l_run_root_child_path=$1
 	l_run_root_child_root=${g_zxfer_run_tmp_root:-}
@@ -604,62 +359,11 @@ zxfer_cleanup_runtime_artifact_path() {
 	return 0
 }
 
-# Purpose: Remove a newline-separated list of runtime artifacts.
-# Usage: zxfer_cleanup_runtime_artifact_path_list LIST [RETAIN...]; run-root
-# files and FIFOs share one non-recursive rm, and every other path goes through
-# zxfer_cleanup_runtime_artifact_path. Each non-empty RETAIN is a published
-# artifact whose lifetime continues after this operation. Returns 1 when any
-# other path stays or a retained path is outside the run root.
-zxfer_cleanup_runtime_artifact_path_list() {
-	l_cleanup_list_paths=${1:-}
-	[ "$#" -eq 0 ] || shift
-	l_cleanup_list_retained=""
-	for l_cleanup_list_retain_arg in "$@"; do
-		[ -n "$l_cleanup_list_retain_arg" ] || continue
-		l_cleanup_list_retained=${l_cleanup_list_retained:+$l_cleanup_list_retained$ZXFER_LF}$l_cleanup_list_retain_arg
-	done
-	l_cleanup_list_status=0
-	set --
-
-	while IFS= read -r l_cleanup_list_path || [ -n "$l_cleanup_list_path" ]; do
-		[ -n "$l_cleanup_list_path" ] || continue
-		case $ZXFER_LF$l_cleanup_list_retained$ZXFER_LF in
-		*"$ZXFER_LF$l_cleanup_list_path$ZXFER_LF"*)
-			zxfer_runtime_artifact_path_is_run_root_child "$l_cleanup_list_path" || l_cleanup_list_status=1
-			continue
-			;;
-		esac
-		if zxfer_runtime_artifact_path_is_run_root_child "$l_cleanup_list_path" &&
-			{ [ -f "$l_cleanup_list_path" ] || [ -p "$l_cleanup_list_path" ]; }; then
-			set -- "$@" "$l_cleanup_list_path"
-		elif ! zxfer_cleanup_runtime_artifact_path "$l_cleanup_list_path"; then
-			l_cleanup_list_status=1
-		fi
-	done <<-EOF
-		$l_cleanup_list_paths
-	EOF
-	if [ "$#" -gt 0 ]; then
-		zxfer_run_tmp_root_is_usable_dir || return 1
-		rm -f "$@" 2>/dev/null || l_cleanup_list_status=1
-		for l_cleanup_list_path; do
-			if [ -e "$l_cleanup_list_path" ] ||
-				[ -L "$l_cleanup_list_path" ]; then
-				l_cleanup_list_status=1
-			else
-				g_zxfer_profile_runtime_artifact_paths_cleaned=$((g_zxfer_profile_runtime_artifact_paths_cleaned + 1))
-			fi
-		done
-	fi
-
-	return "$l_cleanup_list_status"
-}
-
 ################################################################################
 # ARTIFACT ALLOCATION AND READBACK
 ################################################################################
 
-# Purpose: Check that a runtime artifact prefix or sibling suffix is a safe
-# ASCII path component.
+# Purpose: Check that a runtime artifact prefix is a safe ASCII path component.
 # Usage: zxfer_is_safe_artifact_token TOKEN; returns 1 on empty, "." or "..",
 # or any character outside [0-9A-Za-z._-].
 zxfer_is_safe_artifact_token() {
@@ -699,20 +403,15 @@ zxfer_create_private_temp_dir() {
 }
 
 # Purpose: Create an empty 0600 scratch file under the per-run temp root.
-# Usage: zxfer_create_runtime_artifact_file [PREFIX [NAME]]; publishes
+# Usage: zxfer_create_runtime_artifact_file [PREFIX]; publishes
 # g_zxfer_runtime_artifact_path_result. The run-root removal covers it. It
 # restores g_zxfer_run_umask afterwards, so callers must not hold a temporary
-# umask across the call. With NAME, PREFIX is a workspace stem basename and
-# the fixed sibling PREFIX.NAME is created once; a collision fails closed.
+# umask across the call.
 zxfer_create_runtime_artifact_file() {
 	l_create_file_prefix=${1:-zxfer-temp}
-	l_create_file_name=${2:-}
 
 	g_zxfer_runtime_artifact_path_result=""
 	zxfer_is_safe_artifact_token "$l_create_file_prefix" || return 1
-	if [ -n "$l_create_file_name" ]; then
-		zxfer_is_safe_artifact_token "$l_create_file_name" || return 1
-	fi
 	zxfer_ensure_run_tmp_root || return "$?"
 	# A root that zxfer_ensure_run_tmp_root did not create here has no recorded
 	# umask. Read it once; never pass umask an empty value (ksh reads 0777).
@@ -733,17 +432,12 @@ zxfer_create_runtime_artifact_file() {
 	set -C
 	l_create_file_status=1
 	while :; do
-		if [ -n "$l_create_file_name" ]; then
-			l_create_file_path="$g_zxfer_run_tmp_root/$l_create_file_prefix.$l_create_file_name"
-		else
-			g_zxfer_run_tmp_counter=$((g_zxfer_run_tmp_counter + 1))
-			l_create_file_path="$g_zxfer_run_tmp_root/$l_create_file_prefix.$g_zxfer_run_tmp_counter"
-		fi
+		g_zxfer_run_tmp_counter=$((g_zxfer_run_tmp_counter + 1))
+		l_create_file_path="$g_zxfer_run_tmp_root/$l_create_file_prefix.$g_zxfer_run_tmp_counter"
 		if { printf '' >"$l_create_file_path"; } 2>/dev/null; then
 			l_create_file_status=0
 			break
 		fi
-		[ -z "$l_create_file_name" ] || break
 		[ -e "$l_create_file_path" ] || [ -L "$l_create_file_path" ] || break
 	done
 	[ "$l_create_file_noclobber_was_set" -eq 1 ] || set +C
@@ -751,52 +445,6 @@ zxfer_create_runtime_artifact_file() {
 	[ "$l_create_file_status" -eq 0 ] || return 1
 	g_zxfer_profile_runtime_artifact_files_created=$((g_zxfer_profile_runtime_artifact_files_created + 1))
 	g_zxfer_runtime_artifact_path_result=$l_create_file_path
-}
-
-# Purpose: Allocate a named file family without a directory or extra process.
-# Usage: zxfer_create_runtime_artifact_workspace PREFIX [NAME...]; publishes the
-# primary file/stem in g_zxfer_runtime_artifact_path_result and every path in
-# g_zxfer_temp_file_group_result. Siblings are STEM.NAME; every file uses the
-# existing exclusive 0600 allocator. Retain both results before another call.
-# Returns: Nonzero with empty results after releasing a partial family.
-zxfer_create_runtime_artifact_workspace() {
-	g_zxfer_temp_file_group_result=""
-	g_zxfer_runtime_artifact_path_result=""
-	[ "$#" -ge 1 ] || return 1
-	l_workspace_prefix=$1
-	shift
-	for l_workspace_name; do
-		zxfer_is_safe_artifact_token "$l_workspace_name" || return 1
-	done
-	# A subshell may release its primary but retain a cache sibling. Check
-	# requested names before creating any sibling; this also works under set -f.
-	while :; do
-		zxfer_get_temp_file "$l_workspace_prefix" || return "$?"
-		l_workspace_stem=$g_zxfer_runtime_artifact_path_result
-		l_workspace_taken=""
-		for l_workspace_name; do
-			[ ! -e "$l_workspace_stem.$l_workspace_name" ] &&
-				[ ! -L "$l_workspace_stem.$l_workspace_name" ] || l_workspace_taken=1
-		done
-		[ -n "$l_workspace_taken" ] || break
-		l_workspace_status=0
-		zxfer_cleanup_runtime_artifact_path "$l_workspace_stem" || l_workspace_status=$?
-		g_zxfer_runtime_artifact_path_result=""
-		[ "$l_workspace_status" -eq 0 ] || return "$l_workspace_status"
-	done
-	l_workspace_paths=$l_workspace_stem
-	for l_workspace_name; do
-		zxfer_get_temp_file "${l_workspace_stem##*/}" "$l_workspace_name" || {
-			l_workspace_status=$?
-			zxfer_cleanup_runtime_artifact_path_list "$l_workspace_paths" >/dev/null 2>&1 || :
-			g_zxfer_temp_file_group_result=""
-			g_zxfer_runtime_artifact_path_result=""
-			return "$l_workspace_status"
-		}
-		l_workspace_paths=$l_workspace_paths$ZXFER_LF$g_zxfer_runtime_artifact_path_result
-	done
-	g_zxfer_temp_file_group_result=$l_workspace_paths
-	g_zxfer_runtime_artifact_path_result=$l_workspace_stem
 }
 
 # Purpose: Reuse a run-root scratch file or allocate a fresh one.
@@ -901,10 +549,10 @@ zxfer_read_runtime_artifact_file_trimmed() {
 }
 
 # Purpose: Allocate one scratch file under the run root, or stop the run.
-# Usage: zxfer_get_temp_file [PREFIX [NAME]]; same allocation contract as
+# Usage: zxfer_get_temp_file [PREFIX]; same allocation contract as
 # zxfer_create_runtime_artifact_file, but reports allocation failure centrally.
 zxfer_get_temp_file() {
-	zxfer_create_runtime_artifact_file "${1:-zxfer-temp}" "${2:-}" ||
+	zxfer_create_runtime_artifact_file "${1:-zxfer-temp}" ||
 		zxfer_throw_error "Error creating temporary file." "$?"
 	zxfer_echoV "New temporary file: $g_zxfer_runtime_artifact_path_result"
 	return 0

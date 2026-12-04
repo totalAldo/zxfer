@@ -774,40 +774,26 @@ test_remote_hosts_ignore_inherited_transport_and_capability_state() {
 		fail "Unable to write socket-aware mock ssh."
 	SSH_LOG="$CASE_DIR/ssh_inherited.log"
 	: >"$SSH_LOG"
-	l_records="zfs$(printf '\t')0$(printf '\t')/planted/zfs"
+	l_tab=$(printf '\t')
+	l_records="zfs${l_tab}0${l_tab}/planted/zfs"
 
 	(
-		g_zxfer_ssh_origin_spec=localhost
-		g_zxfer_ssh_origin_host=planted.invalid
-		g_zxfer_ssh_origin_wrapper="'planted-wrapper'"
+		g_zxfer_ssh_shell_host_result=planted.invalid
+		g_zxfer_ssh_wrapper_result="'planted-wrapper'"
 		g_ssh_origin_control_socket="$CASE_DIR/planted-origin.sock"
-		g_zxfer_ssh_target_spec=127.0.0.1
-		g_zxfer_ssh_target_host=planted.invalid
-		g_zxfer_ssh_target_wrapper="'planted-wrapper'"
 		g_ssh_target_control_socket="$CASE_DIR/planted-target.sock"
 		g_zxfer_ssh_transport_ready=1
 		g_zxfer_ssh_policy_options=""
-		g_origin_remote_capabilities_host=localhost
-		g_origin_remote_capabilities_tools=zfs
-		g_origin_remote_capabilities_os=PlantedOS
-		g_origin_remote_capabilities_tool_records=$l_records
-		g_target_remote_capabilities_host=127.0.0.1
-		g_target_remote_capabilities_tools=zfs
-		g_target_remote_capabilities_os=PlantedOS
-		g_target_remote_capabilities_tool_records=$l_records
+		g_zxfer_remote_os_cache="localhost${l_tab}PlantedOS
+127.0.0.1${l_tab}PlantedOS"
+		g_zxfer_remote_tool_cache="localhost${l_tab}${l_records}
+127.0.0.1${l_tab}${l_records}"
 		g_origin_cmd_zfs=/planted/zfs
 		g_target_cmd_zfs=/planted/zfs
-		export g_zxfer_ssh_origin_spec g_zxfer_ssh_origin_host \
-			g_zxfer_ssh_origin_wrapper g_ssh_origin_control_socket \
-			g_zxfer_ssh_target_spec g_zxfer_ssh_target_host \
-			g_zxfer_ssh_target_wrapper g_ssh_target_control_socket \
+		export g_zxfer_ssh_shell_host_result g_zxfer_ssh_wrapper_result \
+			g_ssh_origin_control_socket g_ssh_target_control_socket \
 			g_zxfer_ssh_transport_ready g_zxfer_ssh_policy_options \
-			g_origin_remote_capabilities_host g_origin_remote_capabilities_tools \
-			g_origin_remote_capabilities_os \
-			g_origin_remote_capabilities_tool_records \
-			g_target_remote_capabilities_host g_target_remote_capabilities_tools \
-			g_target_remote_capabilities_os \
-			g_target_remote_capabilities_tool_records \
+			g_zxfer_remote_os_cache g_zxfer_remote_tool_cache \
 			g_origin_cmd_zfs g_target_cmd_zfs
 		planning_run_remote_zxfer "$FIXTURE_DIR/noop" -O localhost -T 127.0.0.1 \
 			-R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"

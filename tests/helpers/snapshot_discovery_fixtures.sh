@@ -2,9 +2,8 @@
 # shellcheck shell=sh
 #
 # The unit fixture of tests/test_zxfer_snapshot_discovery.sh: fake
-# parallel, ssh and awk executables, a canned no-op-proof destination
-# producer, and reset helpers for discovery options, remote capabilities,
-# helper commands and discovery results.
+# parallel, ssh and awk executables, and reset helpers for discovery options,
+# remote capabilities, helper commands and discovery results.
 #
 # shellcheck disable=SC2030,SC2031,SC2034,SC2154,SC2317,SC2329
 
@@ -37,45 +36,6 @@ printf '%s\n' "$@"
 exit 0
 EOF
 	chmod +x "$l_path"
-}
-
-zxfer_test_start_fast_noop_destination_fifo_producer() {
-	l_fifo=$1
-	l_err_file=$2
-	l_status_file=$3
-	l_raw_file=$4
-	l_payload=${ZXFER_TEST_FAST_NOOP_DESTINATION_SORTED-}
-	l_raw_payload=${ZXFER_TEST_FAST_NOOP_DESTINATION_RAW-}
-	l_err_payload=${ZXFER_TEST_FAST_NOOP_DESTINATION_STDERR-}
-	l_list_status=${ZXFER_TEST_FAST_NOOP_DESTINATION_LIST_STATUS:-0}
-	l_stream_status=${ZXFER_TEST_FAST_NOOP_DESTINATION_STREAM_STATUS:-${ZXFER_TEST_FAST_NOOP_DESTINATION_SORT_STATUS:-${ZXFER_TEST_FAST_NOOP_DESTINATION_NORMALIZE_STATUS:-0}}}
-
-	if [ "${ZXFER_TEST_FAST_NOOP_DESTINATION_SETUP_STATUS:-0}" -ne 0 ]; then
-		return "$ZXFER_TEST_FAST_NOOP_DESTINATION_SETUP_STATUS"
-	fi
-
-	(
-		if [ -n "$l_payload" ]; then
-			printf '%s\n' "$l_payload" >"$l_fifo"
-		else
-			: >"$l_fifo"
-		fi
-		if [ -n "$l_err_payload" ]; then
-			printf '%s\n' "$l_err_payload" >"$l_err_file"
-		else
-			: >"$l_err_file"
-		fi
-		if [ -n "$l_raw_file" ] && [ -n "$l_raw_payload" ]; then
-			printf '%s\n' "$l_raw_payload" >"$l_raw_file"
-		fi
-		printf '%s\n' "$l_list_status" >"$l_status_file"
-		case $l_stream_status in
-		'' | *[!0123456789]*) printf '%s\n' "$l_stream_status" >"$l_status_file" ;;
-		*) exit "$l_stream_status" ;;
-		esac
-	) &
-	g_last_background_pid=$!
-	zxfer_register_cleanup_pid "$g_last_background_pid" "test destination snapshot no-op proof helper"
 }
 
 # Purpose: Write the parallel and ssh stand-ins the discovery cases share.
@@ -114,8 +74,7 @@ zxfer_test_reset_snapshot_discovery_option_fixture() {
 # Usage: Called by zxfer_test_snapshot_discovery_fixture_setup so remote
 # capability tests never share probe state.
 zxfer_test_reset_snapshot_discovery_remote_capability_fixture() {
-	g_origin_remote_capabilities_host=""
-	g_target_remote_capabilities_host=""
+	zxfer_reset_remote_host_state
 }
 
 # Purpose: Reset fake helper commands and rendered-command state.
@@ -142,17 +101,11 @@ zxfer_test_reset_snapshot_discovery_command_fixture() {
 # Usage: Called by zxfer_test_snapshot_discovery_fixture_setup before cache
 # and orchestration behavior tests.
 zxfer_test_reset_snapshot_discovery_result_fixture() {
-	g_recursive_source_list=""
-	g_recursive_source_dataset_list=""
-	g_zxfer_source_snapshot_record_cache_file=""
-	g_zxfer_destination_snapshot_record_cache_file=""
+	zxfer_reset_snapshot_discovery_session_state
 	g_recursive_dest_list=""
-	g_recursive_destination_extra_dataset_list=""
-	g_zxfer_recursive_dataset_list_result=""
 	g_ssh_origin_control_socket=""
 	g_ssh_target_control_socket=""
 	g_last_background_pid=""
-	g_source_snapshot_list_pid=""
 }
 
 # Purpose: Reset every discovery input and output before a case.

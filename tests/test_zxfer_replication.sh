@@ -396,24 +396,32 @@ test_iteration_list_split_failure_clears_previous_result() {
 	g_recursive_source_list="tank/src
 tank/src/child"
 	g_zxfer_replication_iteration_list_result="stale"
+	g_zxfer_replication_preflight_list_result="stale-preflight"
 	g_zxfer_source_snapshot_record_cache_file="$TEST_TMPDIR/split_failure_source.records"
 	g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/split_failure_destination.records"
 	printf '%s\n' "tank/src@snap1	111" "tank/src/child@snap1	222" >"$g_zxfer_source_snapshot_record_cache_file"
 	: >"$g_zxfer_destination_snapshot_record_cache_file"
+	l_real_awk=${g_cmd_awk:-awk}
+	l_fail_plan_awk="$TEST_TMPDIR/fail_plan_awk.sh"
+	# shellcheck disable=SC2016 # Wrapper expands ZXFER_AWK_SLICE_BASE at runtime.
+	printf '#!/bin/sh\n[ -z "${ZXFER_AWK_SLICE_BASE:-}" ] || exit 7\nexec "%s" "$@"\n' \
+		"$l_real_awk" >"$l_fail_plan_awk"
+	chmod +x "$l_fail_plan_awk"
 
 	output=$(
-		sort() { return 7; }
+		g_cmd_awk=$l_fail_plan_awk
 		build_status=0
 		zxfer_build_replication_iteration_list 0 "$g_recursive_source_list" || build_status=$?
-		printf 'status=%s published=<%s> slices=<%s>\n' "$build_status" \
-			"$g_zxfer_replication_iteration_list_result" "$g_zxfer_snapshot_slice_records"
+		printf 'status=%s published=<%s> preflight=<%s> slices=<%s>\n' "$build_status" \
+			"$g_zxfer_replication_iteration_list_result" \
+			"$g_zxfer_replication_preflight_list_result" "$g_zxfer_snapshot_slice_records"
 	)
 
-	assertEquals "A failed record split must propagate its status and publish neither the list nor slices." \
-		"status=7 published=<> slices=<>" "$output"
+	assertEquals "A failed snapshot-plan pass must propagate its status and publish neither queues nor slices." \
+		"status=7 published=<> preflight=<> slices=<>" "$output"
 }
 
-test_iteration_list_skips_grouped_split_for_single_dataset_without_grandfather() {
+test_iteration_list_prepares_snapshot_plans_for_single_and_multi_queues() {
 	output=$(
 		(
 			g_option_g_grandfather_protection=""
@@ -424,38 +432,47 @@ test_iteration_list_skips_grouped_split_for_single_dataset_without_grandfather()
 			g_zxfer_snapshot_slice_destination="backup/old"
 			zxfer_prepare_snapshot_plans() {
 				printf 'prepare:%s\n' "$(printf '%s' "$1" | tr '\n' '|')"
-				g_zxfer_snapshot_slice_records="prepared"
+				if [ -n "$1" ]; then
+					g_zxfer_snapshot_slice_records="prepared"
+				else
+					zxfer_forget_snapshot_slices
+				fi
 			}
 
 			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
-			printf 'single_no_g=%s|list=<%s>|slices=<%s:%s:%s:%s>\n' "$?" \
+			printf 'single_no_g=%s|list=<%s>|slices=<%s>\n' "$?" \
 				"$g_zxfer_replication_iteration_list_result" \
-				"$g_zxfer_snapshot_slice_records" "$g_zxfer_snapshot_slice_key" \
-				"$g_zxfer_snapshot_slice_source" "$g_zxfer_snapshot_slice_destination"
+				"$g_zxfer_snapshot_slice_records"
 
 			g_option_g_grandfather_protection=30
 			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
-			printf 'single_with_g=%s|slices=<%s>\n' "$?" "$g_zxfer_snapshot_slice_records"
+			printf 'single_with_g=%s|preflight=<%s>|slices=<%s>\n' "$?" \
+				"$g_zxfer_replication_preflight_list_result" "$g_zxfer_snapshot_slice_records"
 
 			g_option_g_grandfather_protection=""
 			g_recursive_source_list="tank/src
 tank/src/child"
 			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
 			printf 'multi_no_g=%s|slices=<%s>\n' "$?" "$g_zxfer_snapshot_slice_records"
+
+			zxfer_build_replication_iteration_list 0 ""
+			printf 'empty=%s|list=<%s>|slices=<%s:%s>\n' "$?" \
+				"$g_zxfer_replication_iteration_list_result" \
+				"$g_zxfer_snapshot_slice_records" "$g_zxfer_snapshot_slice_key"
 		)
 	)
 
-	assertContains "A single-dataset non--g queue should publish its row and clear stale snapshot slices." \
-		"$output" "single_no_g=0|list=<1${ZXFER_TAB}tank/src>|slices=<:::>"
-	assertNotContains "A single-dataset non--g queue should skip zxfer_prepare_snapshot_plans." \
+	assertContains "A single-dataset non--g queue should prepare its plan through the unified planner." \
 		"$output" "prepare:1${ZXFER_TAB}tank/src
-single_no_g="
-	assertContains "A single-dataset -g queue should still prepare grouped snapshot plans." \
+single_no_g=0|list=<1${ZXFER_TAB}tank/src>|slices=<prepared>"
+	assertContains "A single-dataset -g queue should publish preflight rows and prepare its plan." \
 		"$output" "prepare:1${ZXFER_TAB}tank/src
-single_with_g=0|slices=<prepared>"
-	assertContains "A multi-dataset non--g queue should still prepare grouped snapshot plans." \
+single_with_g=0|preflight=<1${ZXFER_TAB}tank/src>|slices=<prepared>"
+	assertContains "A multi-dataset queue should prepare grouped snapshot plans." \
 		"$output" "prepare:1${ZXFER_TAB}tank/src|2${ZXFER_TAB}tank/src/child
 multi_no_g=0|slices=<prepared>"
+	assertContains "An empty queue should clear stale snapshot slices." \
+		"$output" "empty=0|list=<>|slices=<:>"
 }
 
 test_full_send_queue_waits_before_rescanning_deferred_rows() {
@@ -502,25 +519,43 @@ rows read 3" "$output"
 }
 
 test_grandfather_preflight_reuses_full_queue_positions_in_original_snapshot_order() {
+	g_initial_source=tank/src
+	g_option_R_recursive=$g_initial_source
 	g_option_g_grandfather_protection=30
+	g_recursive_source_dataset_list="tank/src
+tank/src/a
+tank/src/p"
 	l_snapshot_sources="tank/src/z
 tank/src/a"
-	g_zxfer_replication_iteration_list_result="1	tank/src
-2	tank/src/a
-3	tank/src/p
-4	tank/src/z"
 	log="$TEST_TMPDIR/preflight_projection.log"
 	: >"$log"
+	l_awk_log="$TEST_TMPDIR/preflight_projection_awk.log"
+	: >"$l_awk_log"
+	l_real_awk=${g_cmd_awk:-awk}
+	l_counting_awk="$TEST_TMPDIR/preflight_counting_awk.sh"
+	cat >"$l_counting_awk" <<EOF
+#!/bin/sh
+printf 'awk\n' >>"$l_awk_log"
+exec "$l_real_awk" "\$@"
+EOF
+	chmod +x "$l_counting_awk"
+
 	(
 		PREFLIGHT_LOG=$log
-		zxfer_build_replication_iteration_list() { exit 91; }
+		g_cmd_awk=$l_counting_awk
+		zxfer_prepare_snapshot_plans() {
+			g_zxfer_snapshot_slice_records=prepared
+		}
+		zxfer_build_replication_iteration_list 1 "$l_snapshot_sources"
+		# Preflight consumes the already-projected rows with zero second awk pass.
+		g_cmd_awk=false
 		zxfer_inspect_delete_snap() {
 			printf '%s:%s:%s\n' "$1" "$2" "$g_zxfer_snapshot_slice_key" >>"$PREFLIGHT_LOG"
 		}
-		g_zxfer_snapshot_slice_records=prepared
-		g_initial_source=tank/src
-		zxfer_perform_grandfather_protection_checks "$l_snapshot_sources"
+		zxfer_perform_grandfather_protection_checks
 	)
+	assertEquals "Combined queue and -g preflight projection should run awk once." \
+		1 "$(wc -l <"$l_awk_log" | tr -d ' ')"
 	assertEquals "Preflight reuses plans in snapshot-work order, omitting property-only rows." \
 		"0:tank/src/z:4
 0:tank/src/a:2" "$(cat "$log")"
@@ -545,13 +580,13 @@ tank/src/extra"
 	zxfer_test_stage_source_records "tank/src/z@send	101
 tank/src/a@send	102"
 	g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/preflight_destination.records"
-	printf 'backup/src/extra@old\t103\n' >"$g_zxfer_destination_snapshot_record_cache_file"
+	printf 'backup/src/extra@old\t103\t1700000001\n' >"$g_zxfer_destination_snapshot_record_cache_file"
 
 	output=$(
 		zxfer_enforce_destination_divergence_contract() {
 			printf 'inspect %s at %s\n' "$1" "$g_zxfer_snapshot_slice_key"
 		}
-		zxfer_prepare_snapshot_delete_creation_state() { printf 'protect %s\n' "$g_zxfer_plan_destroy_target"; }
+		zxfer_enforce_grandfather_protection_for_plan() { printf 'protect %s\n' "$g_zxfer_plan_destroy_target"; }
 		zxfer_process_replication_ready_queue() { printf 'queue\n%s\n' "$1"; }
 		zxfer_copy_filesystems
 	)
@@ -712,7 +747,7 @@ test_copy_filesystems_rethrows_post_seed_queue_dedupe_failures() {
 		"$(cat "$log")" "skip=1"
 }
 
-test_grandfather_prepass_batches_creation_checks_and_reuses_verdicts_in_delete_pass() {
+test_grandfather_prepass_reuses_discovery_creation_epochs_and_single_date_read() {
 	l_now=$(date +%s)
 	l_older_epoch=$((l_now - 4 * 86400))
 	l_common_epoch=$((l_now - 2 * 86400))
@@ -738,14 +773,14 @@ tank/src/b"
 		g_zxfer_source_snapshot_record_cache_file="$TEST_TMPDIR/g_batch_src.records"
 		g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/g_batch_dst.records"
 		printf '%s\n' \
-			"tank/src@snap2	12" "tank/src@snap1	11" \
-			"tank/src/a@snap2	22" "tank/src/a@snap1	21" \
-			"tank/src/b@snap2	32" "tank/src/b@snap1	31" \
+			"tank/src@snap1	11" "tank/src@snap2	12" \
+			"tank/src/a@snap1	21" "tank/src/a@snap2	22" \
+			"tank/src/b@snap1	31" "tank/src/b@snap2	32" \
 			>"$g_zxfer_source_snapshot_record_cache_file"
 		printf '%s\n' \
-			"backup/src@snap1	11" "backup/src@old	19" \
-			"backup/src/a@snap1	21" "backup/src/a@newer	29" \
-			"backup/src/b@snap1	31" "backup/src/b@old	39" \
+			"backup/src@snap1	11	$l_common_epoch" "backup/src@old	19	$l_older_epoch" \
+			"backup/src/a@snap1	21	$l_common_epoch" "backup/src/a@newer	29	$l_newer_epoch" \
+			"backup/src/b@snap1	31	$l_common_epoch" "backup/src/b@old	39	$l_older_epoch" \
 			>"$g_zxfer_destination_snapshot_record_cache_file"
 
 		date() {
@@ -754,11 +789,7 @@ tank/src/b"
 		}
 		zxfer_run_destination_zfs_cmd() {
 			printf '%s\n' "$*" >>"$l_zfs_log"
-			[ "$1" = get ] || return 0
-			printf 'backup/src@snap1\t%s\nbackup/src@old\t%s\nbackup/src/a@snap1\t%s\nbackup/src/a@newer\t%s\nbackup/src/b@snap1\t%s\nbackup/src/b@old\t%s\n' \
-				"$l_common_epoch" "$l_older_epoch" \
-				"$l_common_epoch" "$l_newer_epoch" \
-				"$l_common_epoch" "$l_older_epoch"
+			return 0
 		}
 		zxfer_reconcile_live_destination_snapshot_state() { :; }
 		zxfer_destination_exists() { return 0; }
@@ -770,8 +801,8 @@ tank/src/b"
 	)
 	l_run_status=$?
 	assertEquals "Multi-dataset -d -F -g pre-pass and delete pass should succeed." 0 "$l_run_status"
-	assertEquals "Pre-pass and delete pass combined should issue exactly one batched zfs get creation." \
-		1 "$(grep -c '^get -H -o name,value -p creation ' "$l_zfs_log")"
+	assertEquals "Pre-pass and delete pass must issue zero separate zfs get creation queries." \
+		0 "$(grep -c '^get -H -o name,value -p creation ' "$l_zfs_log")"
 	assertEquals "Pre-pass and delete pass combined should read date +%s once." \
 		1 "$(wc -l <"$l_date_log" | tr -d ' ')"
 	assertEquals "All three datasets should destroy their extra snapshots." \
@@ -789,7 +820,7 @@ test_grandfather_prepass_preserves_turn_order_and_failure_context_on_divergence_
 	l_zfs_log="$TEST_TMPDIR/g_order_zfs.log"
 	l_date_log="$TEST_TMPDIR/g_order_date.log"
 
-	# Case 1: Row 1 diverges -> fails before any -g creation query or date call.
+	# Case 1: Row 1 diverges -> fails before any -g creation check or date call.
 	: >"$l_zfs_log"
 	: >"$l_date_log"
 	l_case1_status=0
@@ -808,7 +839,8 @@ tank/src/a"
 			g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/g_ord1_dst.records"
 			printf '%s\n' "tank/src@snap1	11" "tank/src/a@snap1	21" \
 				>"$g_zxfer_source_snapshot_record_cache_file"
-			printf '%s\n' "backup/src@snap1	99" "backup/src/a@snap1	21" "backup/src/a@old	29" \
+			printf '%s\n' "backup/src@snap1	99	$l_young_epoch" \
+				"backup/src/a@snap1	21	$l_young_epoch" "backup/src/a@old	29	$l_old_epoch" \
 				>"$g_zxfer_destination_snapshot_record_cache_file"
 			date() {
 				printf '%s\n' "$*" >>"$l_date_log"
@@ -825,13 +857,13 @@ tank/src/a"
 				exit "${2:-1}"
 			}
 			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
-			zxfer_perform_grandfather_protection_checks "$g_recursive_source_list"
+			zxfer_perform_grandfather_protection_checks
 		) 2>&1
 	) || l_case1_status=$?
 	assertEquals "Row 1 divergence must fail closed." 1 "$l_case1_status"
 	assertContains "Row 1 divergence must report row 1 context." \
 		"$l_case1_out" "ERR|src=tank/src|dst=backup/src|stage=divergence reconciliation|"
-	assertEquals "Row 1 divergence must trigger zero zfs creation queries." "" "$(cat "$l_zfs_log")"
+	assertEquals "Row 1 divergence must trigger zero zfs commands." "" "$(cat "$l_zfs_log")"
 	assertEquals "Row 1 divergence must trigger zero date calls." "" "$(cat "$l_date_log")"
 
 	# Case 2: Row 1 -g refusal fires with row 1 context before row 2 divergence.
@@ -852,14 +884,14 @@ tank/src/a"
 			g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/g_ord2_dst.records"
 			printf '%s\n' "tank/src@snap1	11" "tank/src/a@snap1	21" \
 				>"$g_zxfer_source_snapshot_record_cache_file"
-			printf '%s\n' "backup/src@snap1	11" "backup/src@old	19" "backup/src/a@snap1	99" \
+			printf '%s\n' "backup/src@snap1	11	$l_young_epoch" \
+				"backup/src@old	19	$l_old_epoch" "backup/src/a@snap1	99	$l_young_epoch" \
 				>"$g_zxfer_destination_snapshot_record_cache_file"
 			date() {
 				[ "$1" = "+%s" ] && printf '%s\n' "$l_now" || printf 'Thu Jan 1\n'
 			}
 			zxfer_run_destination_zfs_cmd() {
 				printf '%s\n' "$*" >>"$l_zfs_log"
-				printf 'backup/src@snap1\t%s\nbackup/src@old\t%s\n' "$l_young_epoch" "$l_old_epoch"
 			}
 			zxfer_throw_usage_error() {
 				printf 'USAGE|src=%s|dst=%s|msg=%s\n' \
@@ -874,7 +906,7 @@ tank/src/a"
 				exit "${2:-1}"
 			}
 			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
-			zxfer_perform_grandfather_protection_checks "$g_recursive_source_list"
+			zxfer_perform_grandfather_protection_checks
 		) 2>&1
 	) || l_case2_status=$?
 	assertEquals "Row 1 -g refusal must stop with usage status 2." 2 "$l_case2_status"
@@ -884,11 +916,11 @@ tank/src/a"
 		"$l_case2_out" "Snapshot name: backup/src@old"
 	assertNotContains "Row 2 divergence must never fire ahead of row 1's -g refusal." \
 		"$l_case2_out" "backup/src/a"
-	assertFalse "Non-converging diverged row 2 must not be queried in the batch." \
-		"grep -Fq 'backup/src/a' '$l_zfs_log'"
+	assertEquals "Row 1 -g refusal must issue zero zfs commands." "" "$(cat "$l_zfs_log")"
 
 	# Case 3: Row 1 passes -g, row 2 diverges before row 3's -g refusal fires.
 	: >"$l_zfs_log"
+	: >"$l_date_log"
 	l_case3_status=0
 	l_case3_out=$(
 		(
@@ -906,17 +938,16 @@ tank/src/b"
 			g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/g_ord3_dst.records"
 			printf '%s\n' "tank/src@snap1	11" "tank/src/a@snap1	21" "tank/src/b@snap1	31" \
 				>"$g_zxfer_source_snapshot_record_cache_file"
-			printf '%s\n' "backup/src@snap1	11" "backup/src@young	19" \
-				"backup/src/a@snap1	99" \
-				"backup/src/b@snap1	31" "backup/src/b@old	39" \
+			printf '%s\n' "backup/src@snap1	11	$l_young_epoch" "backup/src@young	19	$l_young_epoch" \
+				"backup/src/a@snap1	99	$l_young_epoch" \
+				"backup/src/b@snap1	31	$l_young_epoch" "backup/src/b@old	39	$l_old_epoch" \
 				>"$g_zxfer_destination_snapshot_record_cache_file"
 			date() {
+				printf '%s\n' "$*" >>"$l_date_log"
 				[ "$1" = "+%s" ] && printf '%s\n' "$l_now" || printf 'Thu Jan 1\n'
 			}
 			zxfer_run_destination_zfs_cmd() {
 				printf '%s\n' "$*" >>"$l_zfs_log"
-				printf 'backup/src@snap1\t%s\nbackup/src@young\t%s\nbackup/src/b@snap1\t%s\nbackup/src/b@old\t%s\n' \
-					"$l_young_epoch" "$l_young_epoch" "$l_young_epoch" "$l_old_epoch"
 			}
 			zxfer_throw_usage_error() {
 				printf 'USAGE|src=%s|dst=%s\n' \
@@ -930,14 +961,15 @@ tank/src/b"
 				exit "${2:-1}"
 			}
 			zxfer_build_replication_iteration_list 0 "$g_recursive_source_list"
-			zxfer_perform_grandfather_protection_checks "$g_recursive_source_list"
+			zxfer_perform_grandfather_protection_checks
 		) 2>&1
 	) || l_case3_status=$?
 	assertEquals "Row 2 divergence must fail before row 3's deferred -g refusal." 1 "$l_case3_status"
 	assertEquals "Row 2 divergence must carry row 2's failure context and stage." \
 		"ERR|src=tank/src/a|dst=backup/src/a|stage=divergence reconciliation" "$l_case3_out"
-	assertEquals "Row 1's lazy batch should have issued exactly one zfs get creation." \
-		1 "$(grep -c '^get ' "$l_zfs_log")"
+	assertEquals "Row 1's -g check must issue zero zfs commands." "" "$(cat "$l_zfs_log")"
+	assertEquals "Row 1's -g check should read date +%s once." \
+		1 "$(wc -l <"$l_date_log" | tr -d ' ')"
 }
 
 test_grandfather_verbose_and_unsupported_scan_after_newsnap() {

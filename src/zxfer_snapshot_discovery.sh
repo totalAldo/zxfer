@@ -37,55 +37,55 @@
 
 # Module contract:
 # owns globals: the source listing's command, PID and remote parallel
-#   helper (g_source_snapshot_list_*, g_origin_parallel_cmd, _host), the fast
-#   no-op proof's destination listing and optional pre-sorted listing handed to
-#   full discovery (g_zxfer_snapshot_discovery_destination_listing_file,
-#   g_zxfer_snapshot_discovery_destination_sorted_file), the destination
-#   listing stderr scratch file, the staged snapshot record files
-#   (g_zxfer_source_snapshot_record_cache_file,
+#   helper (g_source_snapshot_list_*, g_origin_parallel_cmd, _host), the
+#   reusable run-root scratch files (g_zxfer_destination_listing_error_file,
+#   g_zxfer_discovery_*), the discovery pass generation counter
+#   (g_zxfer_snapshot_discovery_generation), the missing-root marker
+#   (g_zxfer_destination_listing_root_missing), the staged snapshot record
+#   files (g_zxfer_source_snapshot_record_cache_file,
 #   g_zxfer_destination_snapshot_record_cache_file), the recursive work lists
 #   (g_recursive_source_list, g_recursive_source_dataset_list,
 #   g_recursive_destination_extra_dataset_list), and the in-shell results
 #   g_zxfer_parallel_source_job_check_result,
-#   g_zxfer_snapshot_discovery_failure_result,
-#   g_zxfer_snapshot_delta_counts_result, and
-#   g_zxfer_recursive_dataset_list_result; also ZXFER_SNAPSHOT_RECORD_AWK and
+#   g_zxfer_snapshot_discovery_failure_result, and
+#   g_zxfer_snapshot_delta_counts_result; also ZXFER_SNAPSHOT_RECORD_AWK and
 #   ZXFER_SOURCE_DISCOVERY_SENTINEL.
 # reads globals: discovery options (-R, -j, -x, -z, -O, -T, -P, -o, -U, -d,
 #   -v, -V), g_initial_source, g_destination, the source and destination zfs,
 #   awk, parallel and compression commands, and profiling state.
 # mutates caches: the destination existence cache and dataset inventory,
 #   through the destination-state helpers.
-# returns via stdout: reversed record files and the -v/-V delta report;
-#   launches registered background producers.
+# returns via stdout: the -v/-V delta report; launches registered background
+#   producers.
 # Source command builders publish quoting's g_zxfer_shell_command_result;
 # launchers retain it before producer preparation can render another command.
 #
-# zxfer_get_zfs_list first tries the fast recursive no-op proof, then runs
-# full discovery. The fast proof has one owner for allocation, producer waits,
-# validation, publication and release; only its raw-listing handoff (and,
-# without -x when normalization succeeded, its pre-sorted destination listing)
-# survives a fallback. Full discovery starts the creation-ordered source listing while
-# the destination is listed, the diff that publishes the work lists, and the
-# record files per-dataset planning reads. Every destination listing runs
-# through zxfer_run_destination_zfs_cmd, so a -T target is listed like a local
-# destination, over its ssh control master.
+# zxfer_run_snapshot_discovery is the single owner for recursive no-op proof
+# and full discovery. When eligible for the fast proof, it runs the unordered
+# source listing in the background while listing and normalizing the
+# destination once in the foreground; if the streams differ, full discovery
+# runs only the creation-ordered source listing and reuses the destination
+# raw and mapped files already staged in this owner. Every destination listing
+# runs through zxfer_run_destination_zfs_cmd, so a -T target is listed like a
+# local destination, over its ssh control master.
 #
-# Discovery stages at most one flat snapshot record file per side
-# ("dataset@snapshot<TAB>guid" rows) inside the 0700 run-private temp root:
-# g_zxfer_source_snapshot_record_cache_file (newest first) and
-# g_zxfer_destination_snapshot_record_cache_file. Those files are the
-# snapshot-record index that per-dataset planning reads. They are never
-# legitimately mutated afterwards, so a staged file that cannot be read is
-# corrupted run-private state and aborts the run.
+# Discovery stages at most one flat snapshot record file per side inside the
+# 0700 run-private temp root: g_zxfer_source_snapshot_record_cache_file
+# ("dataset@snapshot<TAB>guid", oldest first in creation order) and
+# g_zxfer_destination_snapshot_record_cache_file ("dataset@snapshot<TAB>guid"
+# or "dataset@snapshot<TAB>guid<TAB>creation" under -d). Those files are the
+# snapshot-record index that per-dataset planning reads. Spent transient
+# scratch files are truncated in-shell and removed once when zxfer_trap_exit
+# deletes the run root.
 
 ################################################################################
 # SOURCE AND DESTINATION LISTING COMMANDS AND PRODUCERS
 ################################################################################
 
-# Awk program over snapshot records (dataset@snapshot<TAB>guid). When
-# ZXFER_AWK_DESTINATION_DATASET is set, a record for it or a descendant is
-# rewritten to the same path under ZXFER_AWK_INITIAL_SOURCE. When
+# Awk program over snapshot records (dataset@snapshot<TAB>guid[<TAB>creation]).
+# Strips any optional 3rd creation column so diffing compares exact name/guid
+# identities. When ZXFER_AWK_DESTINATION_DATASET is set, a record for it or a
+# descendant is rewritten to the same path under ZXFER_AWK_INITIAL_SOURCE. When
 # ZXFER_AWK_EXCLUDE_PATTERN is set, records whose dataset matches it are
 # dropped. Inputs travel through ENVIRON so awk -v never interprets backslash
 # escapes (such as \. in -x patterns).
@@ -98,6 +98,13 @@ BEGIN {
 }
 {
 	record = $0
+	tab_pos = index(record, "\t")
+	if (tab_pos > 0) {
+		rest = substr(record, tab_pos + 1)
+		tab2 = index(rest, "\t")
+		if (tab2 > 0)
+			record = substr(record, 1, tab_pos + tab2 - 1)
+	}
 	if (destination_dataset != "" && index(record, destination_dataset) == 1) {
 		suffix = substr(record, length(destination_dataset) + 1)
 		if (substr(suffix, 1, 1) == "@" || substr(suffix, 1, 1) == "/")
@@ -125,9 +132,23 @@ ZXFER_SOURCE_DISCOVERY_SENTINEL='@@ZXFER_SOURCE_SNAPSHOT_DISCOVERY_COMPLETE@@'
 # composition root before any discovery pass.
 zxfer_reset_snapshot_discovery_session_state() {
 	zxfer_reset_snapshot_discovery_state
+	g_zxfer_snapshot_discovery_generation=0
 	g_origin_parallel_cmd=""
 	g_origin_parallel_cmd_host=""
 	g_zxfer_destination_listing_error_file=""
+	g_zxfer_discovery_source_file=""
+	g_zxfer_discovery_source_error_file=""
+	g_zxfer_discovery_source_sorted_file=""
+	g_zxfer_discovery_dest_raw_file=""
+	g_zxfer_discovery_dest_mapped_file=""
+	g_zxfer_discovery_delta_file=""
+	g_zxfer_discovery_delta_missing_file=""
+	g_zxfer_discovery_delta_extra_file=""
+	g_zxfer_discovery_delta_rows_file=""
+	g_zxfer_discovery_filter_source_file=""
+	g_zxfer_discovery_filter_dest_file=""
+	g_zxfer_discovery_producer_status_file=""
+	g_zxfer_discovery_producer_stage_status_file=""
 }
 
 # Purpose: Print the first lines of a captured text for an error message.
@@ -335,8 +356,11 @@ zxfer_start_source_snapshot_producer() {
 	l_producer_mode=$1
 	l_producer_sorted=$3
 	l_producer_error=${4:-}
-	zxfer_get_temp_file || return "$?"
-	zxfer_escape_single_quotes_into_result "$g_zxfer_runtime_artifact_path_result"
+	zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_producer_status_file:-}" \
+		discovery-producer-status || return "$?"
+	g_zxfer_discovery_producer_status_file=$g_zxfer_runtime_artifact_path_result
+	zxfer_write_runtime_artifact_file "$g_zxfer_discovery_producer_status_file" "" || return "$?"
+	zxfer_escape_single_quotes_into_result "$g_zxfer_discovery_producer_status_file"
 	l_producer_quoted_path="'$g_zxfer_escaped_single_quotes_result'"
 	l_producer_status_files=$l_producer_quoted_path
 	l_producer_command="{ ( $2 ); printf '%s\n' \"\$?\" >| $l_producer_quoted_path; }"
@@ -355,8 +379,11 @@ zxfer_start_source_snapshot_producer() {
 		fi
 	fi
 	if [ -n "$l_producer_stage_cmd" ]; then
-		zxfer_get_temp_file || return "$?"
-		zxfer_escape_single_quotes_into_result "$g_zxfer_runtime_artifact_path_result"
+		zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_producer_stage_status_file:-}" \
+			discovery-producer-stage-status || return "$?"
+		g_zxfer_discovery_producer_stage_status_file=$g_zxfer_runtime_artifact_path_result
+		zxfer_write_runtime_artifact_file "$g_zxfer_discovery_producer_stage_status_file" "" || return "$?"
+		zxfer_escape_single_quotes_into_result "$g_zxfer_discovery_producer_stage_status_file"
 		l_producer_stage_status="'$g_zxfer_escaped_single_quotes_result'"
 		l_producer_status_files="$l_producer_status_files $l_producer_stage_status"
 		l_producer_command="$l_producer_command | { $l_producer_stage_cmd; printf '%s\n' \"\$?\" >| $l_producer_stage_status; }"
@@ -445,16 +472,14 @@ zxfer_build_source_snapshot_list_cmd() {
 # the operation owner allocates all three paths. Publishes the registered
 # g_source_snapshot_list_pid. With -j the listing fans out through parallel.
 zxfer_write_source_snapshot_list_to_file() {
-	l_outfile=$1
-	l_errfile=$2
+	l_src_list_outfile=$1
+	l_src_list_errfile=$2
 	g_zxfer_profile_source_snapshot_list_commands=$((g_zxfer_profile_source_snapshot_list_commands + 1))
 	g_zxfer_profile_bucket_source_inspection=$((g_zxfer_profile_bucket_source_inspection + 1))
 
-	#
-	# it is important to get this in ascending order because when getting
-	# in descending order, the datasets names are not ordered as we want.
-	# Don't use -S creation for this command, instead, reverse the results below
-	#
+	# Request ascending creation order (-s creation) rather than -S creation so
+	# dataset ordering stays predictable; the planner walks each dataset's
+	# source records in reverse (newest first).
 	zxfer_build_source_snapshot_list_cmd ||
 		zxfer_throw_error "${g_zxfer_shell_command_result:-Failed to build source snapshot discovery command.}" "$?"
 	l_source_snapshot_command=$g_zxfer_shell_command_result
@@ -470,35 +495,33 @@ zxfer_write_source_snapshot_list_to_file() {
 	zxfer_echoV "Running command in the background: $l_source_snapshot_command"
 	zxfer_record_last_command_string "$l_source_snapshot_command"
 	zxfer_start_source_snapshot_producer full \
-		"$l_source_snapshot_command" "$3" "$l_errfile" "$l_outfile" || return "$?"
+		"$l_source_snapshot_command" "$3" "$l_src_list_errfile" "$l_src_list_outfile" || return "$?"
 	g_source_snapshot_list_pid=$g_last_background_pid
 }
 
-# Purpose: Rewrite a destination snapshot listing to source paths, optionally
-# drop -x matches, and byte-sort the result in place.
+# Purpose: Rewrite a destination snapshot listing to source paths, strip any
+# optional creation column, optionally drop -x matches, and byte-sort in place.
 # Usage: zxfer_normalize_destination_snapshot_list DEST_DATASET INPUT OUTPUT
-# [EXCLUDE_PATTERN [quiet]]; OUTPUT gets the byte-sorted records that comm or
-# cmp compares with the source listing.
+# [EXCLUDE_PATTERN]; OUTPUT gets the byte-sorted name@snap<TAB>guid records
+# that comm or cmp compares with the source listing.
 zxfer_normalize_destination_snapshot_list() {
-	if [ "${5:-}" != quiet ]; then
-		if zxfer_command_trace_enabled; then
-			zxfer_quote_report_token_into_result "$1"
-			l_norm_trace_env="ZXFER_AWK_DESTINATION_DATASET=$g_zxfer_quoted_report_token_result"
-			zxfer_quote_report_token_into_result "$g_initial_source"
-			l_norm_trace_env="$l_norm_trace_env ZXFER_AWK_INITIAL_SOURCE=$g_zxfer_quoted_report_token_result"
-			zxfer_quote_report_token_into_result "${4:-}"
-			l_norm_trace_env="$l_norm_trace_env ZXFER_AWK_EXCLUDE_PATTERN=$g_zxfer_quoted_report_token_result"
-			zxfer_render_command_for_report_into_result "$l_norm_trace_env" \
-				"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_RECORD_AWK" "$2"
-			l_norm_trace_awk=$g_zxfer_rendered_report_command_result
-			zxfer_quote_report_token_into_result "$3"
-			l_norm_trace_out=$g_zxfer_quoted_report_token_result
-			zxfer_render_command_for_report_into_result "LC_ALL=C" sort -o "$3" "$3"
-			zxfer_trace_rendered_command "Running command" \
-				"$l_norm_trace_awk > $l_norm_trace_out && $g_zxfer_rendered_report_command_result"
-		else
-			zxfer_record_last_command_opaque
-		fi
+	if zxfer_command_trace_enabled; then
+		zxfer_quote_report_token_into_result "$1"
+		l_norm_trace_env="ZXFER_AWK_DESTINATION_DATASET=$g_zxfer_quoted_report_token_result"
+		zxfer_quote_report_token_into_result "$g_initial_source"
+		l_norm_trace_env="$l_norm_trace_env ZXFER_AWK_INITIAL_SOURCE=$g_zxfer_quoted_report_token_result"
+		zxfer_quote_report_token_into_result "${4:-}"
+		l_norm_trace_env="$l_norm_trace_env ZXFER_AWK_EXCLUDE_PATTERN=$g_zxfer_quoted_report_token_result"
+		zxfer_render_command_for_report_into_result "$l_norm_trace_env" \
+			"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_RECORD_AWK" "$2"
+		l_norm_trace_awk=$g_zxfer_rendered_report_command_result
+		zxfer_quote_report_token_into_result "$3"
+		l_norm_trace_out=$g_zxfer_quoted_report_token_result
+		zxfer_render_command_for_report_into_result "LC_ALL=C" sort -o "$3" "$3"
+		zxfer_trace_rendered_command "Running command" \
+			"$l_norm_trace_awk > $l_norm_trace_out && $g_zxfer_rendered_report_command_result"
+	else
+		zxfer_record_last_command_opaque
 	fi
 	ZXFER_AWK_DESTINATION_DATASET=$1 \
 		ZXFER_AWK_INITIAL_SOURCE=$g_initial_source \
@@ -558,13 +581,18 @@ zxfer_publish_destination_dataset_inventory() {
 
 # Purpose: Stage the destination root's snapshot listing and its normalized,
 # sorted form.
-# Usage: zxfer_write_destination_snapshot_list_to_files RAW SORTED; a missing
-# destination root leaves both files empty. The listing is serial and has no
-# creation order, since the destination side needs neither. A -T listing that
-# ssh could not deliver (status 255) stops the run with that status.
+# Usage: zxfer_write_destination_snapshot_list_to_files RAW SORTED [EXCLUDE];
+# a missing destination root leaves both files empty and sets
+# g_zxfer_destination_listing_root_missing=1 (0 when present). With -d,
+# requests parsable creation epochs (-Hpr -o name,guid,creation) so planning
+# evaluates deletion age and rollback eligibility without separate zfs get
+# queries. A -T listing that ssh could not deliver (status 255) stops the run
+# with that status.
 zxfer_write_destination_snapshot_list_to_files() {
 	l_dest_list_raw_file=$1
 	l_dest_list_sorted_file=$2
+	l_dest_list_exclude=${3:-}
+	g_zxfer_destination_listing_root_missing=0
 
 	zxfer_map_destination_dataset
 	l_dest_list_dataset=$g_zxfer_destination_dataset_result
@@ -572,11 +600,14 @@ zxfer_write_destination_snapshot_list_to_files() {
 		zxfer-destination-listing-err ||
 		zxfer_throw_error "Failed to allocate the destination snapshot listing error file." "$?"
 	g_zxfer_destination_listing_error_file=$g_zxfer_runtime_artifact_path_result
-	zxfer_trace_zfs_command_for_role "Running command" destination \
-		list -Hr -o name,guid -t snapshot "$l_dest_list_dataset"
+	if [ "${g_option_d_delete_destination_snapshots:-0}" -eq 1 ]; then
+		set -- list -Hpr -o name,guid,creation -t snapshot "$l_dest_list_dataset"
+	else
+		set -- list -Hr -o name,guid -t snapshot "$l_dest_list_dataset"
+	fi
+	zxfer_trace_zfs_command_for_role "Running command" destination "$@"
 	if zxfer_run_zfs_cmd_capturing_stderr destination "$g_zxfer_destination_listing_error_file" \
-		list -Hr -o name,guid -t snapshot "$l_dest_list_dataset" \
-		>|"$l_dest_list_raw_file"; then
+		"$@" >|"$l_dest_list_raw_file"; then
 		zxfer_set_destination_existence_cache_entry "$l_dest_list_dataset" 1
 		# Pass on any warnings of a successful listing.
 		if [ -s "$g_zxfer_destination_listing_error_file" ]; then
@@ -603,72 +634,67 @@ zxfer_write_destination_snapshot_list_to_files() {
 			fi
 			zxfer_throw_error "Failed to retrieve snapshot list from the destination." "$l_dest_list_status"
 		fi
+		g_zxfer_destination_listing_root_missing=1
 		zxfer_echoV "Destination dataset does not exist: $l_dest_list_dataset"
 		zxfer_write_runtime_artifact_file "$l_dest_list_raw_file" "" ||
 			zxfer_throw_error "Failed to stage empty destination snapshot list." "$?"
 	fi
 
 	zxfer_normalize_destination_snapshot_list "$l_dest_list_dataset" \
-		"$l_dest_list_raw_file" "$l_dest_list_sorted_file"
-}
-
-# Purpose: Start the fast no-op proof's destination producer in the background.
-# Usage: zxfer_start_fast_noop_destination_producer OUTPUT ERR_FILE STATUS_FILE
-# RAW_FILE; lists the destination root into RAW_FILE (kept for full discovery if
-# the proof declines), writes its listing exit status to STATUS_FILE, then
-# normalizes, filters -x, and byte-sorts into OUTPUT (exiting with that stage's
-# status).
-# Side effects: Publishes the registered producer PID in g_last_background_pid.
-zxfer_start_fast_noop_destination_producer() {
-	l_destination_sorted=$1
-	l_dest_snapshot_err_file=$2
-	l_dest_snapshot_status_file=$3
-	l_dest_snapshot_raw_file=$4
-
-	zxfer_map_destination_dataset
-	l_destination_dataset=$g_zxfer_destination_dataset_result
-	zxfer_trace_zfs_command_for_role "Running command in the background" \
-		destination list -Hr -o name,guid -t snapshot "$l_destination_dataset"
-
-	(
-		l_list_status=0
-		zxfer_run_destination_zfs_cmd list -Hr -o name,guid -t snapshot "$l_destination_dataset" \
-			>|"$l_dest_snapshot_raw_file" 2>|"$l_dest_snapshot_err_file" || l_list_status=$?
-		printf '%s\n' "$l_list_status" >|"$l_dest_snapshot_status_file" 2>/dev/null || exit 1
-		zxfer_normalize_destination_snapshot_list "$l_destination_dataset" \
-			"$l_dest_snapshot_raw_file" "$l_destination_sorted" \
-			"${g_option_x_exclude_datasets:-}" quiet
-		exit "$?"
-	) &
-	g_last_background_pid=$!
-	# Plain subshell (not zxfer_spawn_background_shell): always pass explicit
-	# pid scope so a stale pgid/wrapper scope from the source producer never leaks.
-	zxfer_register_background_producer "background destination snapshot no-op proof helper" pid
+		"$l_dest_list_raw_file" "$l_dest_list_sorted_file" "$l_dest_list_exclude"
 }
 
 ################################################################################
-# DISCOVERY STATE, DELTAS AND THE TWO DISCOVERY PATHS
+# DISCOVERY STATE, DELTAS AND SINGLE-OWNER DISCOVERY
 ################################################################################
 
-# Purpose: Remove and forget the published snapshot record files.
+# Purpose: Forget the published snapshot record file pointers.
 # Usage: zxfer_cleanup_snapshot_record_cache_files, before a discovery pass and
-# on its failure paths.
+# on its failure paths. Underlying run-root scratch files stay reusable until
+# zxfer_trap_exit removes the run root once.
 zxfer_cleanup_snapshot_record_cache_files() {
-	zxfer_cleanup_runtime_artifact_path_list "${g_zxfer_source_snapshot_record_cache_file:-}
-${g_zxfer_destination_snapshot_record_cache_file:-}"
-
 	g_zxfer_source_snapshot_record_cache_file=""
 	g_zxfer_destination_snapshot_record_cache_file=""
+}
+
+# Purpose: Truncate spent reusable discovery scratch files in-shell without
+# removing them or touching retained snapshot record cache files.
+# Usage: zxfer_truncate_discovery_transient_files, after discovery finishes or
+# fails with no background producer still running.
+zxfer_truncate_discovery_transient_files() {
+	for l_trunc_disc_file in \
+		"${g_zxfer_discovery_source_file:-}" \
+		"${g_zxfer_discovery_source_error_file:-}" \
+		"${g_zxfer_discovery_source_sorted_file:-}" \
+		"${g_zxfer_discovery_dest_raw_file:-}" \
+		"${g_zxfer_discovery_dest_mapped_file:-}" \
+		"${g_zxfer_discovery_delta_file:-}" \
+		"${g_zxfer_discovery_delta_missing_file:-}" \
+		"${g_zxfer_discovery_delta_extra_file:-}" \
+		"${g_zxfer_discovery_delta_rows_file:-}" \
+		"${g_zxfer_discovery_filter_source_file:-}" \
+		"${g_zxfer_discovery_filter_dest_file:-}" \
+		"${g_zxfer_discovery_producer_status_file:-}" \
+		"${g_zxfer_discovery_producer_stage_status_file:-}"; do
+		[ -n "$l_trunc_disc_file" ] || continue
+		[ "$l_trunc_disc_file" != "${g_zxfer_source_snapshot_record_cache_file:-}" ] || continue
+		[ "$l_trunc_disc_file" != "${g_zxfer_destination_snapshot_record_cache_file:-}" ] || continue
+		[ -s "$l_trunc_disc_file" ] || continue
+		zxfer_write_runtime_artifact_file "$l_trunc_disc_file" "" || :
+	done
 }
 
 # Purpose: Reset the snapshot discovery state so the next pass starts clean.
 # Usage: zxfer_reset_snapshot_discovery_state; called at the start of each
 # discovery pass and by session and dry-run resets. The validated
-# remote-parallel cache survives it and is cleared only by
-# zxfer_reset_snapshot_discovery_session_state. The destination existence
-# cache and inventory have their own reset in the destination-state module.
+# remote-parallel cache and reusable run-root paths survive it and are cleared
+# only by zxfer_reset_snapshot_discovery_session_state. The destination
+# existence cache and inventory have their own reset in the destination-state
+# module.
 zxfer_reset_snapshot_discovery_state() {
 	zxfer_cleanup_snapshot_record_cache_files
+	g_zxfer_snapshot_discovery_generation=$((${g_zxfer_snapshot_discovery_generation:-0} + 1))
+	g_zxfer_destination_listing_root_missing=0
 	g_source_snapshot_list_cmd=""
 	g_source_snapshot_list_pid=""
 	g_zxfer_parallel_source_job_check_result=""
@@ -676,9 +702,6 @@ zxfer_reset_snapshot_discovery_state() {
 	g_recursive_source_list=""
 	g_recursive_source_dataset_list=""
 	g_recursive_destination_extra_dataset_list=""
-	g_zxfer_recursive_dataset_list_result=""
-	g_zxfer_snapshot_discovery_destination_listing_file=""
-	g_zxfer_snapshot_discovery_destination_sorted_file=""
 	g_zxfer_snapshot_delta_counts_result=""
 }
 
@@ -723,36 +746,6 @@ zxfer_filter_snapshot_file_with_excludes() {
 		ZXFER_AWK_INITIAL_SOURCE="" \
 		ZXFER_AWK_EXCLUDE_PATTERN=${g_option_x_exclude_datasets:-} \
 		"${g_cmd_awk:-awk}" "$ZXFER_SNAPSHOT_RECORD_AWK" "$1" >|"$2"
-}
-
-# Purpose: Print a file's lines in reverse order.
-# Usage: zxfer_reverse_file_lines FILE [MAX_LINES]; defaults to 50000 lines.
-# A file longer than MAX_LINES uses numbered sort, so awk memory stays bounded.
-# A nonnumeric MAX_LINES selects that fallback immediately.
-zxfer_reverse_file_lines() {
-	l_reverse_max_lines=${2:-50000}
-	zxfer_is_uint "$l_reverse_max_lines" || l_reverse_max_lines=0
-
-	l_reverse_status=0
-	# Exits 3 without printing as soon as the file outgrows the limit.
-	# shellcheck disable=SC2016  # awk program should see literal $0/NR.
-	"${g_cmd_awk:-awk}" -v "max_lines=$l_reverse_max_lines" '
-		NR > max_lines + 0 { too_long = 1; exit 3 }
-		{ line[NR] = $0 }
-		END { if (!too_long) for (i = NR; i > 0; i--) print line[i] }' "$1" ||
-		l_reverse_status=$?
-	[ "$l_reverse_status" -eq 3 ] || return "$l_reverse_status"
-
-	zxfer_get_temp_file || return "$?"
-	l_reverse_numbered_file=$g_zxfer_runtime_artifact_path_result
-	l_reverse_status=0
-	# grep -n prefixes every line, including empty ones, with "number:".
-	# Finish the sort before emitting rows so a failed sort cannot look empty.
-	LC_ALL=C grep -n '^' "$1" >|"$l_reverse_numbered_file" &&
-		LC_ALL=C sort -nr -o "$l_reverse_numbered_file" "$l_reverse_numbered_file" &&
-		LC_ALL=C cut -d : -f2- "$l_reverse_numbered_file" || l_reverse_status=$?
-	zxfer_cleanup_runtime_artifact_path "$l_reverse_numbered_file"
-	return "$l_reverse_status"
 }
 
 # Purpose: Split a comm -3 diff into missing/extra files and derive all sorted,
@@ -846,25 +839,6 @@ EOF
 	if zxfer_is_uint "$l_delta_collect_missing_count" && zxfer_is_uint "$l_delta_collect_extra_count"; then
 		g_zxfer_snapshot_delta_counts_result="$l_delta_collect_missing_count $l_delta_collect_extra_count"
 	fi
-}
-
-# Purpose: Drop the datasets that match the -x pattern from a dataset list.
-# Usage: zxfer_filter_recursive_dataset_list_with_excludes LIST; sets
-# g_zxfer_recursive_dataset_list_result, or returns grep's error status.
-zxfer_filter_recursive_dataset_list_with_excludes() {
-	g_zxfer_recursive_dataset_list_result=$1
-	[ -n "$1" ] && [ -n "${g_option_x_exclude_datasets:-}" ] || return 0
-
-	g_zxfer_recursive_dataset_list_result=""
-	l_filter_status=0
-	l_filter_dataset_list=$(
-		grep -v -e "$g_option_x_exclude_datasets" <<-EOF
-			$1
-		EOF
-	) || l_filter_status=$?
-	# grep exits 1 when it drops every dataset; 2 is a real failure.
-	[ "$l_filter_status" -le 1 ] || return "$l_filter_status"
-	g_zxfer_recursive_dataset_list_result=$l_filter_dataset_list
 }
 
 # Purpose: Decide whether recursive source dataset inventory must be derived
@@ -1037,43 +1011,53 @@ EOF
 
 # Purpose: Diff the source and destination snapshot listings and publish the
 # recursive work lists.
-# Usage: zxfer_set_g_recursive_source_list SORTED_SOURCE SORTED_DESTINATION [defer]
+# Usage: zxfer_set_g_recursive_source_list SORTED_SOURCE SORTED_DESTINATION
 # Publishes g_recursive_source_list, g_recursive_destination_extra_dataset_list
 # and, when later work needs it, g_recursive_source_dataset_list, all without
 # -x matches. Recursive -d work excludes datasets absent from a successful
 # live source dataset inventory, preserving target-only datasets and snapshots.
-# Failures throw.
+# Failures throw; spent run-root delta files are truncated in-shell.
 zxfer_set_g_recursive_source_list() {
 	l_delta_source_file=$1
 	l_delta_destination_file=$2
-	l_delta_defer=${3:-}
 	[ -f "$l_delta_source_file" ] ||
 		zxfer_throw_error "Failed to locate staged sorted source snapshots for recursive delta planning."
 
-	# The primary file is scratch for the diff, dataset sort and live inventory.
-	set -- missing extra rows
-	[ -z "${g_option_x_exclude_datasets:-}" ] || set -- "$@" filtered-source filtered-destination
-	zxfer_create_runtime_artifact_workspace discovery-delta "$@" || return "$?"
-	l_delta_workspace=$g_zxfer_runtime_artifact_path_result
-	l_delta_stage_files=$g_zxfer_temp_file_group_result
+	zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_delta_file:-}" discovery-delta || return "$?"
+	g_zxfer_discovery_delta_file=$g_zxfer_runtime_artifact_path_result
+	zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_delta_missing_file:-}" discovery-delta-missing || return "$?"
+	g_zxfer_discovery_delta_missing_file=$g_zxfer_runtime_artifact_path_result
+	zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_delta_extra_file:-}" discovery-delta-extra || return "$?"
+	g_zxfer_discovery_delta_extra_file=$g_zxfer_runtime_artifact_path_result
+	zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_delta_rows_file:-}" discovery-delta-rows || return "$?"
+	g_zxfer_discovery_delta_rows_file=$g_zxfer_runtime_artifact_path_result
 
 	# -x first drops excluded records, so differences confined to excluded
-	# datasets cannot keep a run from comparing as a no-op.
+	# datasets cannot keep a run from comparing as a no-op and derived lists
+	# already carry zero excluded datasets.
 	if [ -n "${g_option_x_exclude_datasets:-}" ]; then
-		zxfer_filter_snapshot_file_with_excludes "$l_delta_source_file" "$l_delta_workspace.filtered-source" ||
+		zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_filter_source_file:-}" discovery-filter-source || return "$?"
+		g_zxfer_discovery_filter_source_file=$g_zxfer_runtime_artifact_path_result
+		zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_filter_dest_file:-}" discovery-filter-dest || return "$?"
+		g_zxfer_discovery_filter_dest_file=$g_zxfer_runtime_artifact_path_result
+		zxfer_filter_snapshot_file_with_excludes "$l_delta_source_file" "$g_zxfer_discovery_filter_source_file" ||
 			zxfer_throw_error "Failed to filter source snapshots against exclude patterns for recursive delta planning." "$?"
-		zxfer_filter_snapshot_file_with_excludes "$l_delta_destination_file" "$l_delta_workspace.filtered-destination" ||
+		zxfer_filter_snapshot_file_with_excludes "$l_delta_destination_file" "$g_zxfer_discovery_filter_dest_file" ||
 			zxfer_throw_error "Failed to filter destination snapshots against exclude patterns for recursive delta planning." "$?"
-		l_delta_source_file=$l_delta_workspace.filtered-source
-		l_delta_destination_file=$l_delta_workspace.filtered-destination
+		l_delta_source_file=$g_zxfer_discovery_filter_source_file
+		l_delta_destination_file=$g_zxfer_discovery_filter_dest_file
 	fi
 
-	# Equal listings leave both freshly allocated delta files and diff empty.
+	# Equal listings leave diff empty; clear reusable delta outputs before report.
 	l_delta_diff_file=""
-	l_delta_rows_file=$l_delta_workspace.rows
-	LC_ALL=C comm -3 "$l_delta_source_file" "$l_delta_destination_file" >|"$l_delta_workspace" ||
+	LC_ALL=C comm -3 "$l_delta_source_file" "$l_delta_destination_file" >|"$g_zxfer_discovery_delta_file" ||
 		zxfer_throw_error "Failed to diff source and destination snapshots for recursive delta planning." "$?"
-	[ ! -s "$l_delta_workspace" ] || l_delta_diff_file=$l_delta_workspace
+	if [ -s "$g_zxfer_discovery_delta_file" ]; then
+		l_delta_diff_file=$g_zxfer_discovery_delta_file
+	else
+		zxfer_write_runtime_artifact_file "$g_zxfer_discovery_delta_missing_file" "" || :
+		zxfer_write_runtime_artifact_file "$g_zxfer_discovery_delta_extra_file" "" || :
+	fi
 
 	l_delta_inventory_mode=none
 	if zxfer_snapshot_discovery_needs_source_dataset_inventory ""; then
@@ -1082,8 +1066,8 @@ zxfer_set_g_recursive_source_list() {
 		l_delta_inventory_mode=if-missing
 	fi
 	zxfer_collect_snapshot_delta_lists "$l_delta_diff_file" \
-		"$l_delta_workspace.missing" "$l_delta_workspace.extra" \
-		"$l_delta_rows_file" "$l_delta_inventory_mode" "$l_delta_source_file" || {
+		"$g_zxfer_discovery_delta_missing_file" "$g_zxfer_discovery_delta_extra_file" \
+		"$g_zxfer_discovery_delta_rows_file" "$l_delta_inventory_mode" "$l_delta_source_file" || {
 		l_delta_collect_status=$?
 		if [ -n "$l_delta_diff_file" ]; then
 			zxfer_throw_error "Failed to diff source and destination snapshots for recursive delta planning." "$l_delta_collect_status"
@@ -1092,19 +1076,13 @@ zxfer_set_g_recursive_source_list() {
 	}
 	l_delta_missing_count=${g_zxfer_snapshot_delta_counts_result%% *}
 	l_delta_extra_count=${g_zxfer_snapshot_delta_counts_result#* }
-	zxfer_filter_recursive_dataset_list_with_excludes "$g_recursive_source_list" ||
-		zxfer_throw_error "Failed to filter recursive source dataset transfer list against exclude patterns." "$?"
-	g_recursive_source_list=$g_zxfer_recursive_dataset_list_result
-	zxfer_filter_recursive_dataset_list_with_excludes "$g_recursive_destination_extra_dataset_list" ||
-		zxfer_throw_error "Failed to filter recursive destination dataset delete list against exclude patterns." "$?"
-	g_recursive_destination_extra_dataset_list=$g_zxfer_recursive_dataset_list_result
 	if [ -n "${g_option_R_recursive:-}" ] &&
 		[ "$g_option_d_delete_destination_snapshots" -eq 1 ] &&
 		[ -n "$g_recursive_destination_extra_dataset_list" ]; then
 		# Snapshot rows cannot distinguish an absent dataset from an existing
 		# dataset with no snapshots. List datasets before admitting -d work.
 		zxfer_run_source_zfs_cmd list -Hr -t filesystem,volume -o name "$g_initial_source" \
-			>|"$l_delta_workspace" ||
+			>|"$g_zxfer_discovery_delta_file" ||
 			zxfer_throw_error "Failed to retrieve source dataset inventory for recursive destination snapshot cleanup." "$?"
 		# Validate the root before trusting any absence, then label each extra
 		# dataset for retention or a notice through the reporting helper.
@@ -1120,7 +1098,7 @@ zxfer_set_g_recursive_source_list() {
 				}
 				NF { print ($0 in source ? "keep" : "skip") "\t" $0 }
 				END { if (!root_seen) exit 1 }
-			' side=source "$l_delta_workspace" side=extra - <<EOF
+			' side=source "$g_zxfer_discovery_delta_file" side=extra - <<EOF
 $g_recursive_destination_extra_dataset_list
 EOF
 		) || zxfer_throw_error "Failed to filter recursive destination snapshot cleanup against a complete source dataset inventory." "$?"
@@ -1136,21 +1114,26 @@ EOF
 $l_delta_delete_dataset_rows
 EOF
 	fi
-	if zxfer_snapshot_discovery_needs_source_dataset_inventory; then
-		zxfer_filter_recursive_dataset_list_with_excludes "$g_recursive_source_dataset_list" ||
-			zxfer_throw_error "Failed to filter recursive source dataset inventory against exclude patterns." "$?"
-		g_recursive_source_dataset_list=$g_zxfer_recursive_dataset_list_result
-	else
+	if ! zxfer_snapshot_discovery_needs_source_dataset_inventory; then
 		g_recursive_source_dataset_list=""
 	fi
 
-	zxfer_report_recursive_snapshot_delta "$l_delta_workspace.missing" "$l_delta_workspace.extra" \
+	zxfer_report_recursive_snapshot_delta "$g_zxfer_discovery_delta_missing_file" \
+		"$g_zxfer_discovery_delta_extra_file" \
 		"$l_delta_missing_count" "$l_delta_extra_count"
 	if [ "$g_recursive_source_list" = "" ]; then
 		zxfer_echov "No new snapshots to transfer during discovery for [$g_initial_source]."
 	fi
-	[ "$l_delta_defer" = defer ] ||
-		zxfer_cleanup_runtime_artifact_path_list "$l_delta_stage_files"
+	for l_delta_spent_file in \
+		"$g_zxfer_discovery_delta_file" \
+		"$g_zxfer_discovery_delta_missing_file" \
+		"$g_zxfer_discovery_delta_extra_file" \
+		"$g_zxfer_discovery_delta_rows_file" \
+		"${g_zxfer_discovery_filter_source_file:-}" \
+		"${g_zxfer_discovery_filter_dest_file:-}"; do
+		[ -n "$l_delta_spent_file" ] && [ -s "$l_delta_spent_file" ] || continue
+		zxfer_write_runtime_artifact_file "$l_delta_spent_file" "" || :
+	done
 }
 
 # Purpose: Decide whether this pass has transfer, deletion, or property work.
@@ -1220,318 +1203,198 @@ zxfer_validate_source_snapshot_wait_status() {
 	return "$1"
 }
 
-# Purpose: Validate equal fast no-op proof streams and publish a proven no-op
-# or decide fallback versus failure.
-# Usage: zxfer_validate_fast_recursive_noop_equal_result WORKSPACE STATUS_VALID
-# LIST_STATUS DEST_STATUS SOURCE_STATUS; preserves the 6-step failure
-# precedence without touching the owner's l_fast_noop_owner_* scratch.
-# Returns: 0 when proven, 1 for full-discovery fallback, or a non-zero status
-# with g_zxfer_snapshot_discovery_failure_result populated when the owner must
-# throw.
-zxfer_validate_fast_recursive_noop_equal_result() {
-	l_noop_valid_workspace=$1
-	l_noop_valid_status_valid=$2
-	l_noop_valid_list_status=$3
-	l_noop_valid_dest_status=$4
-	l_noop_valid_source_status=$5
-
-	if [ "$l_noop_valid_status_valid" -ne 1 ]; then
-		g_zxfer_snapshot_discovery_failure_result="Failed to validate destination snapshot status for recursive no-op proof."
-		return 1
-	fi
-	if [ "$l_noop_valid_list_status" -ne 0 ]; then
-		l_noop_valid_read_status=0
-		zxfer_read_runtime_artifact_file "$l_noop_valid_workspace.destination-error" ||
-			l_noop_valid_read_status=$?
-		if [ "$l_noop_valid_read_status" -ne 0 ]; then
-			g_zxfer_snapshot_discovery_failure_result="Failed to read staged destination snapshot stderr."
-			return "$l_noop_valid_read_status"
-		fi
-		if ! zxfer_destination_probe_reports_missing "$g_zxfer_runtime_artifact_read_result"; then
-			[ -z "$g_zxfer_runtime_artifact_read_result" ] ||
-				printf '%s\n' "$g_zxfer_runtime_artifact_read_result" >&2
-			g_zxfer_snapshot_discovery_failure_result="Failed to retrieve snapshot list from the destination."
-			return "$l_noop_valid_list_status"
-		fi
-	fi
-	if [ "$l_noop_valid_dest_status" -ne 0 ]; then
-		return "$l_noop_valid_dest_status"
-	fi
-	zxfer_validate_source_snapshot_wait_status \
-		"$l_noop_valid_source_status" "$l_noop_valid_workspace.error" ||
-		return "$?"
-	if [ ! -s "$l_noop_valid_workspace" ]; then
-		if [ -n "${g_option_x_exclude_datasets:-}" ]; then
-			zxfer_reset_destination_existence_cache
-		else
-			g_zxfer_snapshot_discovery_failure_result="Failed to retrieve snapshots from the source"
-		fi
-		return 1
-	fi
-	if [ "$l_noop_valid_list_status" -ne 0 ]; then
-		zxfer_map_destination_dataset
-		zxfer_echoV "Destination dataset does not exist: $g_zxfer_destination_dataset_result"
-		zxfer_reset_destination_existence_cache
-		return 1
-	fi
-	g_recursive_source_list=""
-	g_recursive_source_dataset_list=""
-	g_recursive_destination_extra_dataset_list=""
-	g_zxfer_snapshot_discovery_destination_listing_file=""
-	g_zxfer_snapshot_discovery_destination_sorted_file=""
-	zxfer_echov "No new snapshots to transfer during discovery for [$g_initial_source]."
-	return 0
-}
-
-# Purpose: Own a fast recursive no-op proof from allocation through publication
-# or fallback, before the full creation-order source discovery path.
-# Usage: zxfer_try_fast_recursive_noop_discovery; returns 0 when proven,
-# 1 for full discovery, other statuses on failure. Only this function uses
-# l_fast_noop_owner_* scratch; one named file workspace survives helper calls.
-# Registered producers remain trap-owned. On fallback, retains RAW and (when
-# destination normalization succeeded without -x) the pre-sorted listing.
-zxfer_try_fast_recursive_noop_discovery() {
-	zxfer_fast_recursive_noop_options_are_eligible || return 1
+# Purpose: Own recursive no-op proof and full snapshot discovery from scratch
+# allocation through validation, cache publication and transient truncation.
+# Usage: zxfer_run_snapshot_discovery; called by zxfer_get_zfs_list. When
+# eligible for the fast recursive no-op proof, starts the unordered source
+# listing in the background while running destination listing once in the
+# foreground. If the streams match, proves a clean no-op without creation-order
+# sorting or -j parallel startup; if they differ, proceeds to creation-order
+# source discovery reusing the already-collected destination raw and mapped
+# files. Returns 0 on success or a non-zero status with any diagnostic in
+# g_zxfer_snapshot_discovery_failure_result.
+zxfer_run_snapshot_discovery() {
 	g_zxfer_snapshot_discovery_failure_result=""
-	g_zxfer_snapshot_discovery_destination_listing_file=""
-	g_zxfer_snapshot_discovery_destination_sorted_file=""
-	zxfer_create_runtime_artifact_workspace discovery-fast-source \
-		destination error destination-error status raw || return "$?"
-	l_fast_noop_workspace=$g_zxfer_runtime_artifact_path_result
-	l_fast_noop_paths=$g_zxfer_temp_file_group_result
-	l_fast_noop_owner_status=0
+	l_disc_status=0
+	l_disc_have_dest=0
+	l_disc_dest_root_missing=0
 
-	zxfer_profile_start_timer
-	l_fast_noop_owner_start_ms=$g_zxfer_profile_clock_ms
-	if zxfer_build_source_snapshot_name_list_cmd; then
-		l_fast_noop_source_cmd=$g_zxfer_shell_command_result
-		g_source_snapshot_list_cmd=$l_fast_noop_source_cmd
-		g_zxfer_profile_source_snapshot_list_commands=$((g_zxfer_profile_source_snapshot_list_commands + 1))
-		[ -z "$g_option_O_origin_host" ] ||
-			g_zxfer_profile_source_ssh_shell_invocations=$((g_zxfer_profile_source_ssh_shell_invocations + 1))
-		zxfer_start_source_snapshot_producer fast "$l_fast_noop_source_cmd" \
-			"$l_fast_noop_workspace" "$l_fast_noop_workspace.error" ||
-			l_fast_noop_owner_status=$?
-	else
-		l_fast_noop_owner_status=$?
-	fi
+	zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_source_error_file:-}" discovery-source-err || return "$?"
+	g_zxfer_discovery_source_error_file=$g_zxfer_runtime_artifact_path_result
+	zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_source_sorted_file:-}" discovery-source-sorted || return "$?"
+	g_zxfer_discovery_source_sorted_file=$g_zxfer_runtime_artifact_path_result
+	zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_dest_raw_file:-}" discovery-dest-raw || return "$?"
+	g_zxfer_discovery_dest_raw_file=$g_zxfer_runtime_artifact_path_result
+	zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_dest_mapped_file:-}" discovery-dest-mapped || return "$?"
+	g_zxfer_discovery_dest_mapped_file=$g_zxfer_runtime_artifact_path_result
 
-	if [ "$l_fast_noop_owner_status" -eq 0 ]; then
-		l_fast_noop_owner_source_pid=$g_last_background_pid
-		zxfer_start_fast_noop_destination_producer \
-			"$l_fast_noop_workspace.destination" "$l_fast_noop_workspace.destination-error" \
-			"$l_fast_noop_workspace.status" "$l_fast_noop_workspace.raw" ||
-			l_fast_noop_owner_status=$?
-		[ "$l_fast_noop_owner_status" -eq 0 ] ||
-			zxfer_stop_background_producer "$l_fast_noop_owner_source_pid" \
+	# Phase 1: Optional fast recursive no-op proof (skips -s creation and -j
+	# parallel). Destination listing runs once in the foreground so a declined
+	# proof hands its raw and mapped files straight into full discovery.
+	if zxfer_fast_recursive_noop_options_are_eligible; then
+		zxfer_profile_start_timer
+		l_disc_fast_source_start_ms=$g_zxfer_profile_clock_ms
+		if zxfer_build_source_snapshot_name_list_cmd; then
+			l_disc_fast_source_cmd=$g_zxfer_shell_command_result
+			g_source_snapshot_list_cmd=$l_disc_fast_source_cmd
+			g_zxfer_profile_source_snapshot_list_commands=$((g_zxfer_profile_source_snapshot_list_commands + 1))
+			[ -z "$g_option_O_origin_host" ] ||
+				g_zxfer_profile_source_ssh_shell_invocations=$((g_zxfer_profile_source_ssh_shell_invocations + 1))
+			zxfer_start_source_snapshot_producer fast "$l_disc_fast_source_cmd" \
+				"$g_zxfer_discovery_source_sorted_file" "$g_zxfer_discovery_source_error_file" ||
+				l_disc_status=$?
+		else
+			l_disc_status=$?
+			g_zxfer_snapshot_discovery_failure_result=${g_zxfer_shell_command_result:-}
+		fi
+		[ "$l_disc_status" -eq 0 ] || return "$l_disc_status"
+
+		l_disc_fast_source_pid=$g_last_background_pid
+		zxfer_profile_start_timer
+		l_disc_dest_start_ms=$g_zxfer_profile_clock_ms
+		g_zxfer_destination_listing_root_missing=0
+		zxfer_write_destination_snapshot_list_to_files \
+			"$g_zxfer_discovery_dest_raw_file" \
+			"$g_zxfer_discovery_dest_mapped_file" \
+			"${g_option_x_exclude_datasets:-}" || l_disc_status=$?
+		if [ "$l_disc_status" -ne 0 ]; then
+			zxfer_stop_background_producer "$l_disc_fast_source_pid" \
 				"background source snapshot no-op proof helper" || :
-	fi
+			zxfer_truncate_discovery_transient_files
+			return "$l_disc_status"
+		fi
+		zxfer_profile_stop_timer "$l_disc_dest_start_ms"
+		g_zxfer_profile_destination_snapshot_listing_ms=$((g_zxfer_profile_destination_snapshot_listing_ms + g_zxfer_profile_elapsed_ms))
+		l_disc_have_dest=1
+		l_disc_dest_root_missing=${g_zxfer_destination_listing_root_missing:-0}
 
-	if [ "$l_fast_noop_owner_status" -eq 0 ]; then
-		l_fast_noop_owner_destination_pid=$g_last_background_pid
-		l_fast_noop_owner_source_status=0
-		zxfer_wait_for_snapshot_discovery_producer "$l_fast_noop_owner_source_pid" \
-			"$l_fast_noop_owner_start_ms" source || l_fast_noop_owner_source_status=$?
-		l_fast_noop_owner_destination_status=0
-		zxfer_wait_for_snapshot_discovery_producer "$l_fast_noop_owner_destination_pid" \
-			"$l_fast_noop_owner_start_ms" destination || l_fast_noop_owner_destination_status=$?
-		l_fast_noop_compare_start_ms=$g_zxfer_profile_clock_ms
+		l_disc_fast_source_status=0
+		zxfer_wait_for_snapshot_discovery_producer "$l_disc_fast_source_pid" \
+			"$l_disc_fast_source_start_ms" source || l_disc_fast_source_status=$?
+		l_disc_compare_start_ms=$g_zxfer_profile_clock_ms
 		g_last_background_pid=""
 
-		# Parse the destination listing status once before comparison so even a
-		# declined proof can hand RAW (and, without -x, the pre-sorted listing)
-		# over to full discovery.
-		l_fast_noop_owner_status_valid=0
-		l_fast_noop_owner_list_status=""
-		if [ -f "$l_fast_noop_workspace.status" ]; then
-			read -r l_fast_noop_owner_list_status <"$l_fast_noop_workspace.status" || :
-			! zxfer_is_uint "$l_fast_noop_owner_list_status" || l_fast_noop_owner_status_valid=1
-		fi
-		if [ "$l_fast_noop_owner_status_valid" -eq 1 ] && [ "$l_fast_noop_owner_list_status" -eq 0 ]; then
-			g_zxfer_snapshot_discovery_destination_listing_file=$l_fast_noop_workspace.raw
-			[ "$l_fast_noop_owner_destination_status" -ne 0 ] ||
-				[ -n "${g_option_x_exclude_datasets:-}" ] ||
-				[ ! -f "$l_fast_noop_workspace.destination" ] ||
-				g_zxfer_snapshot_discovery_destination_sorted_file=$l_fast_noop_workspace.destination
-		fi
-
-		cmp -s "$l_fast_noop_workspace" "$l_fast_noop_workspace.destination" ||
-			l_fast_noop_owner_status=$?
-		zxfer_profile_stop_timer "$l_fast_noop_compare_start_ms"
+		l_disc_cmp_status=0
+		cmp -s "$g_zxfer_discovery_source_sorted_file" \
+			"$g_zxfer_discovery_dest_mapped_file" || l_disc_cmp_status=$?
+		zxfer_profile_stop_timer "$l_disc_compare_start_ms"
 		g_zxfer_profile_snapshot_diff_sort_ms=$((g_zxfer_profile_snapshot_diff_sort_ms + g_zxfer_profile_elapsed_ms))
 
-		case $l_fast_noop_owner_status in
+		case $l_disc_cmp_status in
 		0)
-			zxfer_validate_fast_recursive_noop_equal_result \
-				"$l_fast_noop_workspace" "$l_fast_noop_owner_status_valid" \
-				"$l_fast_noop_owner_list_status" "$l_fast_noop_owner_destination_status" \
-				"$l_fast_noop_owner_source_status" || l_fast_noop_owner_status=$?
+			zxfer_validate_source_snapshot_wait_status \
+				"$l_disc_fast_source_status" "$g_zxfer_discovery_source_error_file" || {
+				l_disc_status=$?
+				zxfer_truncate_discovery_transient_files
+				return "$l_disc_status"
+			}
+			if [ ! -s "$g_zxfer_discovery_source_sorted_file" ]; then
+				if [ -z "${g_option_x_exclude_datasets:-}" ]; then
+					g_zxfer_snapshot_discovery_failure_result="Failed to retrieve snapshots from the source"
+					zxfer_truncate_discovery_transient_files
+					return 1
+				fi
+				# With -x, an empty filtered stream cannot distinguish an empty
+				# source from one whose snapshots were all excluded: fall back.
+			elif [ "$l_disc_dest_root_missing" -eq 0 ]; then
+				g_recursive_source_list=""
+				g_recursive_source_dataset_list=""
+				g_recursive_destination_extra_dataset_list=""
+				zxfer_truncate_discovery_transient_files
+				zxfer_echov "No new snapshots to transfer during discovery for [$g_initial_source]."
+				return 0
+			fi
 			;;
-		1) zxfer_reset_destination_existence_cache ;;
-		*) g_zxfer_snapshot_discovery_failure_result="Failed to compare source and destination snapshots for recursive no-op proof." ;;
+		1)
+			# Streams differ: proceed to creation-order source discovery,
+			# reusing the already-collected destination raw and mapped files.
+			;;
+		*)
+			g_zxfer_snapshot_discovery_failure_result="Failed to compare source and destination snapshots for recursive no-op proof."
+			zxfer_truncate_discovery_transient_files
+			return "$l_disc_cmp_status"
+			;;
 		esac
 	fi
 
-	if [ "$l_fast_noop_owner_status" -ne 0 ]; then
-		# Success ends the pass: EXIT removes its private root. On fallback or
-		# failure, release all scratch except the validated handoff file(s).
-		zxfer_cleanup_runtime_artifact_path_list "$l_fast_noop_paths" \
-			"$g_zxfer_snapshot_discovery_destination_listing_file" \
-			"$g_zxfer_snapshot_discovery_destination_sorted_file"
-	fi
-	[ -z "$g_zxfer_snapshot_discovery_failure_result" ] ||
-		zxfer_throw_error "$g_zxfer_snapshot_discovery_failure_result" "$l_fast_noop_owner_status"
-	return "$l_fast_noop_owner_status"
-}
+	# Phase 2: Full creation-ordered source discovery, delta planning, optional
+	# destination dataset inventory, and record-cache publication.
+	zxfer_ensure_runtime_artifact_file "${g_zxfer_discovery_source_file:-}" discovery-source || return "$?"
+	g_zxfer_discovery_source_file=$g_zxfer_runtime_artifact_path_result
 
-# Purpose: Own full discovery's allocation, overlapping producers, validation,
-# publication and release.
-# Usage: zxfer_run_full_snapshot_discovery; one named workspace retains the
-# source, error, sorted, mapped and raw paths across calls. A declined proof
-# may supply the raw destination listing (and, without -x, its pre-sorted
-# normalized listing) instead. Timers/statuses use l_full_owner_*.
-# Only validated record caches and the registered source PID survive this
-# operation. An unreaped producer keeps its files for the immediate failure
-# throw's EXIT trap, which stops producers before removing the run root.
-zxfer_run_full_snapshot_discovery() {
-	l_full_reused_raw=${g_zxfer_snapshot_discovery_destination_listing_file:-}
-	l_full_reused_sorted=${g_zxfer_snapshot_discovery_destination_sorted_file:-}
-	g_zxfer_snapshot_discovery_destination_listing_file=""
-	g_zxfer_snapshot_discovery_destination_sorted_file=""
-	l_full_owner_reuse_sorted=0
-	if [ -n "$l_full_reused_raw" ] &&
-		[ -n "$l_full_reused_sorted" ] &&
-		[ -f "$l_full_reused_sorted" ] &&
-		[ -z "${g_option_x_exclude_datasets:-}" ]; then
-		l_full_owner_reuse_sorted=1
-	fi
-
-	set -- error sorted
-	[ "$l_full_owner_reuse_sorted" -eq 1 ] || set -- "$@" mapped
-	[ -n "$l_full_reused_raw" ] || set -- "$@" raw
-	zxfer_create_runtime_artifact_workspace discovery-source "$@" || {
-		l_full_owner_status=$?
-		zxfer_cleanup_runtime_artifact_path_list "$l_full_reused_raw$ZXFER_LF$l_full_reused_sorted"
-		return "$l_full_owner_status"
-	}
-	l_full_workspace=$g_zxfer_runtime_artifact_path_result
-	l_full_workspace_paths=$g_zxfer_temp_file_group_result
-	[ -z "$l_full_reused_raw" ] ||
-		l_full_workspace_paths=$l_full_workspace_paths$ZXFER_LF$l_full_reused_raw
-	[ -z "$l_full_reused_sorted" ] ||
-		l_full_workspace_paths=$l_full_workspace_paths$ZXFER_LF$l_full_reused_sorted
-	l_full_workspace_destination=${l_full_reused_raw:-$l_full_workspace.raw}
-	if [ "$l_full_owner_reuse_sorted" -eq 1 ]; then
-		l_full_workspace_mapped=$l_full_reused_sorted
-	else
-		l_full_workspace_mapped=$l_full_workspace.mapped
-	fi
 	g_source_snapshot_list_pid=""
 	zxfer_profile_start_timer
-	l_full_owner_source_start_ms=$g_zxfer_profile_clock_ms
-	l_full_owner_status=0
-	zxfer_write_source_snapshot_list_to_file "$l_full_workspace" "$l_full_workspace.error" "$l_full_workspace.sorted" || l_full_owner_status=$?
+	l_disc_source_start_ms=$g_zxfer_profile_clock_ms
+	zxfer_write_source_snapshot_list_to_file \
+		"$g_zxfer_discovery_source_file" \
+		"$g_zxfer_discovery_source_error_file" \
+		"$g_zxfer_discovery_source_sorted_file" || l_disc_status=$?
 
-	# The destination is collected while the source producer runs. A declined
-	# fast proof can hand over its successful raw listing (and, without -x,
-	# its already-normalized byte-sorted file) without another ZFS/awk/sort.
-	if [ "$l_full_owner_status" -eq 0 ]; then
-		zxfer_map_destination_dataset
-		l_full_owner_destination=$g_zxfer_destination_dataset_result
-		if [ "$l_full_owner_reuse_sorted" -eq 1 ]; then
-			zxfer_set_destination_existence_cache_entry "$l_full_owner_destination" 1
-		else
-			zxfer_profile_start_timer
-			l_full_owner_destination_start_ms=$g_zxfer_profile_clock_ms
-			if [ -n "$l_full_reused_raw" ]; then
-				zxfer_set_destination_existence_cache_entry "$l_full_owner_destination" 1
-				zxfer_normalize_destination_snapshot_list "$l_full_owner_destination" \
-					"$l_full_workspace_destination" "$l_full_workspace_mapped" || l_full_owner_status=$?
-			else
-				zxfer_write_destination_snapshot_list_to_files "$l_full_workspace_destination" "$l_full_workspace_mapped" || l_full_owner_status=$?
-			fi
-			if [ "$l_full_owner_status" -eq 0 ]; then
-				zxfer_profile_stop_timer "$l_full_owner_destination_start_ms"
-				g_zxfer_profile_destination_snapshot_listing_ms=$((g_zxfer_profile_destination_snapshot_listing_ms + g_zxfer_profile_elapsed_ms))
-			fi
+	if [ "$l_disc_status" -eq 0 ] && [ "$l_disc_have_dest" -eq 0 ]; then
+		zxfer_profile_start_timer
+		l_disc_dest_start_ms=$g_zxfer_profile_clock_ms
+		zxfer_write_destination_snapshot_list_to_files \
+			"$g_zxfer_discovery_dest_raw_file" \
+			"$g_zxfer_discovery_dest_mapped_file" || l_disc_status=$?
+		if [ "$l_disc_status" -eq 0 ]; then
+			zxfer_profile_stop_timer "$l_disc_dest_start_ms"
+			g_zxfer_profile_destination_snapshot_listing_ms=$((g_zxfer_profile_destination_snapshot_listing_ms + g_zxfer_profile_elapsed_ms))
 		fi
 	fi
 
 	# Validate the completed source before any deltas or caches are published.
-	if [ "$l_full_owner_status" -eq 0 ]; then
+	if [ "$l_disc_status" -eq 0 ]; then
 		zxfer_echoV "Waiting for background processes to finish."
-		l_full_owner_source_wait_status=0
+		l_disc_source_wait_status=0
 		zxfer_wait_for_snapshot_discovery_producer "${g_source_snapshot_list_pid:-}" \
-			"$l_full_owner_source_start_ms" source || l_full_owner_source_wait_status=$?
-		l_full_owner_diff_start_ms=$g_zxfer_profile_clock_ms
+			"$l_disc_source_start_ms" source || l_disc_source_wait_status=$?
+		l_disc_diff_start_ms=$g_zxfer_profile_clock_ms
 		g_source_snapshot_list_pid=""
-		zxfer_validate_source_snapshot_wait_status "$l_full_owner_source_wait_status" "$l_full_workspace.error" || l_full_owner_status=$?
-		if [ "$l_full_owner_status" -eq 0 ]; then
+		zxfer_validate_source_snapshot_wait_status "$l_disc_source_wait_status" \
+			"$g_zxfer_discovery_source_error_file" || l_disc_status=$?
+		if [ "$l_disc_status" -eq 0 ]; then
 			zxfer_echoV "Background processes finished."
-			if [ ! -s "$l_full_workspace" ]; then
+			if [ ! -s "$g_zxfer_discovery_source_file" ]; then
 				g_zxfer_snapshot_discovery_failure_result="Failed to retrieve snapshots from the source"
-				l_full_owner_status=1
+				l_disc_status=1
 			fi
 		fi
 	fi
-	if [ "$l_full_owner_status" -eq 0 ]; then
-		l_full_owner_inventory_attempted=0
-		g_zxfer_temp_file_group_result=""
-		zxfer_set_g_recursive_source_list "$l_full_workspace.sorted" "$l_full_workspace_mapped" defer || l_full_owner_status=$?
-		[ -z "$g_zxfer_temp_file_group_result" ] ||
-			l_full_workspace_paths=$l_full_workspace_paths$ZXFER_LF$g_zxfer_temp_file_group_result
-		zxfer_profile_stop_timer "$l_full_owner_diff_start_ms"
+
+	if [ "$l_disc_status" -eq 0 ]; then
+		l_disc_inventory_attempted=0
+		zxfer_set_g_recursive_source_list \
+			"$g_zxfer_discovery_source_sorted_file" \
+			"$g_zxfer_discovery_dest_mapped_file" || l_disc_status=$?
+		zxfer_profile_stop_timer "$l_disc_diff_start_ms"
 		g_zxfer_profile_snapshot_diff_sort_ms=$((g_zxfer_profile_snapshot_diff_sort_ms + g_zxfer_profile_elapsed_ms))
 
-		if [ "$l_full_owner_status" -eq 0 ] && zxfer_pass_has_replication_work; then
-			zxfer_collect_destination_dataset_inventory || l_full_owner_status=$?
-			l_full_owner_inventory_attempted=1
+		if [ "$l_disc_status" -eq 0 ] && zxfer_pass_has_replication_work; then
+			zxfer_collect_destination_dataset_inventory || l_disc_status=$?
+			l_disc_inventory_attempted=1
 		fi
 		# The same work needs both inventories and snapshot records. Nonrecursive
 		# runs always retain records, even when the recursive diff found no work.
-		if [ "$l_full_owner_status" -eq 0 ] &&
-			{ [ "$l_full_owner_inventory_attempted" -eq 1 ] || [ -z "${g_option_R_recursive:-}" ]; }; then
-			g_zxfer_destination_snapshot_record_cache_file=$l_full_workspace_destination
-			if zxfer_get_temp_file; then
-				g_zxfer_source_snapshot_record_cache_file=$g_zxfer_runtime_artifact_path_result
-				if zxfer_command_trace_enabled; then
-					zxfer_render_command_for_report_into_result "" \
-						zxfer_reverse_file_lines "$l_full_workspace"
-					l_full_reverse_trace_cmd=$g_zxfer_rendered_report_command_result
-					zxfer_quote_report_token_into_result \
-						"$g_zxfer_source_snapshot_record_cache_file"
-					zxfer_trace_rendered_command "Running command" \
-						"$l_full_reverse_trace_cmd > $g_zxfer_quoted_report_token_result"
-				else
-					zxfer_record_last_command_opaque
-				fi
-				zxfer_reverse_file_lines "$l_full_workspace" \
-					>|"$g_zxfer_source_snapshot_record_cache_file" || {
-					l_full_owner_status=$?
-					zxfer_throw_error "Failed to stage source snapshot record cache." "$l_full_owner_status"
-				}
-			else
-				l_full_owner_status=$?
-			fi
+		if [ "$l_disc_status" -eq 0 ] &&
+			{ [ "$l_disc_inventory_attempted" -eq 1 ] || [ -z "${g_option_R_recursive:-}" ]; }; then
+			g_zxfer_source_snapshot_record_cache_file=$g_zxfer_discovery_source_file
+			g_zxfer_destination_snapshot_record_cache_file=$g_zxfer_discovery_dest_raw_file
 		fi
-		if [ "$l_full_owner_status" -eq 0 ] && [ "$l_full_owner_inventory_attempted" -eq 1 ] &&
+		if [ "$l_disc_status" -eq 0 ] && [ "$l_disc_inventory_attempted" -eq 1 ] &&
 			[ "$g_recursive_dest_list" = "" ]; then
 			zxfer_echoV "Destination dataset list is empty; assuming no existing datasets under \"$g_destination\""
 		fi
 	fi
 
-	# Release only after the producer is reaped. On success, the destination's
-	# raw listing may now be a planning cache; any reused sorted file is always
-	# released, and failures discard both caches. Cleanup cannot replace the
-	# first meaningful operation status.
+	# Truncate spent scratch only after the producer is reaped so an unreaped
+	# producer keeps its files for the immediate failure throw's EXIT trap.
 	if [ -z "${g_source_snapshot_list_pid:-}" ]; then
-		l_full_workspace_retained=""
-		[ "$l_full_owner_status" -ne 0 ] ||
-			l_full_workspace_retained=$g_zxfer_destination_snapshot_record_cache_file
-		zxfer_cleanup_runtime_artifact_path_list "$l_full_workspace_paths" "$l_full_workspace_retained"
-		[ "$l_full_owner_status" -eq 0 ] || zxfer_cleanup_snapshot_record_cache_files
+		[ "$l_disc_status" -eq 0 ] || zxfer_cleanup_snapshot_record_cache_files
+		zxfer_truncate_discovery_transient_files
+	else
+		zxfer_cleanup_snapshot_record_cache_files
 	fi
-	return "$l_full_owner_status"
+	return "$l_disc_status"
 }
 
 # Purpose: Build the source and destination snapshot inventories that the rest
@@ -1541,11 +1404,12 @@ zxfer_run_full_snapshot_discovery() {
 #
 # zxfer relies on `zfs list` in machine-readable mode (`-H`), recursive dataset
 # traversal (`-r`) where needed, identity-aware output during initial discovery
-# (`-o name,guid`), snapshot-only listing (`-t snapshot`), and creation-order
-# sorting for per-dataset snapshot discovery on the source side. The fast
-# recursive no-op proof uses the same identity-aware records without the
-# creation-order sort so equal snapshot names with different GUIDs fall back to
-# full discovery instead of being treated as clean.
+# (`-o name,guid`, plus `,creation` with `-p` under `-d` on the destination),
+# snapshot-only listing (`-t snapshot`), and ascending creation-order sorting
+# for per-dataset snapshot discovery on the source side. The fast recursive
+# no-op proof uses the same identity-aware records without the creation-order
+# sort so equal snapshot names with different GUIDs fall back to full discovery
+# instead of being treated as clean.
 zxfer_get_zfs_list() {
 	zxfer_set_failure_stage "snapshot discovery"
 	zxfer_echoV "Begin zxfer_get_zfs_list()"
@@ -1553,12 +1417,7 @@ zxfer_get_zfs_list() {
 	zxfer_reset_destination_existence_cache
 
 	l_get_zfs_list_status=0
-	zxfer_try_fast_recursive_noop_discovery || l_get_zfs_list_status=$?
-	if [ "$l_get_zfs_list_status" -eq 1 ]; then
-		# The no-op proof declined: run full discovery.
-		l_get_zfs_list_status=0
-		zxfer_run_full_snapshot_discovery || l_get_zfs_list_status=$?
-	fi
+	zxfer_run_snapshot_discovery || l_get_zfs_list_status=$?
 	if [ "$l_get_zfs_list_status" -ne 0 ]; then
 		zxfer_throw_error "${g_zxfer_snapshot_discovery_failure_result:-Failed to discover source and destination snapshots.}" \
 			"$l_get_zfs_list_status"

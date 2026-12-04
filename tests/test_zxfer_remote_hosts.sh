@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# shunit2 suite for src/zxfer_remote_hosts.sh: the remote capability
+# shunit2 suite for remote capability negotiation in src/zxfer_ssh_transport.sh: the remote capability
 # handshake and cache, helper lookup, and local/remote CLI command resolution.
 #
 # Test definitions use the remote-host fixture.
@@ -49,7 +49,8 @@ zxfer_test_stub_remote_probe_capture() {
 
 # Stand in for ssh in the direct tool probe: DIRECT_CASE picks the outcome.
 zxfer_test_stub_direct_tool_probe_invoke() {
-	zxfer_invoke_ssh_shell_command_for_host() {
+	zxfer_ssh_shell_command_for_host() {
+		[ "$1" != record ] || return 0
 		case $DIRECT_CASE in
 		missing) return 10 ;;
 		stderr)
@@ -118,19 +119,20 @@ end
 	(
 		unset IFS
 		set -f
-		zxfer_parse_remote_capability_response "$answer" "zfs parallel cat" || exit 8
+		zxfer_parse_remote_capability_response origin.example "$answer" "zfs parallel cat" || exit 8
 		[ "${IFS+set}" != set ] || exit 9
 		[ "${-#*f}" != "$-" ] || exit 10
-		printf 'os=%s\n' "$g_zxfer_remote_capability_os"
+		zxfer_lookup_remote_cached_os origin.example || exit 11
+		printf 'os=%s\n' "$g_zxfer_os_result"
 		for l_test_tool in zfs parallel cat weirdtool absent ""; do
-			zxfer_get_parsed_remote_capability_tool_record "$l_test_tool"
+			zxfer_lookup_remote_cached_tool origin.example "$l_test_tool"
 			printf '%s=%s:%s:%s\n' "$l_test_tool" "$?" \
 				"$g_zxfer_remote_capability_tool_status_result" \
 				"$g_zxfer_remote_capability_tool_path_result"
 		done
 		# A stored record without its path field is never returned.
-		g_zxfer_remote_capability_tool_records=$(printf 'zfs\t0')
-		zxfer_get_parsed_remote_capability_tool_record zfs
+		g_zxfer_remote_tool_cache=$(printf 'origin.example\tzfs\t0')
+		zxfer_lookup_remote_cached_tool origin.example zfs
 		printf 'partial=%s\n' "$?"
 	) >"$TEST_TMPDIR/accepted_answer.out"
 	status=$?
@@ -216,18 +218,26 @@ end" \
 $zfs_record
 tool${tab}zfs${tab}0${tab}/remote/bin/zfs-second
 end"; do
-		if zxfer_parse_remote_capability_response "${case_spec#*|}"; then
+		if zxfer_parse_remote_capability_response origin.example "${case_spec#*|}"; then
 			failures="$failures [${case_spec%%|*}]"
 		fi
 	done
 	# An answer without a record for a requested tool is truncated.
-	if zxfer_parse_remote_capability_response "$header
+	if zxfer_parse_remote_capability_response origin.example "$header
 $zfs_record
 end" "zfs parallel"; then
 		failures="$failures [missing requested tool]"
 	fi
+	# A host containing a delimiter byte cannot enter the cache tables.
+	if zxfer_parse_remote_capability_response "bad${tab}host" "$header
+$zfs_record
+end" "zfs"; then
+		failures="$failures [tab in host]"
+	fi
 
 	assertEquals "Every malformed answer should fail as a whole." "" "$failures"
+	assertEquals "Rejected answers must leave the OS cache untouched." "" "$g_zxfer_remote_os_cache"
+	assertEquals "Rejected answers must leave the tool cache untouched." "" "$g_zxfer_remote_tool_cache"
 }
 
 ################################################################################
@@ -311,7 +321,7 @@ zfs" "$output"
 }
 
 ################################################################################
-# Per-role cache
+# Append-only capability cache
 ################################################################################
 
 test_remote_host_capabilities_are_cached_per_host_and_tool_scope() {
@@ -320,6 +330,14 @@ test_remote_host_capabilities_are_cached_per_host_and_tool_scope() {
 		(
 			set +e
 			zxfer_test_stub_remote_probe_capture
+			tab=$(printf '\t')
+			# First probe returns only zfs and cat so requesting parallel
+			# later triggers a targeted incremental probe for parallel only.
+			ZXFER_TEST_PROBE_RESPONSE="ZXFER_REMOTE_CAPS_V2
+os${tab}RemoteOS
+tool${tab}zfs${tab}0${tab}/remote/bin/zfs
+tool${tab}cat${tab}0${tab}/remote/bin/cat
+end"
 			g_option_V_very_verbose=1
 			g_zxfer_profile_remote_capability_bootstrap_live=0
 			g_zxfer_profile_remote_capability_bootstrap_memory=0
@@ -327,63 +345,130 @@ test_remote_host_capabilities_are_cached_per_host_and_tool_scope() {
 			g_option_O_origin_host=origin.example
 			g_option_T_target_host=target.example
 			g_option_e_restore_property_mode=1
-			# A miss selects a validated cache; a hit uses its records directly.
-			# Poison parser scratch to prove lookups do not depend on a copied
-			# active channel or parse the response again.
 			zxfer_ensure_remote_host_capabilities origin.example source >"$TEST_TMPDIR/miss.out" || exit 11
-			g_zxfer_remote_capability_os=PoisonOS
-			g_zxfer_remote_capability_tool_records='malformed scratch'
 			zxfer_ensure_remote_host_capabilities origin.example source >"$TEST_TMPDIR/hit.out" || exit 12
 			zxfer_get_os origin.example source >"$TEST_TMPDIR/cached_os.out" || exit 20
 			zxfer_resolve_remote_required_tool origin.example cat cat source || exit 13
 			printf 'resolved_cat=%s direct_probes=%s\n' "$g_zxfer_required_tool_result" \
 				"$g_zxfer_profile_remote_cli_tool_direct_probes"
-			# A tool outside the scope probes zfs and that tool only.
+			# A tool outside the scope probes only that missing tool and
+			# appends it without losing earlier cached tools.
+			ZXFER_TEST_PROBE_RESPONSE="ZXFER_REMOTE_CAPS_V2
+os${tab}RemoteOS
+tool${tab}parallel${tab}0${tab}/opt/bin/parallel
+end"
 			zxfer_ensure_remote_host_capabilities origin.example source parallel >/dev/null || exit 14
-			# Without a side the -T host fills the target slot, which then
-			# answers destination lookups; any other host uses the origin's.
+			# Without a side the -T host populates the cache and then answers
+			# destination lookups; an unlisted host appends without evicting.
+			ZXFER_TEST_PROBE_RESPONSE=$(fake_remote_capability_response)
 			zxfer_ensure_remote_host_capabilities target.example >/dev/null || exit 15
 			zxfer_ensure_remote_host_capabilities target.example destination >/dev/null || exit 16
 			zxfer_ensure_remote_host_capabilities unlisted.example >/dev/null || exit 17
 			# Bad lookups and roles fail without probing.
 			zxfer_ensure_remote_host_capabilities origin.example other >/dev/null && exit 18
 			zxfer_ensure_remote_host_capabilities "" source >/dev/null && exit 19
-			# A failed lookup leaves nothing of the last host in the channel.
-			printf 'selected_slot=<%s>\n' "$g_zxfer_remote_capability_slot_result"
-			# A failed probe keeps its status and fills no slot.
+			# A failed probe keeps its status and mutates neither cache.
 			zxfer_fetch_remote_host_capabilities_live() {
 				return 37
 			}
 			zxfer_ensure_remote_host_capabilities failing.example destination >/dev/null
-			printf 'failed_probe=%s target_slot=%s\n' "$?" "$g_target_remote_capabilities_host"
+			l_failed_status=$?
+			zxfer_lookup_remote_cached_os failing.example
+			l_failing_cached=$?
+			zxfer_lookup_remote_cached_os origin.example
+			l_origin_still=$g_zxfer_os_result
+			zxfer_lookup_remote_cached_os target.example
+			l_target_still=$g_zxfer_os_result
+			zxfer_lookup_remote_cached_os unlisted.example
+			l_unlisted_still=$g_zxfer_os_result
+			printf 'failed_probe=%s failing_cached=%s\n' "$l_failed_status" "$l_failing_cached"
 			printf 'live=%s memory=%s\n' "$g_zxfer_profile_remote_capability_bootstrap_live" \
 				"$g_zxfer_profile_remote_capability_bootstrap_memory"
-			printf 'origin_slot=%s|%s target_slot=%s|%s\n' \
-				"$g_origin_remote_capabilities_host" "$g_origin_remote_capabilities_tools" \
-				"$g_target_remote_capabilities_host" "$g_target_remote_capabilities_tools"
+			printf 'cached_hosts=%s|%s|%s\n' "$l_origin_still" "$l_target_still" "$l_unlisted_still"
 		) 2>/dev/null
 	)
 	status=$?
 
 	assertEquals "Every lookup should behave as expected." 0 "$status"
-	assertEquals "Four scopes should cost four probes and four memory hits." \
+	assertEquals "Four live probes and four memory hits should retain all three hosts." \
 		"resolved_cat=/remote/bin/cat direct_probes=0
-selected_slot=<>
-failed_probe=37 target_slot=target.example
+failed_probe=37 failing_cached=1
 live=4 memory=4
-origin_slot=unlisted.example|zfs target_slot=target.example|zfs" "$output"
+cached_hosts=RemoteOS|RemoteOS|RemoteOS" "$output"
 	assertEquals "The probe count should match." 4 "$(cat "$ZXFER_TEST_PROBE_COUNT_FILE")"
-	assertEquals "Preparation publishes a selected cache without duplicating wire output." \
+	assertEquals "Preparation publishes cache state without duplicating wire output." \
 		"" "$(cat "$TEST_TMPDIR/miss.out" "$TEST_TMPDIR/hit.out")"
-	assertEquals "A cached OS lookup reads the authoritative validated slot." \
+	assertEquals "A cached OS lookup reads the append-only OS cache." \
 		"RemoteOS" "$(cat "$TEST_TMPDIR/cached_os.out")"
 	assertContains "The first probe should ask for the whole scope." \
 		"$(sed -n '1p' "$ZXFER_TEST_PROBE_LOG")" "for l_tool in '\\''zfs'\\'' '\\''cat'\\''; do"
-	assertContains "A tool outside the scope should be probed with zfs and that tool only." \
-		"$(sed -n '2p' "$ZXFER_TEST_PROBE_LOG")" "for l_tool in '\\''zfs'\\'' '\\''parallel'\\''; do"
+	assertContains "An incremental probe on a warm host should ask only for the missing tool." \
+		"$(sed -n '2p' "$ZXFER_TEST_PROBE_LOG")" "for l_tool in '\\''parallel'\\''; do"
 }
 
-test_shared_host_lookups_read_one_validated_slot_without_reparsing() {
+test_incremental_remote_tool_probe_appends_without_overwriting_cached_tools() {
+	zxfer_test_reset_remote_probe_counters
+	output=$(
+		(
+			set +e
+			zxfer_test_stub_remote_probe_capture
+			tab=$(printf '\t')
+			g_option_O_origin_host=origin.example
+			g_option_T_target_host=""
+			g_option_R_recursive=tank/src
+			g_option_j_jobs=4
+			g_option_z_compress=1
+			g_cmd_compress="zstd -3"
+			g_zxfer_profile_remote_capability_bootstrap_live=0
+			g_zxfer_profile_remote_capability_bootstrap_memory=0
+			g_zxfer_profile_remote_cli_tool_direct_probes=0
+
+			# Startup preload on -O -j -z -R defers parallel and caches zfs + zstd.
+			ZXFER_TEST_PROBE_RESPONSE="ZXFER_REMOTE_CAPS_V2
+os${tab}FreeBSD
+tool${tab}zfs${tab}0${tab}/sbin/zfs
+tool${tab}zstd${tab}0${tab}/usr/local/bin/zstd
+end"
+			zxfer_preload_remote_host_capabilities origin.example source || exit 11
+
+			# Requesting parallel later probes only parallel and keeps zfs + zstd.
+			ZXFER_TEST_PROBE_RESPONSE="ZXFER_REMOTE_CAPS_V2
+os${tab}FreeBSD
+tool${tab}parallel${tab}0${tab}/usr/local/bin/parallel
+end"
+			zxfer_resolve_remote_required_tool origin.example parallel parallel source || exit 12
+			l_parallel_path=$g_zxfer_required_tool_result
+
+			# Subsequent lookups for zstd, zfs, and OS all hit memory without probing again.
+			zxfer_resolve_remote_required_tool origin.example zstd "compression command" source || exit 13
+			l_zstd_path=$g_zxfer_required_tool_result
+			zxfer_resolve_remote_required_tool origin.example zfs zfs source || exit 14
+			l_zfs_path=$g_zxfer_required_tool_result
+			l_os=$(zxfer_get_os origin.example source) || exit 15
+
+			printf 'os=%s zfs=%s zstd=%s parallel=%s\n' \
+				"$l_os" "$l_zfs_path" "$l_zstd_path" "$l_parallel_path"
+			printf 'live=%s memory=%s direct=%s\n' \
+				"$g_zxfer_profile_remote_capability_bootstrap_live" \
+				"$g_zxfer_profile_remote_capability_bootstrap_memory" \
+				"$g_zxfer_profile_remote_cli_tool_direct_probes"
+		)
+	)
+	status=$?
+
+	assertEquals "Incremental tool resolution should keep every earlier cached tool intact." 0 "$status"
+	assertEquals "OS, zfs, zstd, and parallel should all resolve with only two live probes and no thrashing." \
+		"os=FreeBSD zfs=/sbin/zfs zstd=/usr/local/bin/zstd parallel=/usr/local/bin/parallel
+live=2 memory=2 direct=0" "$output"
+	assertEquals "Exactly two probes (initial zfs+zstd, incremental parallel) should have run." \
+		2 "$(cat "$ZXFER_TEST_PROBE_COUNT_FILE")"
+	assertContains "Initial preload should probe zfs and zstd." \
+		"$(sed -n '1p' "$ZXFER_TEST_PROBE_LOG")" "for l_tool in '\\''zfs'\\'' '\\''zstd'\\''; do"
+	assertContains "Incremental probe should request only parallel." \
+		"$(sed -n '2p' "$ZXFER_TEST_PROBE_LOG")" "for l_tool in '\\''parallel'\\''; do"
+}
+
+test_shared_host_lookups_read_one_validated_cache_without_reparsing() {
 	zxfer_test_reset_remote_probe_counters
 	output=$(
 		(
@@ -391,23 +476,17 @@ test_shared_host_lookups_read_one_validated_slot_without_reparsing() {
 			g_option_O_origin_host=shared.example
 			g_option_T_target_host=shared.example
 			zxfer_ensure_remote_host_capabilities shared.example source || exit 11
-			[ -z "$g_zxfer_remote_capability_os$g_zxfer_remote_capability_tool_records" ] || exit 14
-			# Cached fields are authoritative, even if parser scratch changes.
-			g_zxfer_remote_capability_os=PoisonOS
-			g_zxfer_remote_capability_tool_records='malformed scratch'
 			zxfer_parse_remote_capability_response() { return 29; }
 			zxfer_get_os shared.example destination || exit 12
 			zxfer_resolve_remote_required_tool shared.example zfs zfs destination || exit 13
-			printf 'slot=%s zfs=%s target_cache=<%s>\n' \
-				"$g_zxfer_remote_capability_slot_result" "$g_zxfer_required_tool_result" \
-				"$g_target_remote_capabilities_host"
+			printf 'zfs=%s\n' "$g_zxfer_required_tool_result"
 		)
 	)
 	status=$?
 	assertEquals "Both roles should read the same validated cache without reparsing." 0 "$status"
-	assertEquals "The selected origin cache supplies the destination OS and tool." \
+	assertEquals "The shared host cache supplies the destination OS and tool." \
 		"RemoteOS
-slot=origin zfs=/remote/bin/zfs target_cache=<>" "$output"
+zfs=/remote/bin/zfs" "$output"
 	assertEquals "A shared host and scope should need one live probe." \
 		1 "$(cat "$ZXFER_TEST_PROBE_COUNT_FILE")"
 }
@@ -473,7 +552,8 @@ test_get_os_fails_closed_when_the_direct_probe_fails_or_prints_nothing() {
 			zxfer_ensure_remote_host_capabilities() {
 				return 1
 			}
-			zxfer_invoke_ssh_shell_command_for_host() {
+			zxfer_ssh_shell_command_for_host() {
+				[ "$1" != record ] || return 0
 				printf '%s\n' "Permission denied (publickey)." >&2
 				return 255
 			}
@@ -486,7 +566,7 @@ test_get_os_fails_closed_when_the_direct_probe_fails_or_prints_nothing() {
 			zxfer_ensure_remote_host_capabilities() {
 				return 1
 			}
-			zxfer_invoke_ssh_shell_command_for_host() {
+			zxfer_ssh_shell_command_for_host() {
 				return 0
 			}
 			zxfer_get_os origin.example source
@@ -521,18 +601,19 @@ test_zxfer_capture_remote_probe_output_throws_before_staging_or_running_ssh() {
 	# ssh runs in a command substitution with stderr staged, so a bad policy
 	# or host spec must throw here first, where the report reaches the
 	# operator.
+	l_never_ssh="$TEST_TMPDIR/capture_never_ssh"
+	printf '#!/bin/sh\nprintf "ssh ran\\n"\n' >"$l_never_ssh"
+	chmod +x "$l_never_ssh"
 	for l_capture_case in policy host_spec; do
 		l_capture_spec=origin.example
 		[ "$l_capture_case" = policy ] || l_capture_spec='origin.example "pfexec"'
 		output=$(
 			(
+				g_cmd_ssh=$l_never_ssh
 				[ "$l_capture_case" != policy ] ||
 					ZXFER_SSH_USER_KNOWN_HOSTS_FILE=relative/known_hosts
 				zxfer_ensure_runtime_artifact_file() {
 					printf 'staged\n'
-				}
-				zxfer_invoke_ssh_shell_command_for_host() {
-					printf 'ssh ran\n'
 				}
 				zxfer_throw_error() {
 					printf 'throw: %s\n' "$1"
@@ -577,7 +658,8 @@ test_zxfer_capture_remote_probe_output_reports_stderr_capture_failures() {
 	set +e
 	output=$(
 		(
-			zxfer_invoke_ssh_shell_command_for_host() {
+			zxfer_ssh_shell_command_for_host() {
+				[ "$1" != record ] || return 0
 				printf '%s\n' "probe-stdout"
 				printf '%s\n' "Permission denied (publickey)." >&2
 				return 255
@@ -612,7 +694,8 @@ test_zxfer_capture_remote_probe_output_reuses_and_truncates_stderr_file_across_p
 			l_probe_err_log="$TEST_TMPDIR/probe-reuse-V.err"
 			: >"$l_probe_err_log"
 			l_probe_turn=0
-			zxfer_invoke_ssh_shell_command_for_host() {
+			zxfer_ssh_shell_command_for_host() {
+				[ "$1" != record ] || return 0
 				if [ "$l_probe_turn" -eq 1 ]; then
 					printf 'first-out\n'
 					printf 'first stderr warning\n' >&2
@@ -680,7 +763,8 @@ err_line1=Running remote probe [origin: origin.example]: 'true'" "$output"
 			zxfer_write_runtime_artifact_file() {
 				return 13
 			}
-			zxfer_invoke_ssh_shell_command_for_host() {
+			zxfer_ssh_shell_command_for_host() {
+				[ "$1" != record ] || return 0
 				printf 'ssh ran\n'
 			}
 			zxfer_throw_error() {
@@ -772,7 +856,7 @@ tool	zfs	0	/remote/bin/zfs
 tool	parallel	1	-
 tool	cat	2	-
 end'
-				zxfer_parse_remote_capability_response "$l_test_response"
+				zxfer_parse_remote_capability_response "$1" "$l_test_response"
 			}
 			zxfer_run_remote_probe_script() {
 				printf 'unexpected direct probe\n'
@@ -838,8 +922,9 @@ test_remote_probe_file_capture_preserves_bytes_status_and_empty_string_result() 
 				g_option_V_very_verbose=1
 				g_zxfer_profile_source_ssh_shell_invocations=0
 				zxfer_echoV() { :; }
-				zxfer_invoke_ssh_shell_command_for_host() {
-					zxfer_profile_record_ssh_invocation "$1" source
+				zxfer_ssh_shell_command_for_host() {
+					[ "$1" != record ] || return 0
+					zxfer_profile_record_ssh_invocation "$2" source
 					printf 'partial\n\n'
 					return "$probe_status"
 				}

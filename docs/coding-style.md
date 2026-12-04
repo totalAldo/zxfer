@@ -133,7 +133,7 @@ The project priority order still applies:
 - Preserve the secure-PATH model and do not bypass it with unvalidated bare
   `PATH` lookups in feature code.
 - Keep remote helper resolution inside
-  [../src/zxfer_remote_hosts.sh](../src/zxfer_remote_hosts.sh).
+  [../src/zxfer_ssh_transport.sh](../src/zxfer_ssh_transport.sh).
 - Reject tab, carriage-return, and line-feed bytes in
   `ZXFER_SECURE_PATH`, `ZXFER_SECURE_PATH_APPEND`, and resolved helper paths
   before splitting, caching, exporting, or remote rendering. Apply the same

@@ -37,14 +37,14 @@
 
 # Module contract:
 # owns globals: g_zxfer_failure_* structured failure context,
-#   g_zxfer_original_invocation, g_zxfer_report_fast_path (set when the module
-#   is sourced), and the result globals g_zxfer_escaped_report_value_result,
-#   g_zxfer_quoted_report_token_result, g_zxfer_quoted_command_argv_result,
-#   and g_zxfer_rendered_report_command_result.
+#   g_zxfer_original_invocation, and the result globals
+#   g_zxfer_escaped_report_value_result, g_zxfer_quoted_report_token_result,
+#   g_zxfer_quoted_command_argv_result, and
+#   g_zxfer_rendered_report_command_result.
 # reads globals: g_option_* verbosity, beep, host, and mode flags;
 #   g_zxfer_version; g_zxfer_local_os; g_cmd_awk;
-#   g_zxfer_path_parent_dir_result; ZXFER_UNSAFE_FAILURE_REPORT_COMMANDS;
-#   ZXFER_ERROR_LOG.
+#   g_zxfer_path_security_reason_result; g_zxfer_path_security_message_result;
+#   ZXFER_UNSAFE_FAILURE_REPORT_COMMANDS; ZXFER_ERROR_LOG.
 # mutates caches: none; zxfer_emit_failure_report appends each report to the
 #   ZXFER_ERROR_LOG file, creating that file when it is missing.
 # returns via stdout: rendered failure reports only.
@@ -91,21 +91,6 @@ zxfer_warn_stderr() {
 	printf '%s\n' "$*" >&2
 }
 
-# The report fast paths below skip awk for printable words, which needs
-# [[:print:]] in case patterns. posh reads [![:print:]] as a plain bracket
-# expression and would let control bytes through, so detect class support once
-# here; without it every word takes the awk path.
-# shellcheck disable=SC2194 # The constant word is the probe.
-case 'a
-b' in
-*[![:print:]]*)
-	g_zxfer_report_fast_path=1
-	;;
-*)
-	g_zxfer_report_fast_path=0
-	;;
-esac
-
 # Purpose: Escape VALUE for a report, and optionally single-quote it, in one
 # exported LC_ALL=C scope on the in-shell fast path; restores LC_ALL before
 # any awk fallback so no external command inherits the temporary export.
@@ -116,45 +101,43 @@ zxfer_escape_or_quote_report_value() {
 	g_zxfer_escaped_report_value_result=""
 	[ "$2" -eq 0 ] || g_zxfer_quoted_report_token_result=""
 	l_report_escape_fast_ok=0
-	if [ "$g_zxfer_report_fast_path" = 1 ]; then
-		zxfer_lc_all_c_begin
-		# Printable ASCII without backslashes needs no escaping; bounded
-		# values containing only printable ASCII plus \, TAB, CR, or LF are
-		# escaped in-shell. Checking under LC_ALL=C keeps multibyte locales
-		# from hiding 0x5C ('\') as a trail byte; any remaining non-printable
-		# byte (other C0, DEL, or bytes >= 0x80) falls back to awk on $1.
-		case $1 in
-		*[![:print:]]* | *\\*)
-			if [ "${#1}" -le 4096 ]; then
-				# Escape backslashes first so \t, \r and \n markers inserted
-				# below are never escaped a second time.
-				zxfer_replace_all_into_result "$1" "\\" "\\\\"
-				zxfer_replace_all_into_result "$g_zxfer_replace_all_result" "$ZXFER_TAB" '\t'
-				zxfer_replace_all_into_result "$g_zxfer_replace_all_result" "$ZXFER_CR" '\r'
-				zxfer_replace_all_into_result "$g_zxfer_replace_all_result" "$ZXFER_LF" '\n'
-				case $g_zxfer_replace_all_result in
-				*[![:print:]]*) ;;
-				*)
-					l_report_escape_val=$g_zxfer_replace_all_result
-					l_report_escape_fast_ok=1
-					;;
-				esac
-			fi
-			;;
-		*)
-			l_report_escape_val=$1
-			l_report_escape_fast_ok=1
-			;;
-		esac
-		if [ "$l_report_escape_fast_ok" -eq 1 ] && [ "$2" -eq 1 ]; then
-			zxfer_replace_all_into_result "$l_report_escape_val" "'" "'\"'\"'"
+	zxfer_lc_all_c_begin
+	# Printable ASCII without backslashes needs no escaping; bounded
+	# values containing only printable ASCII plus \, TAB, CR, or LF are
+	# escaped in-shell. Checking under LC_ALL=C keeps multibyte locales
+	# from hiding 0x5C ('\') as a trail byte; any remaining non-printable
+	# byte (other C0, DEL, or bytes >= 0x80) falls back to awk on $1.
+	case $1 in
+	*[![:print:]]* | *\\*)
+		if [ "${#1}" -le 4096 ]; then
+			# Escape backslashes first so \t, \r and \n markers inserted
+			# below are never escaped a second time.
+			zxfer_replace_all_into_result "$1" "\\" "\\\\"
+			zxfer_replace_all_into_result "$g_zxfer_replace_all_result" "$ZXFER_TAB" '\t'
+			zxfer_replace_all_into_result "$g_zxfer_replace_all_result" "$ZXFER_CR" '\r'
+			zxfer_replace_all_into_result "$g_zxfer_replace_all_result" "$ZXFER_LF" '\n'
+			case $g_zxfer_replace_all_result in
+			*[![:print:]]*) ;;
+			*)
+				l_report_escape_val=$g_zxfer_replace_all_result
+				l_report_escape_fast_ok=1
+				;;
+			esac
 		fi
-		zxfer_lc_all_c_end
-		if [ "$l_report_escape_fast_ok" -eq 1 ]; then
-			g_zxfer_escaped_report_value_result=$l_report_escape_val
-			[ "$2" -eq 0 ] || g_zxfer_quoted_report_token_result="'$g_zxfer_replace_all_result'"
-			return 0
-		fi
+		;;
+	*)
+		l_report_escape_val=$1
+		l_report_escape_fast_ok=1
+		;;
+	esac
+	if [ "$l_report_escape_fast_ok" -eq 1 ] && [ "$2" -eq 1 ]; then
+		zxfer_replace_all_into_result "$l_report_escape_val" "'" "'\"'\"'"
+	fi
+	zxfer_lc_all_c_end
+	if [ "$l_report_escape_fast_ok" -eq 1 ]; then
+		g_zxfer_escaped_report_value_result=$l_report_escape_val
+		[ "$2" -eq 0 ] || g_zxfer_quoted_report_token_result="'$g_zxfer_replace_all_result'"
+		return 0
 	fi
 
 	# Terminate the final record, even if it is empty. Each separator
@@ -497,37 +480,9 @@ zxfer_render_failure_report() {
 # a symlink, or whose parent directory is missing or untrusted.
 # Usage: zxfer_validate_error_log_parent PATH; warns and returns 1 on refusal.
 zxfer_validate_error_log_parent() {
-	l_errlog_target=$1
-
-	case $l_errlog_target in
-	/*) ;;
-	*)
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$l_errlog_target\" because it is not absolute."
-		return 1
-		;;
-	esac
-	case $l_errlog_target in
-	/. | /.. | /./* | /../* | */. | */.. | */./* | */../*)
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$l_errlog_target\" because it must not contain '.' or '..' path components."
-		return 1
-		;;
-	esac
-
-	if l_errlog_symlink_component=$(zxfer_find_symlink_path_component "$l_errlog_target"); then
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$l_errlog_target\" because path component \"$l_errlog_symlink_component\" is a symlink."
-		return 1
-	fi
-
-	zxfer_get_path_parent_dir_into_result "$l_errlog_target"
-	l_errlog_parent=$g_zxfer_path_parent_dir_result
-	if [ ! -d "$l_errlog_parent" ]; then
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$l_errlog_target\" because parent directory \"$l_errlog_parent\" does not exist."
-		return 1
-	fi
-	if ! zxfer_validate_temp_root_candidate "$l_errlog_parent"; then
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$l_errlog_target\" because parent directory \"$l_errlog_parent\" is not owned by root or the effective user, or is writable by others without sticky-bit protection."
-		return 1
-	fi
+	zxfer_check_trusted_parent_path "$1" 1 1 && return 0
+	zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$1\" $g_zxfer_path_security_message_result"
+	return 1
 }
 
 # Purpose: Refuse an existing log that is a symlink, is not a regular file, is
@@ -539,64 +494,13 @@ zxfer_validate_error_log_parent() {
 # the other checks pass, since chmod follows a symlink and the create step
 # can open a FIFO or device that another user put at the name.
 zxfer_validate_existing_error_log_file() {
-	l_validate_path=$1
-
-	if [ -L "$l_validate_path" ]; then
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$l_validate_path\" because it is a symlink."
-		return 1
-	fi
-	if [ -e "$l_validate_path" ] && [ ! -f "$l_validate_path" ]; then
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG path \"$l_validate_path\" because it is not a regular file."
-		return 1
-	fi
-	if ! zxfer_read_path_metadata "$l_validate_path"; then
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG file \"$l_validate_path\" because its owner could not be determined."
-		return 1
-	fi
-	l_validate_owner_uid=$g_zxfer_path_owner_uid_result
-	l_validate_links=$g_zxfer_path_link_count_result
-	l_validate_mode=$g_zxfer_path_mode_result
-	if ! zxfer_backup_owner_uid_is_allowed "$l_validate_owner_uid"; then
-		l_validate_expected_owner_desc=$(zxfer_describe_expected_backup_owner)
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG file \"$l_validate_path\" because it is owned by UID $l_validate_owner_uid instead of $l_validate_expected_owner_desc."
-		return 1
-	fi
-
-	# The report would also land in every other name of this file, such as a
-	# root-owned 0600 file that another user hard-linked into a shared sticky
-	# parent. Owner, link count and mode come from the same metadata read.
-	case $l_validate_links in
-	1) ;;
-	'' | *[!0123456789]*)
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG file \"$l_validate_path\" because its link count could not be determined."
-		return 1
-		;;
-	*)
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG file \"$l_validate_path\" because it has $l_validate_links hard links."
-		return 1
-		;;
+	zxfer_check_trusted_regular_file "$1" 1 "${2:-0}" && return 0
+	case $g_zxfer_path_security_reason_result in
+	symlink | not_regular) l_validate_noun="path" ;;
+	*) l_validate_noun="file" ;;
 	esac
-
-	# Now a single-link regular file owned by root or the effective user,
-	# which other users cannot replace in a parent that passed its checks.
-	if [ "${2:-0}" = 1 ]; then
-		chmod 600 "$l_validate_path" 2>/dev/null || :
-		# A default ACL can widen creation permissions; verify the chmod's
-		# result with a fresh read rather than the pre-chmod record.
-		if [ -e "$l_validate_path" ] && zxfer_read_path_metadata "$l_validate_path"; then
-			l_validate_mode=$g_zxfer_path_mode_result
-		else
-			l_validate_mode=""
-		fi
-	fi
-	if [ -z "$l_validate_mode" ]; then
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG file \"$l_validate_path\" because its permissions could not be determined."
-		return 1
-	fi
-	if [ "$l_validate_mode" != "600" ]; then
-		zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG file \"$l_validate_path\" because its permissions ($l_validate_mode) are not 0600."
-		return 1
-	fi
+	zxfer_warn_stderr "zxfer: warning: refusing ZXFER_ERROR_LOG $l_validate_noun \"$1\" $g_zxfer_path_security_message_result"
+	return 1
 }
 
 # Purpose: Append one failure report to ZXFER_ERROR_LOG, first creating a

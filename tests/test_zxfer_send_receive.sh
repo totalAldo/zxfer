@@ -812,7 +812,7 @@ test_abort_all_send_jobs_preserves_first_failure_without_waiting_on_survivors() 
 second	402	backup/b	/status/b	tank/b@snap	pgid"
 			g_count_zfs_send_jobs=2
 			g_zxfer_send_job_abort_grace_seconds=0
-			g_zxfer_send_job_poll_seconds=1
+			g_zxfer_poll_interval_seconds=1
 			zxfer_signal_background_shell() {
 				[ "$3" != KILL ] || [ "$1" != 401 ] || return 17
 			}
@@ -930,7 +930,7 @@ test_abort_all_send_jobs_never_signals_a_recycled_pid_after_its_status_is_writte
 wrapped	4343	backup/b	$status_file	tank/b@snap	wrapper"
 			g_count_zfs_send_jobs=2
 			g_zxfer_send_job_abort_grace_seconds=1
-			g_zxfer_send_job_poll_seconds=1
+			g_zxfer_poll_interval_seconds=1
 			# Both job shells exited; their PIDs now belong to live,
 			# unrelated processes that lead no process group.
 			kill() {
@@ -973,7 +973,7 @@ test_abort_all_send_jobs_never_evaluates_a_non_numeric_grace_knob() {
 	(
 		g_zxfer_send_jobs="a	401	backup/a	$status_file	tank/a@snap	pgid"
 		g_count_zfs_send_jobs=1
-		g_zxfer_send_job_poll_seconds=0.2
+		g_zxfer_poll_interval_seconds=0.2
 		g_zxfer_send_job_abort_grace_seconds="x[\$(: >'$marker')]"
 		kill() { return 0; }
 		wait() { :; }
@@ -990,7 +990,7 @@ test_abort_all_send_jobs_refreshes_jobs_in_grace_poll_loop() {
 			g_zxfer_send_jobs="a	401	backup/a	$TEST_TMPDIR/bgjob_jobs_poll.none	tank/a@snap	pgid"
 			g_count_zfs_send_jobs=1
 			g_zxfer_send_job_abort_grace_seconds=1
-			g_zxfer_send_job_poll_seconds=1
+			g_zxfer_poll_interval_seconds=1
 			l_reaped=0
 			l_slept=0
 			zxfer_signal_background_shell() { return 0; }

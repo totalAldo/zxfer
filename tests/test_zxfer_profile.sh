@@ -20,18 +20,16 @@ setUp() {
 	export TMPDIR
 }
 
-# Every -V summary key, in order. Keys marked "retired" lost their producers
-# and print a literal 0; ssh_shell_invocations is derived from the per-side
-# counters and elapsed_seconds from the start clock.
-ZXFER_TEST_PROFILE_KEYS="elapsed_seconds startup_latency_ms cleanup_ms ssh_setup_ms source_snapshot_listing_ms destination_snapshot_listing_ms snapshot_diff_sort_ms ssh_control_socket_lock_wait_count ssh_control_socket_lock_wait_ms remote_capability_cache_wait_count remote_capability_cache_wait_ms remote_capability_bootstrap_live remote_capability_bootstrap_cache remote_capability_bootstrap_memory remote_cli_tool_direct_probes source_zfs_calls destination_zfs_calls other_zfs_calls zfs_list_calls zfs_get_calls zfs_send_calls zfs_receive_calls ssh_shell_invocations source_ssh_shell_invocations destination_ssh_shell_invocations other_ssh_shell_invocations source_snapshot_list_commands source_snapshot_list_parallel_commands send_receive_pipeline_commands send_receive_background_pipeline_commands exists_destination_calls normalized_property_reads_source normalized_property_reads_destination normalized_property_reads_other required_property_backfill_gets parent_destination_property_reads bucket_source_inspection bucket_destination_inspection bucket_property_reconciliation bucket_send_receive_setup runtime_artifact_files_created runtime_artifact_dirs_created runtime_artifact_paths_cleaned runtime_cache_object_writes runtime_cache_object_readbacks command_render_calls live_destination_snapshot_rechecks diverged_snapshot_warnings"
-ZXFER_TEST_PROFILE_RETIRED_KEYS="ssh_control_socket_lock_wait_count ssh_control_socket_lock_wait_ms remote_capability_cache_wait_count remote_capability_cache_wait_ms remote_capability_bootstrap_cache normalized_property_reads_other runtime_cache_object_writes runtime_cache_object_readbacks"
+# Every -V summary key, in order. ssh_shell_invocations is derived from the
+# per-side counters and elapsed_seconds from the start clock.
+ZXFER_TEST_PROFILE_KEYS="elapsed_seconds startup_latency_ms cleanup_ms ssh_setup_ms source_snapshot_listing_ms destination_snapshot_listing_ms snapshot_diff_sort_ms remote_capability_bootstrap_live remote_capability_bootstrap_memory remote_cli_tool_direct_probes source_zfs_calls destination_zfs_calls other_zfs_calls zfs_list_calls zfs_get_calls zfs_send_calls zfs_receive_calls ssh_shell_invocations source_ssh_shell_invocations destination_ssh_shell_invocations other_ssh_shell_invocations source_snapshot_list_commands source_snapshot_list_parallel_commands send_receive_pipeline_commands send_receive_background_pipeline_commands exists_destination_calls normalized_property_reads_source normalized_property_reads_destination required_property_backfill_gets parent_destination_property_reads bucket_source_inspection bucket_destination_inspection bucket_property_reconciliation bucket_send_receive_setup runtime_artifact_files_created runtime_artifact_dirs_created runtime_artifact_paths_cleaned command_render_calls live_destination_snapshot_rechecks diverged_snapshot_warnings"
 
 # Purpose: Print the summary keys that print their own global.
 # Usage: profile_test_counter_keys
 profile_test_counter_keys() {
 	for l_key in $ZXFER_TEST_PROFILE_KEYS; do
-		case " elapsed_seconds ssh_shell_invocations $ZXFER_TEST_PROFILE_RETIRED_KEYS " in
-		*" $l_key "*) ;;
+		case $l_key in
+		elapsed_seconds | ssh_shell_invocations) ;;
 		*) printf '%s\n' "$l_key" ;;
 		esac
 	done
@@ -262,9 +260,6 @@ test_zxfer_profile_emit_summary_prints_every_key_once_in_order() {
 			g_zxfer_profile_destination_ssh_shell_invocations=2
 			g_zxfer_profile_other_ssh_shell_invocations=3
 			g_zxfer_profile_ssh_shell_invocations=9
-			g_zxfer_profile_ssh_control_socket_lock_wait_count=9
-			g_zxfer_profile_normalized_property_reads_other=9
-			g_zxfer_profile_runtime_cache_object_readbacks=9
 			zxfer_profile_emit_summary
 		) 2>&1
 	)
@@ -280,12 +275,6 @@ test_zxfer_profile_emit_summary_prints_every_key_once_in_order() {
 		"$output" "zxfer profile: command_render_calls=2"
 	assertContains "The ssh total should be the sum of the three sides, whatever a same-named global holds." \
 		"$output" "zxfer profile: ssh_shell_invocations=6"
-	assertContains "Retired keys should print a literal 0 even when a same-named global is set." \
-		"$output" "zxfer profile: ssh_control_socket_lock_wait_count=0"
-	assertContains "The unreachable other-side property read key should print a literal 0." \
-		"$output" "zxfer profile: normalized_property_reads_other=0"
-	assertContains "Retired cache readback keys should print a literal 0." \
-		"$output" "zxfer profile: runtime_cache_object_readbacks=0"
 	assertTrue "Elapsed seconds should be a whole number when the start time was recorded." \
 		"printf '%s\n' \"\$output\" | grep -q '^zxfer profile: elapsed_seconds=[0-9][0-9]*\$'"
 }

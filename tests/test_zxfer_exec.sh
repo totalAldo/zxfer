@@ -1,7 +1,8 @@
 #!/bin/sh
 #
 # shunit2 tests for src/zxfer_exec.sh: command execution, dry runs, background
-# commands and background-shell spawn modes.
+# commands, background-shell spawn modes, teardown grace polling, and
+# cleanup-PID lifecycle.
 #
 # shellcheck disable=SC1090,SC2016,SC2030,SC2031,SC2034,SC2154,SC2317,SC2329
 
@@ -39,13 +40,18 @@ test_exec_direct_load_does_not_require_transport_capability_or_snapshot_state() 
 		. "$1/src/zxfer_modules.sh"
 		zxfer_load_modules zxfer_exec.sh || exit 1
 		command -v zxfer_render_shell_command_from_argv >/dev/null 2>&1 || exit 2
-		command -v zxfer_invoke_ssh_shell_command_for_host >/dev/null 2>&1 && exit 3
-		command -v zxfer_ensure_remote_host_capabilities >/dev/null 2>&1 && exit 4
-		command -v zxfer_reset_destination_existence_cache >/dev/null 2>&1 && exit 5
+		command -v zxfer_register_cleanup_pid >/dev/null 2>&1 || exit 3
+		command -v zxfer_kill_registered_cleanup_pids >/dev/null 2>&1 || exit 4
+		command -v zxfer_wait_for_teardown_grace >/dev/null 2>&1 || exit 5
+		[ -r "$ZXFER_CLEANUP_CHILD_WRAPPER" ] || exit 6
+		command -v zxfer_ensure_run_tmp_root >/dev/null 2>&1 && exit 7
+		command -v zxfer_ssh_shell_command_for_host >/dev/null 2>&1 && exit 8
+		command -v zxfer_ensure_remote_host_capabilities >/dev/null 2>&1 && exit 9
+		command -v zxfer_reset_destination_existence_cache >/dev/null 2>&1 && exit 10
 		exit 0
 	' zxfer-exec-direct-load "$ZXFER_ROOT"
 
-	assertEquals "Generic exec should load without transport, capability, or snapshot modules." \
+	assertEquals "Generic exec and cleanup-PID helpers should load without runtime, transport, capability, or snapshot modules." \
 		0 "$?"
 }
 
@@ -396,6 +402,599 @@ test_spawn_background_shell_overwrites_preexisting_logs_under_noclobber() {
 	assertEquals "No noclobber error reaches caller stderr." "" "$l_err"
 	assertEquals "out" "$(cat "$l_stdout_file")"
 	assertEquals "err" "$(cat "$l_stderr_file")"
+}
+
+zxfer_exec_wait_for_path() {
+	l_exec_wait_path=$1
+	l_exec_wait_tries=0
+
+	while [ "$l_exec_wait_tries" -lt 50 ]; do
+		[ -e "$l_exec_wait_path" ] && return 0
+		sleep 0.1 2>/dev/null || sleep 1
+		l_exec_wait_tries=$((l_exec_wait_tries + 1))
+	done
+
+	return 1
+}
+
+zxfer_exec_spawn_term_trap_helper() {
+	l_exec_ready_file=$1
+	l_exec_marker_file=$2
+
+	rm -f "$l_exec_ready_file" "$l_exec_marker_file" || return 1
+	sh -c '
+		l_ready_file=$1
+		l_marker_file=$2
+		trap '"'"'printf "%s\n" "term" >"$l_marker_file"; exit 143'"'"' TERM
+		: >"$l_ready_file" || exit 1
+		while :; do
+			sleep 1
+		done
+	' zxfer-exec-term-helper "$l_exec_ready_file" "$l_exec_marker_file" &
+	g_zxfer_exec_term_helper_pid=$!
+
+	zxfer_exec_wait_for_path "$l_exec_ready_file"
+}
+
+# Purpose: Start a live direct child and return only once it runs its own
+# program. Until a forked copy of this shell execs, it still holds shunit2's
+# traps: bash can swallow a TERM sent then, or run the EXIT trap in the copy,
+# whose oneTimeTearDown removes $TEST_TMPDIR under every later case.
+zxfer_exec_spawn_live_child() {
+	l_exec_live_ready="$TEST_TMPDIR/$1.live-child.ready"
+
+	rm -f "$l_exec_live_ready" || return 1
+	sh -c ': >"$1" && exec sleep 30' zxfer-exec-live-child \
+		"$l_exec_live_ready" &
+	g_zxfer_exec_live_child_pid=$!
+
+	zxfer_exec_wait_for_path "$l_exec_live_ready"
+}
+
+test_zxfer_register_cleanup_pid_tracks_direct_children_without_identity_captures() {
+	zxfer_exec_spawn_live_child tracked ||
+		fail "Unable to start the live child."
+	tracked_pid=$g_zxfer_exec_live_child_pid
+
+	zxfer_register_cleanup_pid "$tracked_pid" "unit cleanup helper"
+	register_status=$?
+	# A repeated registration must neither add nor rewrite the row.
+	zxfer_register_cleanup_pid "$tracked_pid" "repeated cleanup helper"
+	repeat_status=$?
+	zxfer_find_cleanup_pid_record "$tracked_pid"
+	find_status=$?
+
+	kill -s TERM "$tracked_pid" >/dev/null 2>&1 || true
+	wait "$tracked_pid" 2>/dev/null || true
+
+	assertEquals "Registering a live direct child should succeed." 0 "$register_status"
+	assertEquals "Registering a tracked child again should succeed." 0 "$repeat_status"
+	assertEquals "Registered helpers should be findable by PID." 0 "$find_status"
+	assertEquals "A tracked child should keep one row carrying its first PID, purpose, and signal scope." \
+		"$tracked_pid	unit cleanup helper	pid" "$g_zxfer_cleanup_pid_records"
+	assertEquals "Record lookups should publish the stored purpose." \
+		"unit cleanup helper" "$g_zxfer_cleanup_pid_record_purpose"
+}
+
+test_cleanup_registration_retains_a_live_group_or_its_starting_leader() {
+	output=$(
+		kill() {
+			[ "$*" = '-0 -23456' ] || [ "$*" = '-s 0 23457' ]
+		}
+		zxfer_register_cleanup_pid 23456 'departed leader' pgid
+		zxfer_register_cleanup_pid 23457 'starting leader' pgid
+		printf '%s\n' "$g_zxfer_cleanup_pid_records"
+	)
+
+	assertContains "A live group must remain tracked when its leader has already exited." \
+		"$output" '23456	departed leader	pgid'
+	assertContains "A new leader must remain tracked before it establishes its group." \
+		"$output" '23457	starting leader	pgid'
+}
+
+test_zxfer_register_cleanup_pid_rejects_invalid_self_and_dead_pids() {
+	zxfer_register_cleanup_pid "not-a-pid" "unit cleanup helper"
+	invalid_status=$?
+	zxfer_register_cleanup_pid "$$" "current shell"
+	self_status=$?
+	sh -c 'exit 0' &
+	dead_pid=$!
+	wait "$dead_pid" 2>/dev/null
+	zxfer_register_cleanup_pid "$dead_pid" "already exited helper"
+	dead_status=$?
+
+	assertEquals "Non-numeric PIDs should be ignored without error." 0 "$invalid_status"
+	assertEquals "The current shell PID should be ignored without error." 0 "$self_status"
+	assertEquals "Already-exited helpers should be ignored without error." 0 "$dead_status"
+	assertEquals "No registry rows should exist after rejected registrations." \
+		"" "$g_zxfer_cleanup_pid_records"
+}
+
+test_zxfer_register_cleanup_pid_rejects_a_purpose_that_would_split_a_row() {
+	capture_case() {
+		zxfer_exec_spawn_live_child tracked || exit 1
+		tracked_pid=$g_zxfer_exec_live_child_pid
+		zxfer_register_cleanup_pid "$tracked_pid" "unit${ZXFER_TAB}helper"
+		printf "tab_status=%s\n" "$?"
+		zxfer_register_cleanup_pid "$tracked_pid" "unit${ZXFER_LF}helper"
+		printf "newline_status=%s\n" "$?"
+		printf "records=<%s>\n" "$g_zxfer_cleanup_pid_records"
+		kill -s TERM "$tracked_pid" >/dev/null 2>&1 || true
+		wait "$tracked_pid" 2>/dev/null || true
+	}
+	zxfer_test_capture_subshell capture_case
+	output=$ZXFER_TEST_CAPTURE_OUTPUT
+
+	assertContains "Registration should fail closed on a purpose with a tab." \
+		"$output" "tab_status=1"
+	assertContains "Registration should fail closed on a purpose with a line break." \
+		"$output" "newline_status=1"
+	assertContains "Failed registrations should not leave registry rows behind." \
+		"$output" "records=<>"
+}
+
+test_zxfer_abort_cleanup_pid_signals_live_tracked_children_until_waited() {
+	ready_file="$TEST_TMPDIR/abort_cleanup.ready"
+	marker_file="$TEST_TMPDIR/abort_cleanup.marker"
+	zxfer_exec_spawn_term_trap_helper "$ready_file" "$marker_file" ||
+		fail "Unable to start TERM-aware cleanup helper."
+	tracked_pid=$g_zxfer_exec_term_helper_pid
+
+	zxfer_register_cleanup_pid "$tracked_pid" "unit cleanup helper"
+	zxfer_abort_cleanup_pid "$tracked_pid" TERM
+	abort_status=$?
+	records_after_signal=$g_zxfer_cleanup_pid_records
+	# An abort that never reached the helper would block wait forever. KILL
+	# it once its TERM trap has had time to run, so the assertions fail.
+	zxfer_exec_wait_for_path "$marker_file" ||
+		kill -s KILL "$tracked_pid" 2>/dev/null
+	wait "$tracked_pid" 2>/dev/null
+	reaped_status=$?
+	zxfer_unregister_cleanup_pid "$tracked_pid"
+
+	assertEquals "Aborting a live tracked helper should succeed." 0 "$abort_status"
+	assertEquals "Aborting should leave no failure message." \
+		"" "$g_zxfer_cleanup_pid_abort_failure_message"
+	assertNotEquals "Signalling should retain the registry row until wait." "" "$records_after_signal"
+	assertEquals "Wait/unregister should remove the registry row." "" "$g_zxfer_cleanup_pid_records"
+	assertEquals "The aborted helper should have handled the TERM signal." \
+		143 "$reaped_status"
+	assertEquals "The aborted helper should have recorded its TERM trap." \
+		"term" "$(tr -d '[:space:]' <"$marker_file")"
+}
+
+test_zxfer_abort_cleanup_pid_performs_single_registry_lookup() {
+	output=$(
+		g_zxfer_cleanup_pid_records="701	tracked group helper	pgid"
+		l_find_calls=0
+		zxfer_find_cleanup_pid_record() {
+			l_find_calls=$((l_find_calls + 1))
+			g_zxfer_cleanup_pid_record_pid=$1
+			g_zxfer_cleanup_pid_record_purpose="tracked group helper"
+			g_zxfer_cleanup_pid_record_scope=pgid
+			return 0
+		}
+		zxfer_signal_background_shell() {
+			printf 'signal=%s:%s:%s\n' "$1" "$2" "$3"
+			return 0
+		}
+		zxfer_abort_cleanup_pid 701 TERM
+		printf 'status=%s lookups=%s\n' "$?" "$l_find_calls"
+	)
+
+	assertEquals "Signalling a tracked PID must perform exactly one registry lookup." \
+		"signal=701:pgid:TERM
+status=0 lookups=1" "$output"
+}
+
+test_zxfer_abort_cleanup_pid_handles_untracked_and_already_exited_helpers() {
+	zxfer_abort_cleanup_pid 99999 TERM
+	untracked_status=$?
+
+	sh -c 'exit 0' &
+	dead_pid=$!
+	g_zxfer_cleanup_pid_records="$dead_pid	already exited helper"
+	wait "$dead_pid" 2>/dev/null
+	zxfer_abort_cleanup_pid "$dead_pid" TERM
+	dead_status=$?
+	dead_records_after_signal=$g_zxfer_cleanup_pid_records
+	zxfer_unregister_cleanup_pid "$dead_pid"
+
+	assertEquals "Aborting an untracked PID should be a no-op success." 0 "$untracked_status"
+	assertEquals "Aborting a tracked helper that already exited should succeed." 0 "$dead_status"
+	assertNotEquals "Already-exited helpers should remain owned until explicit unregister." \
+		"" "$dead_records_after_signal"
+	assertEquals "Explicit unregister should release an already-exited helper." \
+		"" "$g_zxfer_cleanup_pid_records"
+	assertEquals "Already-exited helpers should leave no failure message." \
+		"" "$g_zxfer_cleanup_pid_abort_failure_message"
+}
+
+test_zxfer_abort_cleanup_pid_fails_closed_when_signalling_a_live_helper_fails() {
+	capture_case() {
+		zxfer_exec_spawn_live_child tracked || exit 1
+		tracked_pid=$g_zxfer_exec_live_child_pid
+		zxfer_register_cleanup_pid "$tracked_pid" "unit cleanup helper"
+		kill() {
+			case "$2" in
+			0)
+				command kill -0 "$3" 2>/dev/null
+				return $?
+				;;
+			esac
+			return 1
+		}
+		zxfer_abort_cleanup_pid "$tracked_pid" TERM
+		printf "status=%s\n" "$?"
+		printf "message=%s\n" "$g_zxfer_cleanup_pid_abort_failure_message"
+		printf "records=<%s>\n" "$g_zxfer_cleanup_pid_records"
+		unset -f kill
+		kill -s TERM "$tracked_pid" >/dev/null 2>&1 || true
+		wait "$tracked_pid" 2>/dev/null || true
+	}
+	zxfer_test_capture_subshell capture_case
+	output=$ZXFER_TEST_CAPTURE_OUTPUT
+
+	assertContains "Aborting should fail closed when the signal cannot be delivered to a live helper." \
+		"$output" "status=1"
+	assertContains "Failed aborts should explain which helper could not be signalled." \
+		"$output" "message=Failed to signal cleanup helper [unit cleanup helper] (PID "
+	assertNotContains "Failed aborts should preserve the registry row for a later retry." \
+		"$output" "records=<>"
+}
+
+test_zxfer_abort_helpers_treat_exit_during_failed_signal_as_success_without_duplicate_tracking() {
+	capture_case() {
+		g_zxfer_cleanup_pid_records="701	already tracked helper"
+		kill() {
+			case "$2" in
+			0) return 0 ;;
+			*) return 1 ;;
+			esac
+		}
+		zxfer_abort_direct_child_pid 701 TERM "already tracked helper"
+		printf "tracked_status=%s\n" "$?"
+		printf "tracked_records=<%s>\n" "$g_zxfer_cleanup_pid_records"
+
+		g_zxfer_cleanup_pid_records=""
+		l_test_zero_calls=0
+		kill() {
+			case "$2" in
+			0)
+				l_test_zero_calls=$((l_test_zero_calls + 1))
+				[ "$l_test_zero_calls" -eq 1 ]
+				;;
+			*) return 1 ;;
+			esac
+		}
+		zxfer_abort_direct_child_pid 702 TERM "exiting direct helper"
+		printf "direct_race_status=%s\n" "$?"
+		printf "direct_race_records=<%s>\n" "$g_zxfer_cleanup_pid_records"
+
+		g_zxfer_cleanup_pid_records="703	exiting tracked helper"
+		l_test_zero_calls=0
+		zxfer_abort_cleanup_pid 703 TERM
+		printf "tracked_race_status=%s\n" "$?"
+		printf "tracked_race_records=<%s>\n" "$g_zxfer_cleanup_pid_records"
+	}
+	zxfer_test_capture_subshell capture_case
+
+	assertContains "A failed signal to an already tracked live direct child should remain an error." \
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "tracked_status=1"
+	assertContains "An already tracked direct child should not acquire a duplicate cleanup record." \
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "tracked_records=<701	already tracked helper>"
+	assertContains "A direct child that exits after a failed signal should be treated as gone." \
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "direct_race_status=0"
+	assertContains "An exited untracked direct child should not be added to cleanup tracking." \
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "direct_race_records=<>"
+	assertContains "A registered helper that exits after a failed signal should be treated as gone." \
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "tracked_race_status=0"
+	assertContains "Exit-race handling should retain ownership until the caller explicitly waits and unregisters." \
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "tracked_race_records=<703	exiting tracked helper>"
+}
+
+test_zxfer_cleanup_pid_abort_grace_wait_uses_bounded_default_for_invalid_internal_state() {
+	capture_case() {
+		g_zxfer_cleanup_pid_abort_grace_seconds=invalid
+		sleep() {
+			printf "sleep:%s\n" "$1"
+		}
+
+		zxfer_cleanup_pid_abort_grace_wait
+	}
+	zxfer_test_capture_subshell capture_case
+
+	assertEquals "Invalid internal grace state should fall back to the bounded two-second delay." \
+		"sleep:2" "$ZXFER_TEST_CAPTURE_OUTPUT"
+	assertEquals "The bounded grace helper should succeed after the fallback delay." \
+		0 "$ZXFER_TEST_CAPTURE_STATUS"
+}
+
+test_zxfer_wait_for_teardown_grace_rejects_non_numeric_and_leading_zero_knobs() {
+	marker="$TEST_TMPDIR/teardown_grace.injected"
+	rm -f "$marker"
+	output=$(
+		g_zxfer_poll_interval_seconds=1
+		sleep() { printf 'sleep=%s\n' "$1"; }
+		always_live() { return 0; }
+		zxfer_wait_for_teardown_grace "x[\$(: >'$marker')]" 1 always_live
+		zxfer_wait_for_teardown_grace "08" 2 always_live
+	)
+
+	assertFalse "Non-numeric grace values never reach shell arithmetic." "[ -e '$marker' ]"
+	assertEquals "Invalid and leading-zero grace values fall back to the caller default ticks." \
+		"sleep=1
+sleep=1
+sleep=1" "$output"
+}
+
+test_zxfer_abort_direct_child_pid_tracks_live_child_when_immediate_signal_fails() {
+	capture_case() {
+		zxfer_exec_spawn_live_child child || exit 1
+		child_pid=$g_zxfer_exec_live_child_pid
+		kill() {
+			case "$2" in
+			0) return 0 ;;
+			*) return 1 ;;
+			esac
+		}
+		zxfer_abort_direct_child_pid \
+			"$child_pid" TERM "unregistered direct helper"
+		printf "status=%s\n" "$?"
+		printf "tracked=%s\n" "${g_zxfer_cleanup_pid_records%%"$ZXFER_TAB"*}"
+		printf "records=%s\n" "$g_zxfer_cleanup_pid_records"
+		unset -f kill
+		kill -s TERM "$child_pid" >/dev/null 2>&1 || true
+		wait "$child_pid" 2>/dev/null || true
+	}
+	zxfer_test_capture_subshell capture_case
+	tracked_pid=$(printf '%s\n' "$ZXFER_TEST_CAPTURE_OUTPUT" | sed -n 's/^tracked=//p')
+
+	assertContains "A failed immediate direct-child signal should remain a cleanup failure." \
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "status=1"
+	assertNotNull "A live direct child whose immediate signal failed must remain registered for trap retry." \
+		"$tracked_pid"
+	assertContains "The retained cleanup row should preserve the direct-child purpose for diagnostics." \
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "unregistered direct helper"
+}
+
+test_zxfer_abort_direct_child_pid_rejects_invalid_self_and_dead_pids() {
+	zxfer_abort_direct_child_pid "" TERM "unit direct helper"
+	empty_status=$?
+	zxfer_abort_direct_child_pid "not-a-pid" TERM "unit direct helper"
+	invalid_status=$?
+	zxfer_abort_direct_child_pid "$$" TERM "unit direct helper"
+	self_status=$?
+	sh -c 'exit 0' &
+	dead_pid=$!
+	wait "$dead_pid" 2>/dev/null
+	zxfer_abort_direct_child_pid "$dead_pid" TERM "unit direct helper"
+	dead_status=$?
+
+	assertEquals "Empty PIDs should be a no-op success." 0 "$empty_status"
+	assertEquals "Non-numeric PIDs should be a no-op success." 0 "$invalid_status"
+	assertEquals "The current shell PID must be refused." 1 "$self_status"
+	assertEquals "Already-exited children should be a no-op success." 0 "$dead_status"
+}
+
+test_zxfer_abort_direct_child_pid_still_signals_with_a_purpose_that_would_split_a_row() {
+	capture_case() {
+		zxfer_exec_spawn_live_child child || exit 1
+		child_pid=$g_zxfer_exec_live_child_pid
+		zxfer_abort_direct_child_pid "$child_pid" TERM "unit${ZXFER_LF}direct helper"
+		printf "status=%s\n" "$?"
+		printf "records=<%s>\n" "$g_zxfer_cleanup_pid_records"
+		wait "$child_pid" 2>/dev/null
+		[ "$?" -gt 128 ] && printf "%s\n" "child=signalled"
+	}
+	zxfer_test_capture_subshell capture_case
+
+	assertContains "A multi-line purpose must not stop the abort from signalling." \
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "status=0"
+	assertContains "The child should have died from the signal." \
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "child=signalled"
+	assertContains "A signalled child leaves no cleanup row." \
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "records=<>"
+}
+
+test_zxfer_kill_registered_cleanup_pids_reaps_successes_and_preserves_failures() {
+	capture_case() {
+		set +e
+		g_zxfer_cleanup_pid_abort_grace_seconds=0
+		g_zxfer_cleanup_pid_records="401	first helper
+402	second helper"
+		zxfer_signal_background_shell() {
+			[ "$3" != KILL ] || [ "$1" != 401 ] || return 17
+		}
+		kill() {
+			[ "$3" = 401 ]
+		}
+		wait() {
+			printf 'wait=%s\n' "$1"
+		}
+
+		zxfer_kill_registered_cleanup_pids
+		printf "status=%s\n" "$?"
+		printf "message=%s\n" "$g_zxfer_cleanup_pid_abort_failure_message"
+		printf "remaining=<%s>\n" "$g_zxfer_cleanup_pid_records"
+	}
+	zxfer_test_capture_subshell capture_case
+	output=$ZXFER_TEST_CAPTURE_OUTPUT
+
+	assertContains "Cleanup-helper shutdown should preserve the first abort failure status." \
+		"$output" "status=17"
+	assertContains "Cleanup-helper shutdown should preserve the first abort failure message." \
+		"$output" "message=Failed to signal cleanup helper [first helper] (PID 401)."
+	assertContains "Cleanup-helper shutdown should reap successful helpers." \
+		"$output" "wait=402"
+	assertNotContains "Cleanup-helper shutdown must not wait on an unkillable survivor." \
+		"$output" "wait=401"
+	assertContains "Cleanup-helper shutdown should retain only a live failed helper." \
+		"$output" "remaining=<401	first helper>"
+}
+
+test_zxfer_kill_registered_cleanup_pids_exits_grace_poll_early_on_term() {
+	output=$(
+		g_zxfer_cleanup_pid_records="401	fast helper	pid"
+		g_zxfer_cleanup_pid_abort_grace_seconds=2
+		g_zxfer_poll_interval_seconds=1
+		l_signals=""
+		l_reaped=0
+		l_slept=0
+		zxfer_signal_background_shell() {
+			l_signals="${l_signals}${l_signals:+ }$1:$3"
+			return 0
+		}
+		command() {
+			if [ "${1:-}" = jobs ]; then
+				l_reaped=$((l_reaped + 1))
+				return 0
+			fi
+			return 1
+		}
+		kill() {
+			# Dead-on-TERM zombie reports live until `jobs` refreshes it.
+			[ "$l_reaped" -eq 0 ]
+		}
+		sleep() {
+			l_slept=$((l_slept + 1))
+		}
+		wait() { :; }
+		zxfer_kill_registered_cleanup_pids
+		printf 'status=%s signals=<%s> reaped=%s slept=%s remaining=<%s>\n' \
+			"$?" "$l_signals" "$l_reaped" "$l_slept" "$g_zxfer_cleanup_pid_records"
+	)
+
+	assertEquals "Cleanup-PID grace polling should refresh jobs and exit without sleeping when TERM stops the helper." \
+		"status=0 signals=<401:TERM> reaped=1 slept=0 remaining=<>" "$output"
+}
+
+test_zxfer_kill_registered_cleanup_pids_escalates_term_resistant_children() {
+	ready_file="$TEST_TMPDIR/cleanup_term_resistant.ready"
+	sh -c '
+		trap "" TERM
+		: >"$1"
+		while :; do sleep 1; done
+	' zxfer-exec-term-resistant "$ready_file" &
+	child_pid=$!
+	zxfer_exec_wait_for_path "$ready_file" ||
+		fail "TERM-resistant cleanup helper did not start."
+	zxfer_register_cleanup_pid "$child_pid" "TERM-resistant cleanup helper"
+	g_zxfer_cleanup_pid_abort_grace_seconds=0
+
+	zxfer_kill_registered_cleanup_pids
+	cleanup_status=$?
+
+	assertEquals "Aggregate cleanup should KILL and reap a helper that ignores TERM." \
+		0 "$cleanup_status"
+	assertFalse "Aggregate cleanup must not leave the TERM-resistant child alive." \
+		"kill -s 0 '$child_pid' 2>/dev/null"
+	assertEquals "Aggregate cleanup should unregister the reaped child." \
+		"" "$g_zxfer_cleanup_pid_records"
+	# Keep a failed assertion from leaving this fixture alive.
+	kill -s KILL "$child_pid" 2>/dev/null || :
+}
+
+test_cleanup_kills_group_descendants_after_the_leader_exits_on_term() {
+	zxfer_reset_background_shell_spawn_mode
+	zxfer_init_background_shell_spawn_mode
+	if [ "$g_zxfer_background_shell_spawn_mode" = wrapper ]; then
+		startSkipping
+		return
+	fi
+	pid_file="$TEST_TMPDIR/group-resistant-child.pid"
+	rm -f "$pid_file"
+	zxfer_spawn_background_shell 'sh -c '\''trap "" TERM; echo $$ >"$1"; exec sleep 30'\'' zxfer-test "$1" & wait' "" "" "$pid_file"
+	group_pid=$g_last_background_pid
+	zxfer_register_cleanup_pid "$group_pid" "group cleanup fixture" "$g_zxfer_background_shell_scope"
+	zxfer_exec_wait_for_path "$pid_file" || fail "Group descendant did not start."
+	child_pid=$(cat "$pid_file")
+	g_zxfer_cleanup_pid_abort_grace_seconds=1
+	zxfer_kill_registered_cleanup_pids
+	cleanup_status=$?
+	attempts=0
+	while kill -s 0 "$child_pid" 2>/dev/null && [ "$attempts" -lt 50 ]; do
+		sleep 0.1
+		attempts=$((attempts + 1))
+	done
+	assertEquals "Group cleanup succeeds after the leader exits." 0 "$cleanup_status"
+	assertFalse "The TERM-resistant descendant is killed after its leader exits." "kill -s 0 '$child_pid' 2>/dev/null"
+	# Keep a failed assertion from leaving this fixture alive.
+	zxfer_signal_background_shell "$group_pid" pgid KILL || :
+	assertEquals "Successful group cleanup clears its registry." "" "$g_zxfer_cleanup_pid_records"
+}
+
+test_zxfer_cleanup_pid_helpers_ignore_invalid_inputs_in_current_shell() {
+	zxfer_exec_spawn_live_child tracked ||
+		fail "Unable to start the live child."
+	tracked_pid=$g_zxfer_exec_live_child_pid
+	zxfer_register_cleanup_pid "$tracked_pid" "tracked cleanup helper"
+
+	zxfer_register_cleanup_pid ""
+	zxfer_register_cleanup_pid "abc"
+	assertEquals "Cleanup PID registration should ignore empty and non-numeric inputs." \
+		"$tracked_pid	tracked cleanup helper	pid" "$g_zxfer_cleanup_pid_records"
+
+	zxfer_unregister_cleanup_pid ""
+	zxfer_unregister_cleanup_pid "abc"
+	zxfer_unregister_cleanup_pid "$tracked_pid"
+	assertEquals "Cleanup PID unregistration should ignore invalid inputs and drop only the requested row." \
+		"" "$g_zxfer_cleanup_pid_records"
+
+	output=$(
+		(
+			l_stub_pid=7001
+			l_stub_alive=1
+			g_zxfer_cleanup_pid_abort_grace_seconds=0
+			g_zxfer_cleanup_pid_records="abc	forged helper
+$l_stub_pid	tracked cleanup helper
+$$	self helper"
+			g_test_cleanup_abort_calls=""
+			kill() {
+				[ "$3" = "$l_stub_pid" ] && [ "$l_stub_alive" -eq 1 ]
+			}
+			zxfer_signal_background_shell() {
+				g_test_cleanup_abort_calls="${g_test_cleanup_abort_calls}${g_test_cleanup_abort_calls:+ }$1:$3"
+				l_stub_alive=0
+				return 0
+			}
+			wait() { :; }
+			zxfer_kill_registered_cleanup_pids
+			printf 'abort_calls=<%s>\n' "$g_test_cleanup_abort_calls"
+			printf 'remaining=<%s>\n' "$g_zxfer_cleanup_pid_records"
+		)
+	)
+
+	kill -s TERM "$tracked_pid" >/dev/null 2>&1 || true
+	wait "$tracked_pid" 2>/dev/null || true
+	assertContains "Cleanup termination should still delegate teardown for the validated helper when invalid entries are present in the PID list." \
+		"$output" "abort_calls=<7001:TERM>"
+	assertNotContains "Cleanup termination should ignore rows with a non-numeric PID." \
+		"$output" "abc:"
+	assertContains "Cleanup termination should remove the processed helper without treating malformed or self rows as signal targets." \
+		"$output" "remaining=<abc	forged helper
+$$	self helper>"
+
+	invalid_only_output=$(
+		(
+			g_zxfer_cleanup_pid_records="abc	forged helper
+*	glob helper
+$$	self helper"
+			g_zxfer_cleanup_pid_abort_failure_message="stale failure"
+			l_grace_called=0
+			zxfer_wait_for_teardown_grace() {
+				l_grace_called=1
+			}
+			zxfer_signal_background_shell() {
+				printf 'unexpected_abort=%s\n' "$1"
+			}
+			zxfer_kill_registered_cleanup_pids
+			printf 'status=%s grace=%s msg=<%s>\n' "$?" "$l_grace_called" \
+				"$g_zxfer_cleanup_pid_abort_failure_message"
+		)
+	)
+	assertEquals "Cleanup termination with only invalid or self rows should skip grace wait, avoid glob expansion, and clear stale failure state." \
+		"status=0 grace=0 msg=<>" "$invalid_only_output"
 }
 
 # shellcheck source=tests/shunit2/shunit2

@@ -33,26 +33,221 @@
 # shellcheck shell=sh disable=SC2034,SC2154
 
 ################################################################################
-# SESSION COMPOSITION
+# CLI PARSING AND SESSION COMPOSITION
 ################################################################################
 
 # Module contract:
-# owns globals: g_zxfer_version, g_zxfer_local_os, g_backup_file_extension and
-#   the exit status zxfer_trap_exit builds, g_zxfer_trap_exit_status.
-# reads globals: parsed option state and replication context after
-#   initialization; zxfer_trap_exit also reads g_zxfer_run_umask,
-#   g_zxfer_lc_all_c_active, and the quoting line constants.
-# writes dependency-owned globals: g_cmd_cat (-e), g_cmd_awk (gawk on SunOS)
-#   and endpoint codec defaults. Publishes g_origin_cmd_zfs, g_target_cmd_zfs,
-#   g_destination_operating_system and the endpoint-safe codecs directly.
+# owns globals: g_option_* parse results, g_destination, the local
+#   g_cmd_compress_safe/g_cmd_decompress_safe commands prepared after parsing,
+#   g_zxfer_version, g_zxfer_local_os, g_backup_file_extension, and the exit
+#   status zxfer_trap_exit builds (g_zxfer_trap_exit_status).
+# reads globals: OPTARG, ZXFER_MAX_YIELD_ITERATIONS, parsed option state and
+#   replication context after initialization; zxfer_trap_exit also reads
+#   g_zxfer_run_umask, g_zxfer_lc_all_c_active, and the quoting line constants.
+# writes dependency-owned globals: g_cmd_compress (-Z), g_cmd_cat (-e),
+#   g_cmd_awk (gawk on SunOS), and endpoint codec defaults. The -o check
+#   publishes the property transfer module's g_zxfer_override_properties_result
+#   and prepared policy; initialization publishes g_origin_cmd_zfs,
+#   g_target_cmd_zfs, g_destination_operating_system and endpoint-safe codecs.
 # mutates caches: invokes each owner module's reset, startup, and cleanup APIs.
-# returns via stdout: none.
+# returns via stdout: none; -h prints usage and exits.
 #
 # Startup is zxfer_reset_session_state (assignments only), then the traps, then
 # zxfer_init_session_environment (secure PATH, helpers, temp root). This module
 # remains last in the canonical manifest. Its exit path coordinates the
-# migration-service owner so stopped illumos/Solaris services are restarted
-# during shutdown.
+# replication module's migration-service recovery so stopped illumos/Solaris
+# services are restarted during shutdown.
+
+################################################################################
+# CLI OPTION PARSING / VALIDATION
+################################################################################
+
+# Purpose: Reset every parsed CLI option to its established startup default.
+# Usage: Called by the session composition root before parsing a new invocation.
+# Side effects: Reinitializes the complete g_option_* state owned by this module.
+zxfer_init_cli_option_defaults() {
+	g_destination=""
+	g_option_b_beep_always=0
+	g_option_B_beep_on_success=0
+	g_option_c_services=""
+	g_option_d_delete_destination_snapshots=0
+	g_option_D_display_progress_bar=""
+	g_option_e_restore_property_mode=0
+	g_option_F_force_rollback=""
+	g_option_g_grandfather_protection=""
+	g_option_I_ignore_properties=""
+	# Default 1 avoids parallel source listing and background send jobs.
+	g_option_j_jobs=1
+	g_option_k_backup_property_mode=0
+	g_option_o_override_property=""
+	g_option_O_origin_host=""
+	g_option_P_transfer_property=0
+	g_option_R_recursive=""
+	g_option_m_migrate=0
+	g_option_n_dryrun=0
+	g_option_N_nonrecursive=""
+	g_option_s_make_snapshot=0
+	g_option_T_target_host=""
+	g_option_U_skip_unsupported_properties=0
+	g_option_v_verbose=0
+	g_option_V_very_verbose=0
+	g_option_x_exclude_datasets=""
+	g_option_Y_yield_iterations=1
+	g_option_w_raw_send=0
+	g_option_z_compress=0
+}
+
+# Purpose: Validate -z/-Z and resolve the local compression and decompression
+# commands into g_cmd_compress_safe and g_cmd_decompress_safe.
+# Usage: Called once after option parsing. Without -z (which -Z implies) both
+# stay empty, since every consumer is gated on -z.
+zxfer_refresh_compression_commands() {
+	g_cmd_compress_safe=""
+	g_cmd_decompress_safe=""
+	[ "$g_option_z_compress" -eq 1 ] || return 0
+
+	zxfer_check_literal_token_string "$g_cmd_compress" "Compression command (-Z)" ||
+		zxfer_throw_usage_error "$g_zxfer_literal_token_error_result" 2
+	[ -n "$g_zxfer_split_tokens_result" ] ||
+		zxfer_throw_usage_error "Compression command (-Z) cannot be empty." 2
+	zxfer_check_literal_token_string "$g_cmd_decompress" "Decompression command" ||
+		zxfer_throw_error "$g_zxfer_literal_token_error_result"
+	[ -n "$g_zxfer_split_tokens_result" ] ||
+		zxfer_throw_error "Compression requested but decompression command missing."
+	zxfer_resolve_cli_command_safe "" "$g_cmd_compress" "compression command" ||
+		zxfer_throw_dependency_error "$g_zxfer_resolved_cli_command_result"
+	g_cmd_compress_safe=$g_zxfer_resolved_cli_command_result
+	zxfer_resolve_cli_command_safe "" "$g_cmd_decompress" "decompression command" ||
+		zxfer_throw_dependency_error "$g_zxfer_resolved_cli_command_result"
+	g_cmd_decompress_safe=$g_zxfer_resolved_cli_command_result
+}
+
+# Purpose: Parse the command-line switches into the g_option_* state.
+# Usage: zxfer_read_command_line_switches "$@"; resets OPTIND to 1 and leaves
+# the caller to shift by OPTIND.
+# An unknown option is a usage error, and -h prints usage and exits 0.
+# The launcher's -h prescan (zxfer_prescan_help_flag) parses with this option
+# string too, so it handles -h before this runs; keep the two equal
+# (tests/test_zxfer_launcher.sh checks).
+zxfer_read_command_line_switches() {
+	OPTIND=1
+	while getopts bBc:dD:eFg:hI:j:kmnN:o:O:PR:sT:UvVwx:YzZ: l_cli_option; do
+		case $l_cli_option in
+		b) g_option_b_beep_always=1 ;;
+		B) g_option_B_beep_on_success=1 ;;
+		c) g_option_c_services=$OPTARG ;;
+		d) g_option_d_delete_destination_snapshots=1 ;;
+		D) g_option_D_display_progress_bar=$OPTARG ;;
+		e)
+			g_option_e_restore_property_mode=1
+			# Restore mode still flows through the property-transfer path.
+			g_option_P_transfer_property=1
+			;;
+		F) g_option_F_force_rollback="-F" ;;
+		g) g_option_g_grandfather_protection=$OPTARG ;;
+		h)
+			zxfer_usage
+			exit 0
+			;;
+		I) g_option_I_ignore_properties=$OPTARG ;;
+		j) g_option_j_jobs=$OPTARG ;;
+		k)
+			g_option_k_backup_property_mode=1
+			# Backup mode still needs live source properties so they can be saved.
+			g_option_P_transfer_property=1
+			;;
+		m)
+			g_option_m_migrate=1
+			g_option_s_make_snapshot=1
+			g_option_P_transfer_property=1
+			;;
+		n) g_option_n_dryrun=1 ;;
+		N) g_option_N_nonrecursive=$OPTARG ;;
+		o) g_option_o_override_property=$OPTARG ;;
+		O) g_option_O_origin_host=$OPTARG ;;
+		P) g_option_P_transfer_property=1 ;;
+		R) g_option_R_recursive=$OPTARG ;;
+		s) g_option_s_make_snapshot=1 ;;
+		T) g_option_T_target_host=$OPTARG ;;
+		U) g_option_U_skip_unsupported_properties=1 ;;
+		v) g_option_v_verbose=1 ;;
+		V)
+			g_option_v_verbose=1
+			g_option_V_very_verbose=1
+			;;
+		w) g_option_w_raw_send=1 ;;
+		x) g_option_x_exclude_datasets=$OPTARG ;;
+		Y) g_option_Y_yield_iterations=$ZXFER_MAX_YIELD_ITERATIONS ;;
+		z) g_option_z_compress=1 ;;
+		Z)
+			g_option_z_compress=1
+			g_cmd_compress=$OPTARG
+			;;
+		*) zxfer_throw_usage_error "Invalid option provided." 2 ;;
+		esac
+	done
+
+	zxfer_refresh_remote_zfs_commands
+	zxfer_refresh_compression_commands
+	# The eager run temp root decided TMPDIR safety before -V was parsed;
+	# replay a held unsafe-TMPDIR fallback advisory now that -V is known.
+	zxfer_emit_pending_tmpdir_fallback_note
+}
+
+# Purpose: Reject malformed or incompatible CLI combinations before zxfer opens
+# transports or touches datasets.
+# Usage: zxfer_consistency_check, right after option parsing; every problem is
+# a usage error.
+zxfer_consistency_check() {
+	# Validate -j early so arithmetic comparisons do not trip /bin/sh errors.
+	zxfer_is_uint "${g_option_j_jobs:-}" ||
+		zxfer_throw_usage_error "The -j option requires a positive integer job count, but received \"${g_option_j_jobs:-}\"."
+	if [ "$g_option_j_jobs" -le 0 ]; then
+		zxfer_throw_usage_error "The -j option requires a job count of at least 1."
+	fi
+
+	# disallow backup and restore of properties at same time
+	if [ "$g_option_k_backup_property_mode" -eq 1 ] &&
+		[ "$g_option_e_restore_property_mode" -eq 1 ]; then
+		zxfer_throw_usage_error "You cannot bac(k)up and r(e)store properties at the same time."
+	fi
+
+	# disallow both beep modes, enforce using one or the other.
+	if [ "$g_option_b_beep_always" -eq 1 ] &&
+		[ "$g_option_B_beep_on_success" -eq 1 ]; then
+		zxfer_throw_usage_error "You cannot use both beep modes at the same time."
+	fi
+
+	if [ "$g_option_z_compress" -eq 1 ] &&
+		[ "$g_option_O_origin_host" = "" ] &&
+		[ "$g_option_T_target_host" = "" ]; then
+		zxfer_throw_usage_error "-z option can only be used with -O or -T option"
+	fi
+
+	if [ "$g_option_g_grandfather_protection" != "" ]; then
+		if ! zxfer_is_uint "$g_option_g_grandfather_protection"; then
+			zxfer_throw_usage_error "grandfather protection requires a positive integer; received \"$g_option_g_grandfather_protection\"."
+		elif [ "$g_option_g_grandfather_protection" -le 0 ]; then
+			zxfer_throw_usage_error "grandfather protection requires days greater than 0; received \"$g_option_g_grandfather_protection\"."
+		fi
+	fi
+
+	# disallow migration related options and remote transfers at same time
+	if [ "$g_option_T_target_host" != "" ] || [ "$g_option_O_origin_host" != "" ]; then
+		if [ "$g_option_m_migrate" -eq 1 ] || [ "$g_option_c_services" != "" ]; then
+			zxfer_throw_usage_error "You cannot migrate to or from a remote host."
+		fi
+	fi
+
+	# A malformed -o item or a property named twice stops the run before any
+	# zfs command; the property transfer module owns the -o syntax.
+	zxfer_read_override_properties "$g_option_o_override_property"
+	g_zxfer_property_override_policy=$g_zxfer_override_properties_result
+}
+
+################################################################################
+# SESSION COMPOSITION
+################################################################################
 
 # Purpose: Reset every owner module's session state, dropping inherited
 # handles without acting on them.

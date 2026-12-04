@@ -32,33 +32,36 @@
 # shellcheck shell=sh disable=SC2034,SC2154
 
 ################################################################################
-# REPLICATION ORCHESTRATION
+# REPLICATION ORCHESTRATION / MIGRATION SERVICES
 ################################################################################
 
 # Module contract:
 # owns globals: the pass roots g_initial_source and
 #   g_initial_source_had_trailing_slash, the current dataset g_actual_dest,
 #   g_dest_seed_requires_property_reconcile, the post-seed accumulator
-#   g_zxfer_post_seed_property_sources, g_zxfer_replication_iteration_list_result,
+#   g_zxfer_post_seed_property_sources,
+#   g_zxfer_replication_iteration_list_result,
+#   g_zxfer_replication_preflight_list_result,
 #   the run's -s/-m snapshot name g_zxfer_new_snapshot_name (stamped once by
 #   zxfer_stamp_new_snapshot_name), g_zxfer_new_snapshot_taken (set once
 #   zxfer_newsnap has taken that snapshot, so later -Y passes skip the -s
-#   snapshot and the -m preparation), and the per-pass mutation marker
-#   g_is_performed_send_destroy, which the -Y loop reads. The marker has two
-#   writers on purpose: this module sets it after a dataset's -d destroy, and
-#   the send/receive operation in zxfer_send_receive.sh after each send, the one
-#   place that knows a send happened.
+#   snapshot and the -m preparation), the per-pass mutation marker
+#   g_is_performed_send_destroy (read by the -Y loop; this module sets it after
+#   a dataset's -d destroy and zxfer_send_receive.sh sets it after each send),
+#   and the Solaris/illumos SMF migration-service state
+#   (g_zxfer_services_to_restart, g_services_relaunch_in_progress, and
+#   g_zxfer_migration_service_restore_failure_message).
 # reads globals: g_option_*, g_destination, discovery's recursive dataset
-#   lists, and the snapshot plan: g_last_common_snap,
-#   g_src_snapshot_transfer_first/final, g_dest_has_snapshots, the delete markers and
-#   the -g pre-pass's checked plan path and destroy target. The plan changes only
-#   through zxfer_snapshot_plan.sh; a seed receive publishes its snapshot as
-#   the new anchor with zxfer_publish_snapshot_transfer_plan.
+#   lists, g_zxfer_failure_message at exit, and the snapshot plan:
+#   g_last_common_snap, g_src_snapshot_transfer_first/final,
+#   g_dest_has_snapshots, the delete markers and the -g pre-pass's checked plan
+#   path and destroy target. The plan changes only through
+#   zxfer_snapshot_plan.sh; a seed receive publishes its snapshot as the new
+#   anchor with zxfer_publish_snapshot_transfer_plan.
 # mutates caches: destination existence, discovery's recursive preview lists on
-#   dry runs, and the post-seed property iteration cache. Prepares the full
-#   queue and plans once per pass, then snapshot-only -g preflight. Owns -m
-#   mount checks, unmounts, snapshot and rediscovery; delegates service
-#   stop/recovery to migration services.
+#   dry runs, the post-seed property iteration cache, and pending SMF
+#   service-restart state. Prepares the full queue, its snapshot-only -g
+#   projection, and pass plans once per pass.
 # returns via stdout: none.
 
 # Purpose: Reset the replication state for a new session.
@@ -71,6 +74,7 @@ zxfer_reset_replication_runtime_state() {
 	g_dest_seed_requires_property_reconcile=0
 	g_zxfer_post_seed_property_sources=""
 	g_zxfer_replication_iteration_list_result=""
+	g_zxfer_replication_preflight_list_result=""
 	g_zxfer_new_snapshot_name=""
 	g_zxfer_new_snapshot_taken=0
 }
@@ -255,45 +259,65 @@ zxfer_unsupported_property_scan_is_required() {
 			[ -n "${g_recursive_source_list:-}" ]; }
 }
 
-# Parent-first ordering is shared by the full queue and its snapshot-only -g
-# projection. The latter retains the original delta-list order within a depth,
-# but uses the positions of the already prepared full queue.
+# Build the parent-first full queue and, under want_preflight=1, also project
+# the snapshot-work subset (rows after the tab-prefixed separator) in its own
+# parent-first order carrying each dataset's full-queue position.
 # shellcheck disable=SC2016 # awk reads literal fields.
 ZXFER_REPLICATION_ITERATION_AWK='
-preflight && !datasets {
-	if ($0 == "") { datasets = 1; next }
-	tab = index($0, "\t")
-	position[substr($0, tab + 1)] = substr($0, 1, tab - 1)
+$0 == "\t__ZXFER_SNAPSHOT_WORK__" {
+	in_snap = 1
 	next
 }
-NF && !seen[$0]++ {
+NF {
 	depth = gsub("/", "/")
-	rows[depth, ++count[depth]] = $0
-	if (depth > max_depth) max_depth = depth
+	if (!seen[$0]++) {
+		rows[depth, ++count[depth]] = $0
+		if (depth > max_depth) max_depth = depth
+	}
+	if (want_preflight && in_snap && !snap_seen[$0]++) {
+		snap_rows[depth, ++snap_count[depth]] = $0
+		if (depth > snap_max_depth) snap_max_depth = depth
+	}
 }
 END {
 	for (depth = 0; depth <= max_depth; depth++)
 		for (row = 1; row <= count[depth]; row++) {
 			source = rows[depth, row]
-			if (preflight && !(source in position)) exit 1
-			print (preflight ? position[source] : ++number) "\t" source
+			position[source] = ++number
+			print (want_preflight ? "q\t" : "") number "\t" source
 		}
+	if (want_preflight)
+		for (depth = 0; depth <= snap_max_depth; depth++)
+			for (row = 1; row <= snap_count[depth]; row++) {
+				source = snap_rows[depth, row]
+				print "p\t" position[source] "\t" source
+			}
 }'
 
 # Purpose: Combine snapshot work and recursive property work into one
-# parent-first queue, keeping independent siblings ready for -j.
+# parent-first queue, keeping independent siblings ready for -j, and project
+# the -g snapshot-work preflight queue in the same pass.
 # Usage: zxfer_build_replication_iteration_list PROPERTY_PASS_REQUIRED SNAPSHOT_SOURCES;
-# publishes $g_zxfer_replication_iteration_list_result, one
-# "POSITION<TAB>SOURCE" row per dataset, only after its snapshot plans and
-# source slices are prepared by position (or cleared for a single-dataset
-# queue without -g, which plans directly).
+# publishes $g_zxfer_replication_iteration_list_result and
+# $g_zxfer_replication_preflight_list_result ("POSITION<TAB>SOURCE" rows), only
+# after pass snapshot plans are prepared by position.
 zxfer_build_replication_iteration_list() {
-	l_iteration_sources=$2
+	l_iteration_has_props=0
+	l_iteration_snapshot_sources=$2
+	l_iteration_sources=$l_iteration_snapshot_sources
 	if [ "$g_option_R_recursive" != "" ] && [ "$1" -eq 1 ]; then
+		l_iteration_has_props=1
 		l_iteration_sources="${g_recursive_source_dataset_list:-}
-$l_iteration_sources"
+$l_iteration_snapshot_sources"
 	fi
 	g_zxfer_replication_iteration_list_result=""
+	g_zxfer_replication_preflight_list_result=""
+	l_iteration_want_preflight=0
+	if [ -n "${g_option_g_grandfather_protection:-}" ]; then
+		case $l_iteration_snapshot_sources in
+		*[!" $ZXFER_TAB$ZXFER_LF"]*) l_iteration_want_preflight=1 ;;
+		esac
+	fi
 	# Fast path for empty or single-dataset queues: strip blank/whitespace-only
 	# lines (matching awk NF) and dedupe identical copies of one dataset without
 	# forking awk; fall back to awk as soon as a second distinct dataset appears.
@@ -314,33 +338,50 @@ $l_iteration_sources"
 			break
 		fi
 	done
+	l_iteration_result=""
+	l_iteration_preflight=""
 	if [ "$l_iteration_multi" -eq 1 ]; then
-		# One pass deduplicates into depth buckets, followed by grouped planning.
-		l_iteration_result=$(
-			"${g_cmd_awk:-awk}" "$ZXFER_REPLICATION_ITERATION_AWK" <<EOF
+		if [ "$l_iteration_want_preflight" -eq 1 ] && [ "$l_iteration_has_props" -eq 1 ]; then
+			# One pass emits both the full parent-first queue and the
+			# snapshot-work preflight subset carrying full-queue positions.
+			l_iteration_combined=$(
+				"${g_cmd_awk:-awk}" -v want_preflight=1 "$ZXFER_REPLICATION_ITERATION_AWK" <<EOF
+${g_recursive_source_dataset_list:-}
+${ZXFER_TAB}__ZXFER_SNAPSHOT_WORK__
+$l_iteration_snapshot_sources
+EOF
+			) || return "$?"
+			while IFS= read -r l_iteration_row; do
+				case $l_iteration_row in
+				"q$ZXFER_TAB"*)
+					l_iteration_entry=${l_iteration_row#"q$ZXFER_TAB"}
+					l_iteration_result=${l_iteration_result:+$l_iteration_result$ZXFER_LF}$l_iteration_entry
+					;;
+				"p$ZXFER_TAB"*)
+					l_iteration_entry=${l_iteration_row#"p$ZXFER_TAB"}
+					l_iteration_preflight=${l_iteration_preflight:+$l_iteration_preflight$ZXFER_LF}$l_iteration_entry
+					;;
+				esac
+			done <<EOF
+$l_iteration_combined
+EOF
+		else
+			l_iteration_result=$(
+				"${g_cmd_awk:-awk}" "$ZXFER_REPLICATION_ITERATION_AWK" <<EOF
 $l_iteration_sources
 EOF
-		) || return "$?"
+			) || return "$?"
+			[ "$l_iteration_want_preflight" -eq 0 ] ||
+				l_iteration_preflight=$l_iteration_result
+		fi
 	elif [ -n "$l_iteration_single" ]; then
 		l_iteration_result="1$ZXFER_TAB$l_iteration_single"
-	else
-		l_iteration_result=""
+		[ "$l_iteration_want_preflight" -eq 0 ] ||
+			l_iteration_preflight=$l_iteration_result
 	fi
-	case $l_iteration_result in
-	*"$ZXFER_LF"*)
-		zxfer_prepare_snapshot_plans "$l_iteration_result" || return "$?"
-		;;
-	*)
-		if [ -n "${g_option_g_grandfather_protection:-}" ]; then
-			zxfer_prepare_snapshot_plans "$l_iteration_result" || return "$?"
-		else
-			# Single-dataset queues without -g inspect the dataset once,
-			# so direct planning avoids the 3-process grouped split pass.
-			zxfer_forget_snapshot_slices
-		fi
-		;;
-	esac
+	zxfer_prepare_snapshot_plans "$l_iteration_result" || return "$?"
 	g_zxfer_replication_iteration_list_result=$l_iteration_result
+	g_zxfer_replication_preflight_list_result=$l_iteration_preflight
 }
 
 # Purpose: Replicate one dataset: plan and -d delete, reconcile properties,
@@ -472,8 +513,9 @@ ${g_recursive_destination_extra_dataset_list:-}"
 			zxfer_throw_error "Failed to prepare replication dataset iteration list." "$?"
 	else
 		g_zxfer_replication_iteration_list_result=""
+		g_zxfer_replication_preflight_list_result=""
 	fi
-	zxfer_perform_grandfather_protection_checks "$l_copy_snapshot_sources"
+	zxfer_perform_grandfather_protection_checks "$g_zxfer_replication_preflight_list_result"
 	[ "$g_option_g_grandfather_protection" = "" ] || zxfer_echoV "Begin zxfer_copy_filesystems()"
 	if [ -z "$g_zxfer_replication_iteration_list_result" ]; then
 		zxfer_wait_for_zfs_send_jobs "final sync"
@@ -537,28 +579,14 @@ a single filesystem and its children recursively, but not both -N and -R at the 
 	g_initial_source=$g_zxfer_stripped_path_result
 
 	# Dataset names hold no control bytes and are relative to a pool, never
-	# filesystem paths. Check byte-wise in LC_ALL=C under fast-path shells,
-	# or via zxfer_escape_report_value_into_result on posh (no [:cntrl:]).
+	# filesystem paths. Check byte-wise under LC_ALL=C.
 	for l_root_operand in "$g_initial_source" "$g_destination"; do
 		l_root_has_ctrl=0
+		zxfer_lc_all_c_begin
 		case $l_root_operand in
-		*"$ZXFER_TAB"* | *"$ZXFER_CR"* | *"$ZXFER_LF"*) l_root_has_ctrl=1 ;;
-		*)
-			if [ "${g_zxfer_report_fast_path:-0}" = 1 ]; then
-				zxfer_lc_all_c_begin
-				case $l_root_operand in
-				*[[:cntrl:]]*) l_root_has_ctrl=1 ;;
-				esac
-				zxfer_lc_all_c_end
-			else
-				zxfer_replace_all_into_result "$l_root_operand" "\\" "\\\\"
-				l_root_plain_escaped=$g_zxfer_replace_all_result
-				zxfer_escape_report_value_into_result "$l_root_operand"
-				[ "$g_zxfer_escaped_report_value_result" = "$l_root_plain_escaped" ] ||
-					l_root_has_ctrl=1
-			fi
-			;;
+		*[[:cntrl:]]*) l_root_has_ctrl=1 ;;
 		esac
+		zxfer_lc_all_c_end
 		[ "$l_root_has_ctrl" -eq 0 ] ||
 			zxfer_throw_usage_error "Source and destination must not contain control characters."
 		case $l_root_operand in
@@ -709,44 +737,36 @@ zxfer_preview_zfs_mode_dry_run() {
 
 # Purpose: Refuse a -g pass before any change when a dataset has diverged or,
 # with -d, when a planned destination delete is protected by -g.
-# Usage: zxfer_perform_grandfather_protection_checks SNAPSHOT_SOURCES, before
-# the ready queue in zxfer_copy_filesystems. Loads prepared snapshot-work
-# plans and enforces divergence without deleting anything, so a -F receive never
-# runs on an earlier dataset of a pass that refuses a later one.
+# Usage: zxfer_perform_grandfather_protection_checks [PREFLIGHT_ROWS], before
+# the ready queue in zxfer_copy_filesystems. Walks the "POSITION<TAB>SOURCE"
+# snapshot-work projection prepared by zxfer_build_replication_iteration_list,
+# loading prepared plans and enforcing divergence and -g without deleting
+# anything, so a -F receive never runs on an earlier dataset of a pass that
+# refuses a later one.
 zxfer_perform_grandfather_protection_checks() {
 	[ "$g_option_g_grandfather_protection" != "" ] || return 0
+	l_grandfather_check_rows=${1-${g_zxfer_replication_preflight_list_result:-}}
 
-	case $1 in
+	case $l_grandfather_check_rows in
 	*[!" $ZXFER_TAB$ZXFER_LF"]*) ;;
 	*)
 		zxfer_echov "Grandfather check passed."
 		return 0
 		;;
 	esac
-	# The preflight visits only snapshot work, in its original order. It reads
-	# the full queue's plans without rebuilding slices or planning again.
-	l_grandfather_rows=$(
-		"${g_cmd_awk:-awk}" -v preflight=1 "$ZXFER_REPLICATION_ITERATION_AWK" <<EOF
-$g_zxfer_replication_iteration_list_result
-
-$1
-EOF
-	) ||
-		zxfer_throw_error "Failed to prepare replication dataset iteration list." "$?"
-	while IFS= read -r l_grandfather_row; do
-		[ -n "$l_grandfather_row" ] || continue
-		l_grandfather_source=${l_grandfather_row#*"$ZXFER_TAB"}
-		zxfer_set_actual_dest "$l_grandfather_source"
-		zxfer_select_snapshot_plan "${l_grandfather_row%%"$ZXFER_TAB"*}" \
-			"$l_grandfather_source"
-		# DELETE=0 checks divergence in row order before any -g query; the first
-		# destroy target lazily batches pass creation verdicts for later reuse.
-		zxfer_inspect_delete_snap 0 "$l_grandfather_source" </dev/null
+	while IFS= read -r l_grandfather_check_row; do
+		[ -n "$l_grandfather_check_row" ] || continue
+		l_grandfather_check_source=${l_grandfather_check_row#*"$ZXFER_TAB"}
+		zxfer_set_actual_dest "$l_grandfather_check_source"
+		zxfer_select_snapshot_plan "${l_grandfather_check_row%%"$ZXFER_TAB"*}" \
+			"$l_grandfather_check_source"
+		# DELETE=0 checks divergence in row order before enforcing -g.
+		zxfer_inspect_delete_snap 0 "$l_grandfather_check_source" </dev/null
 		[ "$g_option_d_delete_destination_snapshots" -eq 1 ] || continue
 		[ -n "$g_zxfer_plan_destroy_target" ] || continue
-		zxfer_prepare_snapshot_delete_creation_state "$g_zxfer_plan_file" </dev/null
+		zxfer_enforce_grandfather_protection_for_plan "$g_zxfer_plan_file" </dev/null
 	done <<EOF
-$l_grandfather_rows
+$l_grandfather_check_rows
 EOF
 	zxfer_echov "Grandfather check passed."
 }
@@ -823,4 +843,118 @@ consider using compression, increasing bandwidth, increasing I/O or reducing sna
 			break
 		fi
 	done
+}
+
+################################################################################
+# SOLARIS / ILLUMOS MIGRATION SERVICE HANDLING
+################################################################################
+
+# Purpose: Reset pending migration-service recovery state for a new session.
+# Usage: Called by the session composition root before migration preflight.
+zxfer_reset_migration_service_state() {
+	g_services_relaunch_in_progress=0
+	g_zxfer_services_to_restart=""
+	g_zxfer_migration_service_restore_failure_message=""
+}
+
+# Purpose: Disable the SMF services in LIST and queue each one for relaunch;
+# under -n only print the commands.
+# Usage: zxfer_stopsvcs LIST; a failed disable re-enables what was already
+# stopped and throws.
+zxfer_stopsvcs() {
+	zxfer_set_failure_stage "migration service handling"
+	# Own the service arguments across recovery and other helper calls.
+	zxfer_split_begin
+	# shellcheck disable=SC2086 # Whitespace separates names; patterns stay literal.
+	set -- $1
+	zxfer_split_end
+	for l_stopsvcs_service; do
+		if [ "$g_option_n_dryrun" -eq 1 ]; then
+			zxfer_render_shell_command_from_argv svcadm disable -st "$l_stopsvcs_service"
+			zxfer_echov "Dry run: $g_zxfer_shell_command_result"
+		else
+			zxfer_echov "Disabling service $l_stopsvcs_service."
+			svcadm disable -st "$l_stopsvcs_service" || {
+				zxfer_relaunch
+				zxfer_throw_error "Could not disable service $l_stopsvcs_service."
+			}
+		fi
+		g_zxfer_services_to_restart="$g_zxfer_services_to_restart $l_stopsvcs_service"
+	done
+}
+
+# Purpose: Re-enable stopped SMF services without exiting the calling shell.
+# Usage: Called by zxfer_restore_migration_services_on_exit at exit, and by
+# zxfer_relaunch before it applies the ordinary operator-facing throw. Failed
+# services remain queued.
+# Returns: Zero on complete restoration, otherwise 1 with the failure message
+# published in $g_zxfer_migration_service_restore_failure_message.
+zxfer_restore_migration_services_status_only() {
+	g_zxfer_migration_service_restore_failure_message=""
+	if [ -z "$g_zxfer_services_to_restart" ]; then
+		g_services_relaunch_in_progress=0
+		return 0
+	fi
+
+	g_services_relaunch_in_progress=1
+	l_restore_services_failed=""
+	zxfer_split_begin
+	# shellcheck disable=SC2086 # The queue is a whitespace-separated service list.
+	set -- $g_zxfer_services_to_restart
+	zxfer_split_end
+	for l_restore_service; do
+		zxfer_echov "Restarting service $l_restore_service"
+		if [ "$g_option_n_dryrun" -eq 1 ]; then
+			zxfer_render_shell_command_from_argv svcadm enable "$l_restore_service"
+			zxfer_echov "Dry run: $g_zxfer_shell_command_result"
+			continue
+		fi
+		if ! svcadm enable "$l_restore_service"; then
+			l_restore_services_failed=${l_restore_services_failed:+$l_restore_services_failed }$l_restore_service
+		fi
+	done
+
+	if [ -n "$l_restore_services_failed" ]; then
+		g_zxfer_services_to_restart=$l_restore_services_failed
+		case $l_restore_services_failed in
+		*' '*) g_zxfer_migration_service_restore_failure_message="Couldn't re-enable services: $l_restore_services_failed." ;;
+		*) g_zxfer_migration_service_restore_failure_message="Couldn't re-enable service $l_restore_services_failed." ;;
+		esac
+		return 1
+	fi
+
+	g_zxfer_services_to_restart=""
+	g_services_relaunch_in_progress=0
+	return 0
+}
+
+# Purpose: Restart the SMF services a run leaves stopped, from the exit trap.
+# Usage: zxfer_restore_migration_services_on_exit, from zxfer_trap_exit.
+# Returns 0 when no service waits, or when a failed zxfer_relaunch already
+# left them stopped; otherwise the status of the restore, with the operator
+# message in g_zxfer_migration_service_restore_failure_message. When the run
+# has already recorded its own failure, which keeps the report, that message
+# also goes to stderr: the operator may need to restart the service by hand.
+zxfer_restore_migration_services_on_exit() {
+	[ -n "${g_zxfer_services_to_restart:-}" ] || return 0
+	if [ "${g_services_relaunch_in_progress:-0}" -eq 1 ]; then
+		zxfer_echoV "zxfer exiting with services still stopped after a failed zxfer_relaunch attempt."
+		return 0
+	fi
+	zxfer_echoV "zxfer exiting early; restarting stopped services."
+	zxfer_restore_migration_services_status_only && return 0
+	l_exit_restore_status=$?
+	g_zxfer_migration_service_restore_failure_message=${g_zxfer_migration_service_restore_failure_message:-Failed to restore stopped migration services during exit.}
+	[ -z "${g_zxfer_failure_message:-}" ] ||
+		zxfer_warn_stderr "$g_zxfer_migration_service_restore_failure_message"
+	return "$l_exit_restore_status"
+}
+
+# Purpose: Re-enable every SMF service stopped during migration preparation.
+# Usage: Called by ordinary replication flows that retain the established
+# operator-facing throw behavior on restoration failure.
+zxfer_relaunch() {
+	zxfer_set_failure_stage "migration service handling"
+	zxfer_restore_migration_services_status_only ||
+		zxfer_throw_error "${g_zxfer_migration_service_restore_failure_message:-Could not restore stopped migration services.}"
 }

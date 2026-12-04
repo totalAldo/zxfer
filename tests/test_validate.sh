@@ -305,7 +305,8 @@ vm:--profile local --guest freebsd" "$(cat "$VALIDATION_LOG")"
 
 test_validate_quick_without_paths_inspects_git_changes() {
 	mkdir -p "$FAKE_ROOT/src"
-	printf '%s\n' "baseline" >"$FAKE_ROOT/src/zxfer_cli.sh"
+	printf '%s\n' "baseline" >"$FAKE_ROOT/src/zxfer_session.sh"
+	: >"$FAKE_ROOT/tests/test_zxfer_session.sh"
 	: >"$FAKE_ROOT/tests/test_zxfer_cli.sh"
 	: >"$FAKE_ROOT/tests/test_zxfer_runtime.sh"
 	: >"$FAKE_ROOT/tests/test_contract_example.sh"
@@ -317,7 +318,7 @@ test_validate_quick_without_paths_inspects_git_changes() {
 		git add .
 		git commit -qm baseline
 	)
-	printf '%s\n' "changed" >>"$FAKE_ROOT/src/zxfer_cli.sh"
+	printf '%s\n' "changed" >>"$FAKE_ROOT/src/zxfer_session.sh"
 	printf '%s\n' "staged" >"$FAKE_ROOT/src/zxfer_runtime.sh"
 	(
 		cd "$FAKE_ROOT"
@@ -332,7 +333,7 @@ test_validate_quick_without_paths_inspects_git_changes() {
 
 	assertContains "Quick validation without paths should report Git as its staged/unstaged/untracked source." \
 		"$output" "staged, unstaged, and untracked Git paths"
-	assertContains "The changed CLI path should explain the public-interface reason for its mapping." \
+	assertContains "The changed session/CLI path should explain the public-interface reason for its mapping." \
 		"$output" "CLI parsing changes are public interfaces"
 	assertContains "Git-derived quick validation should include a staged path." \
 		"$output" "quick map: src/zxfer_runtime.sh"
@@ -340,7 +341,7 @@ test_validate_quick_without_paths_inspects_git_changes() {
 		"$output" "quick map: tests/test_untracked.sh"
 	assertEquals "Git-derived quick validation should deduplicate suites from unstaged, staged, and untracked paths." \
 		"lint:budget
-shunit:--jobs 4 tests/test_zxfer_cli.sh tests/test_contract_example.sh tests/test_zxfer_runtime.sh tests/test_untracked.sh" \
+shunit:--jobs 4 tests/test_zxfer_session.sh tests/test_contract_example.sh tests/test_zxfer_cli.sh tests/test_zxfer_runtime.sh tests/test_untracked.sh" \
 		"$(cat "$VALIDATION_LOG")"
 }
 

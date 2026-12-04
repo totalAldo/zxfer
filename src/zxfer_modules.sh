@@ -47,14 +47,11 @@ zxfer_exec.sh
 zxfer_dependencies.sh
 zxfer_runtime.sh
 zxfer_ssh_transport.sh
-zxfer_remote_hosts.sh
-zxfer_cli.sh
 zxfer_destination_state.sh
 zxfer_backup_metadata.sh
 zxfer_property_state.sh
 zxfer_property_transfer.sh
 zxfer_snapshot_discovery.sh
-zxfer_migration_services.sh
 zxfer_send_receive.sh
 zxfer_snapshot_plan.sh
 zxfer_replication.sh

@@ -339,6 +339,8 @@ id -u" "$(cat "$tool_log")"
 test_session_reset_discards_an_inherited_effective_uid_memo() {
 	g_zxfer_effective_uid=0
 	g_zxfer_path_owner_uid_result=0
+	g_zxfer_path_security_reason_result=stale
+	g_zxfer_path_security_message_result=stale
 	g_zxfer_temp_root_candidate_result=/inherited
 
 	zxfer_reset_session_state
@@ -347,6 +349,8 @@ test_session_reset_discards_an_inherited_effective_uid_memo() {
 		"" "$g_zxfer_effective_uid"
 	assertEquals "Session reset should clear the metadata results." \
 		"" "$g_zxfer_path_owner_uid_result"
+	assertEquals "Session reset should clear the trust-check results." \
+		"|" "$g_zxfer_path_security_reason_result|$g_zxfer_path_security_message_result"
 	assertEquals "Session reset should clear the temp-root result." \
 		"" "$g_zxfer_temp_root_candidate_result"
 }
@@ -648,6 +652,53 @@ test_find_symlink_reports_terminal_top_level_symlink_but_skips_traversed_one() {
 		fi
 		;;
 	esac
+}
+
+test_shared_trusted_parent_and_regular_file_checks_report_reasons() {
+	physical_tmpdir=$(cd -P "$TEST_TMPDIR" && pwd)
+	base="$physical_tmpdir/shared_trust_checks"
+	mkdir -p "$base/priv" "$base/open" "$base/sticky" "$base/dir_target"
+	chmod 700 "$base/priv"
+	chmod 777 "$base/open"
+	chmod 1777 "$base/sticky"
+	ln -s "$base/priv" "$base/link_dir"
+	: >"$base/priv/file.meta"
+	chmod 600 "$base/priv/file.meta"
+	ln -s "$base/priv/file.meta" "$base/priv/link.meta"
+	ln "$base/priv/file.meta" "$base/priv/hard.meta" || fail "Unable to create hard link."
+
+	zxfer_check_trusted_parent_path "relative.log" 1 1
+	assertEquals "not_absolute|1" "$g_zxfer_path_security_reason_result|$?"
+	zxfer_check_trusted_parent_path "$base/../priv/file.meta" 1 1
+	assertEquals "dot_component|1" "$g_zxfer_path_security_reason_result|$?"
+	zxfer_check_trusted_parent_path "$base/link_dir/file.meta" 1 1
+	assertEquals "symlink|1" "$g_zxfer_path_security_reason_result|$?"
+	zxfer_check_trusted_parent_path "$base/missing/file.meta" 1 1
+	assertEquals "missing_parent|1" "$g_zxfer_path_security_reason_result|$?"
+	zxfer_check_trusted_parent_path "$base/open/file.meta" 1 1
+	assertEquals "untrusted_parent|1" "$g_zxfer_path_security_reason_result|$?"
+	zxfer_check_trusted_parent_path "$base/sticky/file.meta" 1 1
+	assertEquals "Sticky shared parent should be accepted." 0 "$?"
+	zxfer_check_trusted_parent_path "$base/priv/file.meta" 0 0
+	assertEquals "Private parent should be accepted without re-scanning symlinks." 0 "$?"
+	assertEquals "$base/priv" "$g_zxfer_path_parent_dir_result"
+
+	zxfer_check_trusted_regular_file "$base/priv/link.meta" 1 0
+	assertEquals "symlink|1" "$g_zxfer_path_security_reason_result|$?"
+	zxfer_check_trusted_regular_file "$base/dir_target" 1 0
+	assertEquals "not_regular|1" "$g_zxfer_path_security_reason_result|$?"
+	zxfer_check_trusted_regular_file "$base/priv/hard.meta" 1 0
+	assertEquals "hard_links|1" "$g_zxfer_path_security_reason_result|$?"
+	zxfer_check_trusted_regular_file "$base/priv/hard.meta" 0 0
+	assertEquals "Backup mode (single-link=0) accepts a multi-link 0600 file." 0 "$?"
+
+	chmod 640 "$base/priv/file.meta"
+	zxfer_check_trusted_regular_file "$base/priv/file.meta" 0 0
+	assertEquals "mode_mismatch|1" "$g_zxfer_path_security_reason_result|$?"
+	zxfer_check_trusted_regular_file "$base/priv/file.meta" 0 1
+	assertEquals "Narrowing mode should tighten a wider file to 0600." 0 "$?"
+	assertEquals "600" "$(zxfer_get_path_mode_octal "$base/priv/file.meta")"
+	chmod 700 "$base/open" "$base/sticky"
 }
 
 # shellcheck source=tests/shunit2/shunit2

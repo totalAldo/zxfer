@@ -42,72 +42,39 @@
 # only per-PID start-token parser.
 # Usage: zxfer_cleanup_child_wrapper_get_process_start_token PID
 # [lstart|stime] (default lstart); returns 1 for a bad argument or when ps has
-# no record. Caller IFS and noglob state are preserved.
-zxfer_cleanup_child_wrapper_get_process_start_token() {
+# no record. Runs in a subshell so caller IFS and noglob state are untouched.
+zxfer_cleanup_child_wrapper_get_process_start_token() (
 	l_cleanup_wrapper_token_pid=$1
 	l_cleanup_wrapper_token_selector=${2:-lstart}
-	case "$l_cleanup_wrapper_token_pid" in
-	'' | *[!0123456789]*) return 1 ;;
+	case $l_cleanup_wrapper_token_pid in
+	'' | *[!0123456789]*) exit 1 ;;
 	esac
-	case "$l_cleanup_wrapper_token_selector" in
+	case $l_cleanup_wrapper_token_selector in
 	lstart | stime) ;;
-	*) return 1 ;;
+	*) exit 1 ;;
 	esac
 
+	# Always use the portable headered form (FreeBSD rejects `lstart=`) and
+	# read the record line immediately after the header.
 	l_cleanup_wrapper_token_output=$(LC_ALL=C ps \
-		-o "$l_cleanup_wrapper_token_selector=" -p \
-		"$l_cleanup_wrapper_token_pid" 2>/dev/null) ||
-		l_cleanup_wrapper_token_output=""
-	if [ -z "$l_cleanup_wrapper_token_output" ]; then
-		# Some ps builds (FreeBSD) reject the header-less form for this
-		# field; keep only the line after the header.
-		l_cleanup_wrapper_token_output=$(LC_ALL=C ps \
-			-o "$l_cleanup_wrapper_token_selector" -p \
-			"$l_cleanup_wrapper_token_pid" 2>/dev/null) ||
-			l_cleanup_wrapper_token_output=""
-		l_cleanup_wrapper_token_newline='
+		-o "$l_cleanup_wrapper_token_selector" -p \
+		"$l_cleanup_wrapper_token_pid" 2>/dev/null) || exit 1
+	l_cleanup_wrapper_token_nl='
 '
-		case $l_cleanup_wrapper_token_output in
-		*"$l_cleanup_wrapper_token_newline"*)
-			l_cleanup_wrapper_token_output=${l_cleanup_wrapper_token_output#*"$l_cleanup_wrapper_token_newline"}
-			l_cleanup_wrapper_token_output=${l_cleanup_wrapper_token_output%%"$l_cleanup_wrapper_token_newline"*}
-			;;
-		*)
-			l_cleanup_wrapper_token_output=""
-			;;
-		esac
-	fi
-	# Squeeze whitespace by field splitting with the default IFS and globbing
-	# off, restoring both afterwards.
-	case $- in
-	*f*) l_cleanup_wrapper_token_restore_glob=0 ;;
-	*)
-		l_cleanup_wrapper_token_restore_glob=1
-		set -f
+	case $l_cleanup_wrapper_token_output in
+	*"$l_cleanup_wrapper_token_nl"*)
+		l_cleanup_wrapper_token_output=${l_cleanup_wrapper_token_output#*"$l_cleanup_wrapper_token_nl"}
+		l_cleanup_wrapper_token_output=${l_cleanup_wrapper_token_output%%"$l_cleanup_wrapper_token_nl"*}
 		;;
+	*) exit 1 ;;
 	esac
-	if [ "${IFS+set}" = set ]; then
-		l_cleanup_wrapper_token_saved_ifs_set=1
-		l_cleanup_wrapper_token_saved_ifs=$IFS
-	else
-		l_cleanup_wrapper_token_saved_ifs_set=0
-		l_cleanup_wrapper_token_saved_ifs=""
-	fi
+	set -f
 	unset IFS
-	# shellcheck disable=SC2086
+	# shellcheck disable=SC2086 # Intentional whitespace squeezing with noglob and default IFS.
 	set -- $l_cleanup_wrapper_token_output
-	l_cleanup_wrapper_token_argc=$#
-	l_cleanup_wrapper_token_normalized=$*
-	if [ "$l_cleanup_wrapper_token_saved_ifs_set" -eq 1 ]; then
-		IFS=$l_cleanup_wrapper_token_saved_ifs
-	else
-		unset IFS
-	fi
-	[ "$l_cleanup_wrapper_token_restore_glob" -eq 0 ] || set +f
-	[ "$l_cleanup_wrapper_token_argc" -gt 0 ] || return 1
-	printf '%s:%s\n' \
-		"$l_cleanup_wrapper_token_selector" "$l_cleanup_wrapper_token_normalized"
-}
+	[ "$#" -gt 0 ] || exit 1
+	printf '%s:%s\n' "$l_cleanup_wrapper_token_selector" "$*"
+)
 
 # Purpose: Print "PID<TAB>TOKEN" for every descendant of ROOTS from one
 # process-table snapshot, highest pid first.
@@ -120,13 +87,10 @@ zxfer_cleanup_child_wrapper_list_descendants() {
 	# -A is required: without it ps only lists same-terminal processes, so a
 	# wrapper running without a controlling terminal (cron, CI, supervised
 	# background jobs) would miss its own descendants and leak them on TERM.
-	for l_cleanup_wrapper_ps_spec in "lstart:=" "lstart:" "stime:=" "stime:"; do
-		l_cleanup_wrapper_snapshot_selector=${l_cleanup_wrapper_ps_spec%%:*}
-		l_cleanup_wrapper_ps_eq=${l_cleanup_wrapper_ps_spec#*:}
+	# Use the portable headered -o forms (AWK skips non-numeric header rows).
+	for l_cleanup_wrapper_snapshot_selector in lstart stime; do
 		if l_cleanup_wrapper_snapshot=$(LC_ALL=C ps -A \
-			-o "pid$l_cleanup_wrapper_ps_eq" \
-			-o "ppid$l_cleanup_wrapper_ps_eq" \
-			-o "$l_cleanup_wrapper_snapshot_selector$l_cleanup_wrapper_ps_eq" 2>/dev/null); then
+			-o pid -o ppid -o "$l_cleanup_wrapper_snapshot_selector" 2>/dev/null); then
 			l_cleanup_wrapper_snapshot_status=0
 			break
 		fi
@@ -217,35 +181,6 @@ zxfer_cleanup_child_wrapper_verify_record() {
 	return 1
 }
 
-# Purpose: Print "$$" plus every recorded pid whose start token still matches,
-# the roots that let the post-TERM refresh find children of helpers still
-# alive in the grace window.
-# Usage: zxfer_cleanup_child_wrapper_build_validated_descendant_roots RECORDS;
-# returns 1 when a running pid has another token or none. A child whose
-# parent already exited was reparented and cannot be found this way.
-zxfer_cleanup_child_wrapper_build_validated_descendant_roots() {
-	l_cleanup_wrapper_root_records=$1
-	l_cleanup_wrapper_validated_roots=$$
-	l_cleanup_wrapper_validated_status=0
-
-	while IFS='	' read -r l_cleanup_wrapper_root_pid l_cleanup_wrapper_root_token || [ -n "${l_cleanup_wrapper_root_pid}${l_cleanup_wrapper_root_token}" ]; do
-		[ -n "$l_cleanup_wrapper_root_pid" ] || continue
-		l_cleanup_wrapper_verify_status=0
-		zxfer_cleanup_child_wrapper_verify_record \
-			"$l_cleanup_wrapper_root_pid" "$l_cleanup_wrapper_root_token" ||
-			l_cleanup_wrapper_verify_status=$?
-		case $l_cleanup_wrapper_verify_status in
-		0) l_cleanup_wrapper_validated_roots="$l_cleanup_wrapper_validated_roots $l_cleanup_wrapper_root_pid" ;;
-		2) l_cleanup_wrapper_validated_status=1 ;;
-		esac
-	done <<-EOF
-		$l_cleanup_wrapper_root_records
-	EOF
-
-	printf '%s\n' "$l_cleanup_wrapper_validated_roots"
-	return "$l_cleanup_wrapper_validated_status"
-}
-
 # Purpose: Send SIGNAL to each recorded pid whose start token still matches.
 # Usage: zxfer_cleanup_child_wrapper_signal_descendant_records RECORDS
 # [SIGNAL] (default TERM); an exited process counts as success, and a pid
@@ -287,19 +222,45 @@ zxfer_cleanup_child_wrapper_abort_grace_wait() {
 	sleep 1
 }
 
-# Purpose: Add a fresh best-effort ancestry snapshot to RECORDS and STOP every
-# newly seen helper before the next refresh.
-# Usage: zxfer_cleanup_child_wrapper_extend_stopped_descendant_records
-# RECORDS; sets g_zxfer_cleanup_wrapper_extended_records even when an identity
-# cannot be proven, so the caller still tears down every validated process.
-# Call it in the wrapper shell: a $(...) subshell would appear in its own
-# snapshot and could STOP itself.
+# Purpose: Validate recorded descendants as refresh roots, take a fresh
+# ancestry snapshot, STOP every seen descendant, and publish deduplicated
+# "PID<TAB>TOKEN" records for the final KILL pass.
+# Usage: zxfer_cleanup_child_wrapper_extend_stopped_descendant_records RECORDS;
+# sets g_zxfer_cleanup_wrapper_extended_records even when an identity cannot be
+# proven, returning the first non-zero status so the caller still tears down
+# every validated process and fails closed. Call it in the wrapper shell: a
+# $(...) subshell would appear in its own snapshot and could STOP itself.
 zxfer_cleanup_child_wrapper_extend_stopped_descendant_records() {
 	l_cleanup_wrapper_extend_records=$1
 	l_cleanup_wrapper_extend_status=0
-	g_zxfer_cleanup_wrapper_extended_records=$l_cleanup_wrapper_extend_records
-	l_cleanup_wrapper_extend_roots=$(zxfer_cleanup_child_wrapper_build_validated_descendant_roots \
-		"$l_cleanup_wrapper_extend_records") || l_cleanup_wrapper_extend_status=$?
+	l_cleanup_wrapper_extend_roots=$$
+	l_cleanup_wrapper_extend_nl='
+'
+	g_zxfer_cleanup_wrapper_extended_records=""
+
+	# Keep each unique incoming record and add every live matching PID as a
+	# refresh root so children of helpers still alive in the grace window are
+	# discovered; a live PID with a mismatched or unreadable token fails closed.
+	while IFS='	' read -r l_cleanup_wrapper_extend_pid l_cleanup_wrapper_extend_token ||
+		[ -n "${l_cleanup_wrapper_extend_pid}${l_cleanup_wrapper_extend_token}" ]; do
+		[ -n "$l_cleanup_wrapper_extend_pid" ] || continue
+		l_cleanup_wrapper_extend_record="$l_cleanup_wrapper_extend_pid	$l_cleanup_wrapper_extend_token"
+		case "$l_cleanup_wrapper_extend_nl$g_zxfer_cleanup_wrapper_extended_records$l_cleanup_wrapper_extend_nl" in
+		*"$l_cleanup_wrapper_extend_nl$l_cleanup_wrapper_extend_record$l_cleanup_wrapper_extend_nl"*) continue ;;
+		esac
+		g_zxfer_cleanup_wrapper_extended_records=${g_zxfer_cleanup_wrapper_extended_records:+$g_zxfer_cleanup_wrapper_extended_records$l_cleanup_wrapper_extend_nl}$l_cleanup_wrapper_extend_record
+		l_cleanup_wrapper_extend_verify_status=0
+		zxfer_cleanup_child_wrapper_verify_record \
+			"$l_cleanup_wrapper_extend_pid" "$l_cleanup_wrapper_extend_token" ||
+			l_cleanup_wrapper_extend_verify_status=$?
+		case $l_cleanup_wrapper_extend_verify_status in
+		0) l_cleanup_wrapper_extend_roots="$l_cleanup_wrapper_extend_roots $l_cleanup_wrapper_extend_pid" ;;
+		2) l_cleanup_wrapper_extend_status=1 ;;
+		esac
+	done <<-EOF
+		$l_cleanup_wrapper_extend_records
+	EOF
+
 	l_cleanup_wrapper_extend_new_records=""
 	l_cleanup_wrapper_extend_list_status=0
 	l_cleanup_wrapper_extend_new_records=$(zxfer_cleanup_child_wrapper_list_descendants \
@@ -314,14 +275,18 @@ zxfer_cleanup_child_wrapper_extend_stopped_descendant_records() {
 	elif [ "$l_cleanup_wrapper_extend_status" -eq 0 ]; then
 		l_cleanup_wrapper_extend_status=$l_cleanup_wrapper_extend_list_status
 	fi
-	if [ -n "$l_cleanup_wrapper_extend_new_records" ]; then
-		if [ -n "$g_zxfer_cleanup_wrapper_extended_records" ]; then
-			g_zxfer_cleanup_wrapper_extended_records=$g_zxfer_cleanup_wrapper_extended_records"
-$l_cleanup_wrapper_extend_new_records"
-		else
-			g_zxfer_cleanup_wrapper_extended_records=$l_cleanup_wrapper_extend_new_records
-		fi
-	fi
+
+	while IFS='	' read -r l_cleanup_wrapper_extend_pid l_cleanup_wrapper_extend_token ||
+		[ -n "${l_cleanup_wrapper_extend_pid}${l_cleanup_wrapper_extend_token}" ]; do
+		[ -n "$l_cleanup_wrapper_extend_pid" ] || continue
+		l_cleanup_wrapper_extend_record="$l_cleanup_wrapper_extend_pid	$l_cleanup_wrapper_extend_token"
+		case "$l_cleanup_wrapper_extend_nl$g_zxfer_cleanup_wrapper_extended_records$l_cleanup_wrapper_extend_nl" in
+		*"$l_cleanup_wrapper_extend_nl$l_cleanup_wrapper_extend_record$l_cleanup_wrapper_extend_nl"*) continue ;;
+		esac
+		g_zxfer_cleanup_wrapper_extended_records=${g_zxfer_cleanup_wrapper_extended_records:+$g_zxfer_cleanup_wrapper_extended_records$l_cleanup_wrapper_extend_nl}$l_cleanup_wrapper_extend_record
+	done <<-EOF
+		$l_cleanup_wrapper_extend_new_records
+	EOF
 	return "$l_cleanup_wrapper_extend_status"
 }
 

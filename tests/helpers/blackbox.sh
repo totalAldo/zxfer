@@ -196,10 +196,13 @@ blackbox_count_control_bytes() {
 blackbox_empty_destination_child() {
 	l_empty_num=${1#child}
 	l_empty_dataset="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child$l_empty_num"
-	grep -v "^$l_empty_dataset@" "$STATE_DIR/dst_snapshots.list" \
-		>"$STATE_DIR/dst_snapshots.list.new" || :
-	mv "$STATE_DIR/dst_snapshots.list.new" "$STATE_DIR/dst_snapshots.list" ||
-		fail "Unable to empty $l_empty_dataset."
+	for l_empty_fixture in dst_snapshots.list dst_snapshots_creation.list; do
+		[ -f "$STATE_DIR/$l_empty_fixture" ] || continue
+		grep -v "^$l_empty_dataset@" "$STATE_DIR/$l_empty_fixture" \
+			>"$STATE_DIR/$l_empty_fixture.new" || :
+		mv "$STATE_DIR/$l_empty_fixture.new" "$STATE_DIR/$l_empty_fixture" ||
+			fail "Unable to empty $l_empty_dataset in $l_empty_fixture."
+	done
 	: >"$STATE_DIR/dst_d1_$l_empty_num.list"
 }
 
@@ -350,8 +353,8 @@ stderr: $(cat "$CASE_DIR/zxfer.stderr")"
 # Destination snapshot fixtures.
 
 # Purpose: Give a destination dataset in STATE_DIR one extra destination-only
-# snapshot in the recursive and depth-1 listings, plus the creation-time rule
-# -d planning issues.
+# snapshot in the recursive (with and without creation epochs) and depth-1
+# listings.
 # Usage: planning_add_extra_destination_snapshot [suffix [snap [created
 # [anchor [anchor-created]]]]]; defaults to "" snap9 1700000009 snap3
 # 1700000003.
@@ -366,13 +369,11 @@ planning_add_extra_destination_snapshot() {
 	'')
 		l_extradst_d1=dst_d1_0.list
 		l_extradst_guid="9999900009000000007"
-		l_extradst_creation_file="dst_creation.list"
 		;;
 	/child*)
 		l_extradst_idx=${l_extradst_suffix#/child}
 		l_extradst_d1="dst_d1_$l_extradst_idx.list"
 		l_extradst_guid="9999900${l_extradst_idx}09000000007"
-		l_extradst_creation_file="dst_child${l_extradst_idx}_creation.list"
 		;;
 	esac
 	for l_extradst_fixture in dst_snapshots.list "$l_extradst_d1"; do
@@ -380,20 +381,27 @@ planning_add_extra_destination_snapshot() {
 			>>"$STATE_DIR/$l_extradst_fixture" ||
 			fail "Unable to append extra snapshot to $l_extradst_fixture."
 	done
-	printf '%s@%s\t%s\n%s@%s\t%s\n' \
-		"$l_extradst_dataset" "$l_extradst_anchor" "$l_extradst_anchor_created" \
-		"$l_extradst_dataset" "$l_extradst_snap" "$l_extradst_created" \
-		>"$STATE_DIR/$l_extradst_creation_file" ||
-		fail "Unable to write creation-time fixture."
-	rm -rf "$STATE_DIR/.exact"
-	printf 'get -H -o name,value -p creation %s@*\t%s\t0\n' \
-		"$l_extradst_dataset" "$l_extradst_creation_file" >>"$STATE_DIR/manifest" ||
-		fail "Unable to append creation-time manifest rule."
+	if [ -f "$STATE_DIR/dst_snapshots_creation.list" ]; then
+		awk -F'\t' -v anchor="$l_extradst_dataset@$l_extradst_anchor" \
+			-v anchor_created="$l_extradst_anchor_created" \
+			'BEGIN { OFS = "\t" }
+			$1 == anchor { $3 = anchor_created }
+			{ print }
+		' "$STATE_DIR/dst_snapshots_creation.list" \
+			>"$STATE_DIR/dst_snapshots_creation.list.new" ||
+			fail "Unable to update anchor creation epoch in dst_snapshots_creation.list."
+		mv "$STATE_DIR/dst_snapshots_creation.list.new" \
+			"$STATE_DIR/dst_snapshots_creation.list" ||
+			fail "Unable to install updated dst_snapshots_creation.list."
+		printf '%s@%s\t%s\t%s\n' "$l_extradst_dataset" "$l_extradst_snap" \
+			"$l_extradst_guid" "$l_extradst_created" \
+			>>"$STATE_DIR/dst_snapshots_creation.list" ||
+			fail "Unable to append extra snapshot to dst_snapshots_creation.list."
+	fi
 }
 
 # Purpose: Diverge child1's newest destination snapshot in STATE_DIR until its
-# convergence receive heals it, adding the creation-time and existence rules
-# that destroy and rollback read.
+# convergence receive heals it, adding the existence rule that rollback reads.
 # Usage: planning_make_child1_diverged_until_receive [diverged-snap
 # [anchor-snap]]; defaults to snap3 and snap2 (for noop STATE_DIR; pass snap2
 # snap1 for incremental STATE_DIR).
@@ -401,7 +409,6 @@ planning_make_child1_diverged_until_receive() {
 	l_divchild_snap=${1:-snap3}
 	l_divchild_anchor=${2:-snap2}
 	l_divchild_num=${l_divchild_snap#snap}
-	l_divchild_anchor_num=${l_divchild_anchor#snap}
 	l_divchild_dataset="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1"
 
 	awk -F'\t' -v name="$l_divchild_dataset@$l_divchild_snap" \
@@ -410,23 +417,26 @@ planning_make_child1_diverged_until_receive() {
 		{ print }
 	' "$STATE_DIR/dst_snapshots.list" >"$STATE_DIR/dst_snapshots_diverged.list" ||
 		fail "Unable to write the diverged child1 listing."
+	awk -F'\t' -v name="$l_divchild_dataset@$l_divchild_snap" \
+		-v guid="999990010${l_divchild_num}000000007" 'BEGIN { OFS = "\t" }
+		$1 == name { $2 = guid }
+		{ print }
+	' "$STATE_DIR/dst_snapshots_creation.list" >"$STATE_DIR/dst_snapshots_creation_diverged.list" ||
+		fail "Unable to write the diverged child1 creation-epoch listing."
 	grep -v "^$l_divchild_dataset@$l_divchild_snap" "$STATE_DIR/dst_d1_1.list" \
 		>"$STATE_DIR/dst_d1_1_post_destroy.list" ||
 		fail "Unable to write the post-destroy child1 listing."
-	printf '%s@%s\t170000000%s\n%s@%s\t170000000%s\n' \
-		"$l_divchild_dataset" "$l_divchild_anchor" "$l_divchild_anchor_num" \
-		"$l_divchild_dataset" "$l_divchild_snap" "$l_divchild_num" \
-		>"$STATE_DIR/dst_child1_creation.list" ||
-		fail "Unable to write the child1 creation-time fixture."
 	printf '%s\t96K\t1.0G\t24K\t/%s\n' "$l_divchild_dataset" "$l_divchild_dataset" \
 		>"$STATE_DIR/dst_exists_child1.list" ||
 		fail "Unable to write the child1 existence fixture."
 	rm -rf "$STATE_DIR/.exact"
 	awk -F'\t' \
 		-v key="list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
+		-v key_creation="list -Hpr -o name,guid,creation -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
 		-v d1_key="list -H -d 1 -o name,guid -t snapshot $l_divchild_dataset" '
 		BEGIN { OFS = "\t" }
 		$1 == key { print key, "dst_snapshots_diverged.list", 0, "once" }
+		$1 == key_creation { print key_creation, "dst_snapshots_creation_diverged.list", 0, "once" }
 		$1 == d1_key { print d1_key, "dst_d1_1_post_destroy.list", 0, "once" }
 		{ print }
 	' "$STATE_DIR/manifest" >"$STATE_DIR/manifest.new" ||
@@ -434,33 +444,23 @@ planning_make_child1_diverged_until_receive() {
 	mv "$STATE_DIR/manifest.new" "$STATE_DIR/manifest" ||
 		fail "Unable to install the consumable diverged child1 listing rules."
 	printf '%s\t%s\t0\n' \
-		"get -H -o name,value -p creation $l_divchild_dataset@*" dst_child1_creation.list \
 		"list -H $l_divchild_dataset" dst_exists_child1.list >>"$STATE_DIR/manifest" ||
-		fail "Unable to append the child1 creation-time and existence rules."
+		fail "Unable to append the child1 existence rule."
 }
 
 # Purpose: Diverge the destination root's newest snapshot in STATE_DIR (same
-# name @snap3, guid 9999900003000000007) in the recursive and depth-1
-# listings, plus the creation-time rule for the destroy candidate and the
-# last-common rollback anchor.
+# name @snap3, guid 9999900003000000007) in the recursive (with and without
+# creation epochs) and depth-1 listings.
 # Usage: planning_make_destination_diverged
 planning_make_destination_diverged() {
-	for l_diverge_fixture in dst_snapshots.list dst_d1_0.list; do
-		awk -F'\t' 'BEGIN { OFS = "\t" }
-			$1 == "dstpool/back/data@snap3" { $2 = "9999900003000000007" }
+	for l_diverge_fixture in dst_snapshots.list dst_snapshots_creation.list dst_d1_0.list; do
+		awk -F'\t' -v name="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT@snap3" 'BEGIN { OFS = "\t" }
+			$1 == name { $2 = "9999900003000000007" }
 			{ print }
 		' "$FIXTURE_DIR/noop/$l_diverge_fixture" \
 			>"$STATE_DIR/$l_diverge_fixture" ||
 			fail "Unable to rewrite $l_diverge_fixture with divergent guid."
 	done
-	printf '%s@snap2\t1700000002\n%s@snap3\t1700000003\n' \
-		"$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
-		>"$STATE_DIR/dst_creation.list" ||
-		fail "Unable to write creation-time fixture."
-	rm -rf "$STATE_DIR/.exact"
-	printf 'get -H -o name,value -p creation %s@*\tdst_creation.list\t0\n' \
-		"$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" >>"$STATE_DIR/manifest" ||
-		fail "Unable to append creation-time manifest rule."
 }
 
 # Purpose: Diverge the destination root like planning_make_destination_diverged,
@@ -468,9 +468,9 @@ planning_make_destination_diverged() {
 # hold at that moment.
 # Usage: planning_make_destination_diverged_until_receive
 #
-# Two consumable 'once' rules serve the diverged recursive listing before
-# convergence (today one lookup: the fast no-op proof's listing, which
-# discovery reuses); no recursive listing runs after it. The root's destroy
+# Consumable 'once' rules serve the diverged recursive listing before
+# convergence (the single-owner discovery listing reused across fast proof and
+# full discovery); no recursive listing runs after it. The root's destroy
 # changes it, so its pre-send re-plan (between the destroy and the rollback)
 # reads the post-destroy snap1+snap2 rows through one 'once' rule, and the
 # post-receive verification falls through to the aligned depth-1 fixture the
@@ -479,20 +479,30 @@ planning_make_destination_diverged_until_receive() {
 	planning_make_destination_diverged
 	mv "$STATE_DIR/dst_snapshots.list" "$STATE_DIR/dst_snapshots_diverged.list" ||
 		fail "Unable to stage the diverged destination listing fixture."
+	mv "$STATE_DIR/dst_snapshots_creation.list" "$STATE_DIR/dst_snapshots_creation_diverged.list" ||
+		fail "Unable to stage the diverged destination creation-epoch listing fixture."
 	cp "$FIXTURE_DIR/noop/dst_snapshots.list" "$STATE_DIR/dst_snapshots.list" ||
 		fail "Unable to restore the aligned destination listing fixture."
+	cp "$FIXTURE_DIR/noop/dst_snapshots_creation.list" "$STATE_DIR/dst_snapshots_creation.list" ||
+		fail "Unable to restore the aligned destination creation-epoch listing fixture."
 	cp "$FIXTURE_DIR/noop/dst_d1_0.list" "$STATE_DIR/dst_d1_0.list" ||
 		fail "Unable to restore the aligned depth-1 root listing fixture."
 	grep -v '@snap3' "$FIXTURE_DIR/noop/dst_d1_0.list" \
 		>"$STATE_DIR/dst_d1_0_post_destroy.list" ||
 		fail "Unable to stage the post-destroy depth-1 root listing fixture."
+	rm -rf "$STATE_DIR/.exact"
 	awk -F'\t' \
 		-v key="list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
+		-v key_creation="list -Hpr -o name,guid,creation -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
 		-v d1_key="list -H -d 1 -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" '
 		BEGIN { OFS = "\t" }
 		$1 == key {
 			print key, "dst_snapshots_diverged.list", 0, "once"
 			print key, "dst_snapshots_diverged.list", 0, "once"
+		}
+		$1 == key_creation {
+			print key_creation, "dst_snapshots_creation_diverged.list", 0, "once"
+			print key_creation, "dst_snapshots_creation_diverged.list", 0, "once"
 		}
 		$1 == d1_key {
 			print d1_key, "dst_d1_0_post_destroy.list", 0, "once"
@@ -1088,6 +1098,8 @@ planning_log_mock_parallel_argv() {
 planning_make_remote_destination_root_missing() {
 	planning_force_manifest_failure \
 		"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" 1
+	planning_force_manifest_failure \
+		"list -Hpr -o name,guid,creation -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" 1
 	for l_missing_suffix in "" /child1 /child2; do
 		l_missing_dataset=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_missing_suffix
 		l_missing_fixture="missing_${l_missing_suffix#/}.list"

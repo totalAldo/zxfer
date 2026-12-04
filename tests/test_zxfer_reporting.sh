@@ -527,10 +527,9 @@ test_quote_report_token_into_result_restores_lc_all_across_fast_slow_and_error_p
 				"$g_zxfer_escaped_report_value_result" "$g_zxfer_quoted_report_token_result"
 
 			LC_ALL=POSIX
-			g_zxfer_report_fast_path=0
 			g_cmd_awk="awk"
-			zxfer_quote_report_token_into_result "no-fast'quote"
-			printf 'nofast_posix=%s lc=%s val=<%s>\n' "$?" "${LC_ALL-unset}" \
+			zxfer_quote_report_token_into_result "$l_ctrl"
+			printf 'slow_posix=%s lc=%s val=<%s>\n' "$?" "${LC_ALL-unset}" \
 				"$g_zxfer_quoted_report_token_result"
 		)
 	)
@@ -541,42 +540,8 @@ test_quote_report_token_into_result_restores_lc_all_across_fast_slow_and_error_p
 		"$output" "slow_empty=0 lc=<> set=set val=<'bad\\x01'\"'\"'arg'>"
 	assertContains "Failed slow-path quoting should restore LC_ALL and clear both results." \
 		"$output" "fail_unset=1 lc=unset esc=<> tok=<>"
-	assertContains "Slow-path quoting with fast path disabled should restore LC_ALL." \
-		"$output" "nofast_posix=0 lc=POSIX val=<'no-fast'\"'\"'quote'>"
-}
-
-test_zxfer_report_quoting_takes_the_slow_path_without_print_class_support() {
-	helper_log="$TEST_TMPDIR/report-quoting-no-class.log"
-	rm -f "$helper_log"
-	output=$(
-		(
-			g_zxfer_report_fast_path=0
-			g_cmd_awk=zxfer_test_logging_awk
-			zxfer_test_logging_awk() {
-				printf '%s\n' awk >>"$helper_log"
-				command awk "$@"
-			}
-			sed() {
-				printf '%s\n' sed >>"$helper_log"
-				command sed "$@"
-			}
-			zxfer_escape_report_value_into_result 'tank/src'
-			printf 'escape=<%s>\n' "$g_zxfer_escaped_report_value_result"
-			zxfer_quote_report_token_into_result 'tank/src'
-			printf 'quote=<%s>\n' "$g_zxfer_quoted_report_token_result"
-			zxfer_quote_command_argv_into_result zfs 'a b'
-			printf 'argv=<%s>\n' "$g_zxfer_quoted_command_argv_result"
-		)
-	)
-
-	assertContains "The slow path should return plain values unchanged." "$output" "escape=<tank/src>"
-	assertContains "The slow path should quote plain tokens the same way." "$output" "quote=<'tank/src'>"
-	assertContains "The slow path should quote plain argv the same way." "$output" "argv=<'zfs' 'a b'>"
-	assertEquals "Without [[:print:]] support every word should run awk once without sed." \
-		"awk
-awk
-awk
-awk" "$(cat "$helper_log")"
+	assertContains "Slow-path quoting should restore POSIX LC_ALL." \
+		"$output" "slow_posix=0 lc=POSIX val=<'bad\\x01'\"'\"'arg'>"
 }
 
 # A UTF-8 sed rejects invalid multibyte input and prints nothing, which used

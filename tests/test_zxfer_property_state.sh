@@ -161,61 +161,60 @@ user:k,zz:tail" "$result"
 p/b	type=filesystem=-" "$result"
 }
 
-test_property_read_workspace_is_private_reused_and_forgotten_on_reset() {
-	l_workspace_created_before=$g_zxfer_profile_runtime_artifact_files_created
+test_property_read_files_are_private_reused_and_forgotten_on_reset() {
+	l_read_created_before=$g_zxfer_profile_runtime_artifact_files_created
 	zxfer_prepare_property_read_files
 	assertEquals "Property read allocation succeeds." 0 "$?"
-	l_read_workspace=$g_zxfer_property_read_workspace
-	assertEquals "The stem and four named siblings use five file allocations." \
-		5 "$((g_zxfer_profile_runtime_artifact_files_created - l_workspace_created_before))"
-	case $l_read_workspace in
-	"$g_zxfer_run_tmp_root"/property-read.*) ;;
-	*) fail "Property scratch must belong to the private run root." ;;
-	esac
-	for l_read_artifact in "$l_read_workspace" "$l_read_workspace.machine" \
-		"$l_read_workspace.human" "$l_read_workspace.error" "$l_read_workspace.wanted"; do
+	l_read_skeleton=$g_zxfer_property_read_skeleton_file
+	l_read_machine=$g_zxfer_property_read_machine_file
+	l_read_human=$g_zxfer_property_read_human_file
+	l_read_error=$g_zxfer_property_read_error_file
+	l_read_wanted=$g_zxfer_property_read_wanted_file
+	assertEquals "The five read files use five file allocations." \
+		5 "$((g_zxfer_profile_runtime_artifact_files_created - l_read_created_before))"
+	for l_read_artifact in "$l_read_skeleton" "$l_read_machine" \
+		"$l_read_human" "$l_read_error" "$l_read_wanted"; do
+		case $l_read_artifact in
+		"$g_zxfer_run_tmp_root"/property-read-*) ;;
+		*) fail "Property scratch must belong to the private run root: $l_read_artifact" ;;
+		esac
 		assertEquals "Each property capture file is 0600." 600 "$(zxfer_get_path_mode_octal "$l_read_artifact")"
 		printf capture >"$l_read_artifact"
 	done
 	l_read_row_dir=$g_zxfer_property_row_dir
 	zxfer_prepare_property_read_files
-	assertEquals "Repeated reads reuse the workspace." "$l_read_workspace" "$g_zxfer_property_read_workspace"
+	assertEquals "Repeated reads reuse all five files." \
+		"$l_read_skeleton|$l_read_machine|$l_read_human|$l_read_error|$l_read_wanted" \
+		"$g_zxfer_property_read_skeleton_file|$g_zxfer_property_read_machine_file|$g_zxfer_property_read_human_file|$g_zxfer_property_read_error_file|$g_zxfer_property_read_wanted_file"
 	assertEquals "Repeated reads reuse the row directory." "$l_read_row_dir" "$g_zxfer_property_row_dir"
 	assertEquals "Reuse allocates no files." \
-		5 "$((g_zxfer_profile_runtime_artifact_files_created - l_workspace_created_before))"
-	assertEquals "Preparing scratch does not overwrite a previous capture." capture "$(cat "$l_read_workspace.machine")"
+		5 "$((g_zxfer_profile_runtime_artifact_files_created - l_read_created_before))"
+	assertEquals "Preparing scratch does not overwrite a previous capture." capture "$(cat "$l_read_machine")"
 	zxfer_reset_property_session_state
-	assertEquals "Reset forgets the workspace." "" "$g_zxfer_property_read_workspace"
+	assertEquals "Reset forgets all five read files." "||||" \
+		"$g_zxfer_property_read_skeleton_file|$g_zxfer_property_read_machine_file|$g_zxfer_property_read_human_file|$g_zxfer_property_read_error_file|$g_zxfer_property_read_wanted_file"
 	assertEquals "Reset forgets the row directory." "" "$g_zxfer_property_row_dir"
-	assertTrue "The run-root owner retains cleanup responsibility." "[ -f '$l_read_workspace.machine' ]"
+	assertTrue "The run-root owner retains cleanup responsibility." "[ -f '$l_read_machine' ]"
 	zxfer_prepare_property_read_files
-	assertNotEquals "A new session view cannot reuse inherited scratch." "$l_read_workspace" "$g_zxfer_property_read_workspace"
+	assertNotEquals "A new session view cannot reuse inherited scratch." "$l_read_machine" "$g_zxfer_property_read_machine_file"
 }
 
-test_property_read_workspace_failure_preserves_status_and_publishes_nothing() {
-	l_property_workspace_calls=0
-	# shellcheck disable=SC2120 # Called indirectly by the workspace allocator.
-	zxfer_get_temp_file() {
-		l_property_workspace_calls=$((l_property_workspace_calls + 1))
-		[ "$l_property_workspace_calls" -ne 3 ] || return 73
-		zxfer_create_runtime_artifact_file "$@"
+test_property_read_files_failure_preserves_status_and_publishes_nothing() {
+	l_property_read_calls=0
+	zxfer_ensure_runtime_artifact_file() {
+		l_property_read_calls=$((l_property_read_calls + 1))
+		[ "$l_property_read_calls" -ne 3 ] || return 73
+		zxfer_create_runtime_artifact_file "$2"
 	}
-	l_property_workspace_status=0
-	zxfer_prepare_property_read_files || l_property_workspace_status=$?
-	l_property_workspace_result=$g_zxfer_property_read_workspace
-	l_property_workspace_rows=$g_zxfer_property_row_dir
-	l_property_workspace_paths=$g_zxfer_temp_file_group_result
-	l_property_workspace_leaked=0
-	for l_property_workspace_path in "$g_zxfer_run_tmp_root"/property-read.*; do
-		[ ! -e "$l_property_workspace_path" ] || l_property_workspace_leaked=$((l_property_workspace_leaked + 1))
-	done
-	unset -f zxfer_get_temp_file
+	l_property_read_status=0
+	zxfer_prepare_property_read_files || l_property_read_status=$?
+	l_property_read_published="$g_zxfer_property_read_skeleton_file$g_zxfer_property_read_machine_file$g_zxfer_property_read_human_file$g_zxfer_property_read_error_file$g_zxfer_property_read_wanted_file"
+	l_property_read_rows=$g_zxfer_property_row_dir
+	unset -f zxfer_ensure_runtime_artifact_file
 	zxfer_source_modules_for_tests "$ZXFER_ROOT"
-	assertEquals "The allocator status is preserved." 73 "$l_property_workspace_status"
-	assertEquals "No incomplete read workspace is published." "" "$l_property_workspace_result"
-	assertEquals "Row allocation cannot follow a workspace failure." "" "$l_property_workspace_rows"
-	assertEquals "The workspace publishes no partial path list." "" "$l_property_workspace_paths"
-	assertEquals "Partial captures are released." 0 "$l_property_workspace_leaked"
+	assertEquals "The allocator status is preserved." 73 "$l_property_read_status"
+	assertEquals "No incomplete read file handles are published." "" "$l_property_read_published"
+	assertEquals "Row allocation cannot follow a read-file failure." "" "$l_property_read_rows"
 }
 
 test_encode_property_value_matches_the_awk_encoder_and_round_trips() {
@@ -252,23 +251,20 @@ test_split_property_record_cuts_the_value_at_the_last_tab() {
 	assertEquals "inherited from tank" "$g_zxfer_property_record_source"
 }
 
-test_decode_property_value_undoes_each_code_in_awk_order_without_awk() {
+test_decode_property_value_undoes_each_code_without_awk() {
 	zxfer_decode_property_value "x%2Cy%3Dz%3B%25%09t%0Dr%0Al"
 	assertEquals "$(printf 'x,y=z;%%\tt\rr\nl')" "$g_zxfer_decoded_property_value"
 	zxfer_decode_property_value "%250A%2%2C%%3D"
 	assertEquals "%25 decodes last, so an encoded percent never forms a new code." \
 		"%0A%2,%=" "$g_zxfer_decoded_property_value"
-	l_awk_decoder="$ZXFER_PROPERTY_AWK_LIB"'
-BEGIN { printf "%s", decode_value(ENVIRON["ZXFER_TEST_VALUE"]) }'
-	for l_value in "" "plain" "%" "%%0A" "%0%0A" "%2%2C" "%3%3B" "%252C%2C" \
-		"a%0D%0Ab" "%250D%0D" "%3D%3D=%3d" "tail%"; do
-		l_awk_value=$(
-			ZXFER_TEST_VALUE=$l_value "${g_cmd_awk:-awk}" "$l_awk_decoder"
-			printf x
-		)
-		zxfer_decode_property_value "$l_value"
-		assertEquals "decode of [$l_value] matches awk" "${l_awk_value%x}" "$g_zxfer_decoded_property_value"
-	done
+	zxfer_decode_property_value "%252C%2C"
+	assertEquals "%2C," "$g_zxfer_decoded_property_value"
+	zxfer_decode_property_value "%3D%3D=%3d"
+	assertEquals "===%3d" "$g_zxfer_decoded_property_value"
+	zxfer_decode_property_value "tail%"
+	assertEquals "tail%" "$g_zxfer_decoded_property_value"
+	zxfer_decode_property_value ""
+	assertEquals "" "$g_zxfer_decoded_property_value"
 	(
 		g_cmd_awk="$TEST_TMPDIR/missing-awk"
 		zxfer_decode_property_value "$(printf 'a\001-o\001b%%2C')"
@@ -276,11 +272,6 @@ BEGIN { printf "%s", decode_value(ENVIRON["ZXFER_TEST_VALUE"]) }'
 	) >"$TEST_TMPDIR/decode_plain.out"
 	assertEquals "Control bytes pass through, and no awk runs." \
 		"$(printf 'a\001-o\001b,')" "$(cat "$TEST_TMPDIR/decode_plain.out")"
-}
-
-test_decode_serialized_property_list_for_display_decodes_values() {
-	zxfer_decode_serialized_property_list_for_display "user:note=a%2Cb%3Dc=local,,quota=1G"
-	assertEquals "user:note=a,b=c=local,quota=1G" "$g_zxfer_property_display_list_result"
 }
 
 test_property_list_value_returns_the_first_exact_match() {
@@ -1087,7 +1078,7 @@ EOF
 		zxfer_read_live_dataset_properties "tank/src" source
 		l_live_ok_status=$?
 		l_live_ok_err_nonempty=0
-		[ ! -s "$g_zxfer_property_read_workspace.error" ] || l_live_ok_err_nonempty=1
+		[ ! -s "$g_zxfer_property_read_error_file" ] || l_live_ok_err_nonempty=1
 		printf 'live_ok=%s err_nonempty=%s props=%s\n' \
 			"$l_live_ok_status" "$l_live_ok_err_nonempty" "$g_zxfer_normalized_dataset_properties"
 
@@ -1098,7 +1089,7 @@ EOF
 		zxfer_read_one_property destination "backup/dst" "user:note" -Hpo
 		l_one_ok_status=$?
 		l_one_ok_err_nonempty=0
-		[ ! -s "$g_zxfer_property_read_workspace.error" ] || l_one_ok_err_nonempty=1
+		[ ! -s "$g_zxfer_property_read_error_file" ] || l_one_ok_err_nonempty=1
 		printf 'one_ok=%s err_nonempty=%s val=%s src=%s\n' \
 			"$l_one_ok_status" "$l_one_ok_err_nonempty" \
 			"$g_zxfer_property_record_value" "$g_zxfer_property_record_source"
