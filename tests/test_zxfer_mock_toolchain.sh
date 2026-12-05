@@ -536,28 +536,23 @@ test_build_fixture_tree_layout_and_guids() {
 		"$(wc -l <"$CASE_DIR/fixtures/noop/src_snapshots.list" | tr -d '[:space:]')"
 	assertEquals "noop destination snapshot rows" 9 \
 		"$(wc -l <"$CASE_DIR/fixtures/noop/dst_snapshots.list" | tr -d '[:space:]')"
-	assertEquals "noop destination creation-epoch snapshot rows" 9 \
-		"$(wc -l <"$CASE_DIR/fixtures/noop/dst_snapshots_creation.list" | tr -d '[:space:]')"
 	assertEquals "incremental destination snapshot rows" 6 \
 		"$(wc -l <"$CASE_DIR/fixtures/incremental/dst_snapshots.list" | tr -d '[:space:]')"
 	assertEquals "incremental depth-1 root rows" 2 \
 		"$(wc -l <"$CASE_DIR/fixtures/incremental/dst_d1_0.list" | tr -d '[:space:]')"
 	assertEquals "source dataset inventory rows" 3 \
 		"$(wc -l <"$CASE_DIR/fixtures/noop/src_datasets.list" | tr -d '[:space:]')"
-	# 7 discovery rules + 3 per-dataset depth-1 rules.
-	assertEquals "manifest rule count" 10 \
+	# 6 discovery rules + 3 per-dataset depth-1 rules.
+	assertEquals "manifest rule count" 9 \
 		"$(wc -l <"$CASE_DIR/fixtures/noop/manifest" | tr -d '[:space:]')"
 	assertTrue "static fixture dirs should also build the .exact index" \
 		"[ -d '$CASE_DIR/fixtures/noop/.exact' ]"
-	assertEquals "indexed exact rule count" 10 \
+	assertEquals "indexed exact rule count" 9 \
 		"$(find "$CASE_DIR/fixtures/noop/.exact" -maxdepth 1 -type f ! -name '.*' | wc -l | tr -d '[:space:]')"
 
 	assertTrue "every record needs a deterministic 19-digit guid" \
 		"awk -F'\t' '\$2 !~ /^1[0-9]*$/ || length(\$2) != 19 { exit 1 }' \
 			'$CASE_DIR/fixtures/noop/src_snapshots.list'"
-	assertTrue "every creation-epoch destination record needs a 19-digit guid and numeric epoch" \
-		"awk -F'\t' 'NF != 3 || \$2 !~ /^1[0-9]*$/ || length(\$2) != 19 || \$3 !~ /^[0-9]+$/ { exit 1 }' \
-			'$CASE_DIR/fixtures/noop/dst_snapshots_creation.list'"
 	assertTrue "incremental destination must miss the last snapshot" \
 		"! grep -q '@snap3' '$CASE_DIR/fixtures/incremental/dst_snapshots.list'"
 

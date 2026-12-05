@@ -764,7 +764,7 @@ zxfer_perform_grandfather_protection_checks() {
 		zxfer_inspect_delete_snap 0 "$l_grandfather_check_source" </dev/null
 		[ "$g_option_d_delete_destination_snapshots" -eq 1 ] || continue
 		[ -n "$g_zxfer_plan_destroy_target" ] || continue
-		zxfer_enforce_grandfather_protection_for_plan "$g_zxfer_plan_file" </dev/null
+		zxfer_prepare_snapshot_delete_creation_state "$g_zxfer_plan_file" </dev/null
 	done <<EOF
 $l_grandfather_check_rows
 EOF

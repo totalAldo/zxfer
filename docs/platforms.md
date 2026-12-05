@@ -50,6 +50,13 @@ from `LC_ALL=C ps -o pgid=` output before numeric comparison, preserves any
 pre-existing `set -m` shell option around monitor-mode spawns, and refreshes
 shell child-table zombies with `command jobs` before checking liveness with
 `kill -0`.
+Recursive snapshot discovery intentionally lists only fast-stat properties
+(`zfs list -Hr -o name,guid -t snapshot`) even under `-d`: in OpenZFS,
+requesting non-fast properties such as `creation` disables `ZFS_ITER_SIMPLE` /
+`dsl_dataset_fast_stat()` and forces per-snapshot ZAP property reads across
+the entire destination tree even on no-ops. Creation times are queried lazily
+via batched `zfs get -H -o name,value -p creation` only for snapshots actually
+scheduled for destruction.
 Pre-OpenZFS 2.0 behavior, Solaris Express-era property profiles, and older
 backup metadata layouts are intentionally outside the supported platform
 surface.

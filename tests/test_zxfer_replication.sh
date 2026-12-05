@@ -580,13 +580,13 @@ tank/src/extra"
 	zxfer_test_stage_source_records "tank/src/z@send	101
 tank/src/a@send	102"
 	g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/preflight_destination.records"
-	printf 'backup/src/extra@old\t103\t1700000001\n' >"$g_zxfer_destination_snapshot_record_cache_file"
+	printf 'backup/src/extra@old\t103\n' >"$g_zxfer_destination_snapshot_record_cache_file"
 
 	output=$(
 		zxfer_enforce_destination_divergence_contract() {
 			printf 'inspect %s at %s\n' "$1" "$g_zxfer_snapshot_slice_key"
 		}
-		zxfer_enforce_grandfather_protection_for_plan() { printf 'protect %s\n' "$g_zxfer_plan_destroy_target"; }
+		zxfer_prepare_snapshot_delete_creation_state() { printf 'protect %s\n' "$g_zxfer_plan_destroy_target"; }
 		zxfer_process_replication_ready_queue() { printf 'queue\n%s\n' "$1"; }
 		zxfer_copy_filesystems
 	)
@@ -747,7 +747,7 @@ test_copy_filesystems_rethrows_post_seed_queue_dedupe_failures() {
 		"$(cat "$log")" "skip=1"
 }
 
-test_grandfather_prepass_reuses_discovery_creation_epochs_and_single_date_read() {
+test_grandfather_prepass_batches_creation_queries_and_reuses_single_date_read() {
 	l_now=$(date +%s)
 	l_older_epoch=$((l_now - 4 * 86400))
 	l_common_epoch=$((l_now - 2 * 86400))
@@ -778,9 +778,9 @@ tank/src/b"
 			"tank/src/b@snap1	31" "tank/src/b@snap2	32" \
 			>"$g_zxfer_source_snapshot_record_cache_file"
 		printf '%s\n' \
-			"backup/src@snap1	11	$l_common_epoch" "backup/src@old	19	$l_older_epoch" \
-			"backup/src/a@snap1	21	$l_common_epoch" "backup/src/a@newer	29	$l_newer_epoch" \
-			"backup/src/b@snap1	31	$l_common_epoch" "backup/src/b@old	39	$l_older_epoch" \
+			"backup/src@snap1	11" "backup/src@old	19" \
+			"backup/src/a@snap1	21" "backup/src/a@newer	29" \
+			"backup/src/b@snap1	31" "backup/src/b@old	39" \
 			>"$g_zxfer_destination_snapshot_record_cache_file"
 
 		date() {
@@ -789,7 +789,11 @@ tank/src/b"
 		}
 		zxfer_run_destination_zfs_cmd() {
 			printf '%s\n' "$*" >>"$l_zfs_log"
-			return 0
+			[ "$1" = get ] || return 0
+			printf '%s\n' \
+				"backup/src@snap1	$l_common_epoch" "backup/src@old	$l_older_epoch" \
+				"backup/src/a@snap1	$l_common_epoch" "backup/src/a@newer	$l_newer_epoch" \
+				"backup/src/b@snap1	$l_common_epoch" "backup/src/b@old	$l_older_epoch"
 		}
 		zxfer_reconcile_live_destination_snapshot_state() { :; }
 		zxfer_destination_exists() { return 0; }
@@ -801,8 +805,8 @@ tank/src/b"
 	)
 	l_run_status=$?
 	assertEquals "Multi-dataset -d -F -g pre-pass and delete pass should succeed." 0 "$l_run_status"
-	assertEquals "Pre-pass and delete pass must issue zero separate zfs get creation queries." \
-		0 "$(grep -c '^get -H -o name,value -p creation ' "$l_zfs_log")"
+	assertEquals "Pre-pass and delete pass combined should issue one batched zfs get creation query." \
+		1 "$(grep -c '^get -H -o name,value -p creation ' "$l_zfs_log")"
 	assertEquals "Pre-pass and delete pass combined should read date +%s once." \
 		1 "$(wc -l <"$l_date_log" | tr -d ' ')"
 	assertEquals "All three datasets should destroy their extra snapshots." \
@@ -820,7 +824,7 @@ test_grandfather_prepass_preserves_turn_order_and_failure_context_on_divergence_
 	l_zfs_log="$TEST_TMPDIR/g_order_zfs.log"
 	l_date_log="$TEST_TMPDIR/g_order_date.log"
 
-	# Case 1: Row 1 diverges -> fails before any -g creation check or date call.
+	# Case 1: Row 1 diverges -> fails before any -g creation query or date call.
 	: >"$l_zfs_log"
 	: >"$l_date_log"
 	l_case1_status=0
@@ -839,8 +843,8 @@ tank/src/a"
 			g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/g_ord1_dst.records"
 			printf '%s\n' "tank/src@snap1	11" "tank/src/a@snap1	21" \
 				>"$g_zxfer_source_snapshot_record_cache_file"
-			printf '%s\n' "backup/src@snap1	99	$l_young_epoch" \
-				"backup/src/a@snap1	21	$l_young_epoch" "backup/src/a@old	29	$l_old_epoch" \
+			printf '%s\n' "backup/src@snap1	99" \
+				"backup/src/a@snap1	21" "backup/src/a@old	29" \
 				>"$g_zxfer_destination_snapshot_record_cache_file"
 			date() {
 				printf '%s\n' "$*" >>"$l_date_log"
@@ -884,14 +888,16 @@ tank/src/a"
 			g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/g_ord2_dst.records"
 			printf '%s\n' "tank/src@snap1	11" "tank/src/a@snap1	21" \
 				>"$g_zxfer_source_snapshot_record_cache_file"
-			printf '%s\n' "backup/src@snap1	11	$l_young_epoch" \
-				"backup/src@old	19	$l_old_epoch" "backup/src/a@snap1	99	$l_young_epoch" \
+			printf '%s\n' "backup/src@snap1	11" \
+				"backup/src@old	19" "backup/src/a@snap1	99" \
 				>"$g_zxfer_destination_snapshot_record_cache_file"
 			date() {
 				[ "$1" = "+%s" ] && printf '%s\n' "$l_now" || printf 'Thu Jan 1\n'
 			}
 			zxfer_run_destination_zfs_cmd() {
 				printf '%s\n' "$*" >>"$l_zfs_log"
+				[ "$1" = get ] || return 0
+				printf '%s\n' "backup/src@snap1	$l_young_epoch" "backup/src@old	$l_old_epoch"
 			}
 			zxfer_throw_usage_error() {
 				printf 'USAGE|src=%s|dst=%s|msg=%s\n' \
@@ -916,7 +922,8 @@ tank/src/a"
 		"$l_case2_out" "Snapshot name: backup/src@old"
 	assertNotContains "Row 2 divergence must never fire ahead of row 1's -g refusal." \
 		"$l_case2_out" "backup/src/a"
-	assertEquals "Row 1 -g refusal must issue zero zfs commands." "" "$(cat "$l_zfs_log")"
+	assertEquals "Row 1 -g query must skip non-converging diverged row 2." \
+		"get -H -o name,value -p creation backup/src@snap1 backup/src@old" "$(cat "$l_zfs_log")"
 
 	# Case 3: Row 1 passes -g, row 2 diverges before row 3's -g refusal fires.
 	: >"$l_zfs_log"
@@ -938,9 +945,9 @@ tank/src/b"
 			g_zxfer_destination_snapshot_record_cache_file="$TEST_TMPDIR/g_ord3_dst.records"
 			printf '%s\n' "tank/src@snap1	11" "tank/src/a@snap1	21" "tank/src/b@snap1	31" \
 				>"$g_zxfer_source_snapshot_record_cache_file"
-			printf '%s\n' "backup/src@snap1	11	$l_young_epoch" "backup/src@young	19	$l_young_epoch" \
-				"backup/src/a@snap1	99	$l_young_epoch" \
-				"backup/src/b@snap1	31	$l_young_epoch" "backup/src/b@old	39	$l_old_epoch" \
+			printf '%s\n' "backup/src@snap1	11" "backup/src@young	19" \
+				"backup/src/a@snap1	99" \
+				"backup/src/b@snap1	31" "backup/src/b@old	39" \
 				>"$g_zxfer_destination_snapshot_record_cache_file"
 			date() {
 				printf '%s\n' "$*" >>"$l_date_log"
@@ -948,6 +955,9 @@ tank/src/b"
 			}
 			zxfer_run_destination_zfs_cmd() {
 				printf '%s\n' "$*" >>"$l_zfs_log"
+				[ "$1" = get ] || return 0
+				printf '%s\n' "backup/src@snap1	$l_young_epoch" "backup/src@young	$l_young_epoch" \
+					"backup/src/b@snap1	$l_young_epoch" "backup/src/b@old	$l_old_epoch"
 			}
 			zxfer_throw_usage_error() {
 				printf 'USAGE|src=%s|dst=%s\n' \
@@ -967,7 +977,9 @@ tank/src/b"
 	assertEquals "Row 2 divergence must fail before row 3's deferred -g refusal." 1 "$l_case3_status"
 	assertEquals "Row 2 divergence must carry row 2's failure context and stage." \
 		"ERR|src=tank/src/a|dst=backup/src/a|stage=divergence reconciliation" "$l_case3_out"
-	assertEquals "Row 1's -g check must issue zero zfs commands." "" "$(cat "$l_zfs_log")"
+	assertEquals "Batched query covers row 1 and row 3 while excluding non-converging diverged row 2." \
+		"get -H -o name,value -p creation backup/src@snap1 backup/src@young backup/src/b@snap1 backup/src/b@old" \
+		"$(cat "$l_zfs_log")"
 	assertEquals "Row 1's -g check should read date +%s once." \
 		1 "$(wc -l <"$l_date_log" | tr -d ' ')"
 }

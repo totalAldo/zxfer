@@ -192,13 +192,14 @@ module or a chain of setters.
   names), and the linear per-dataset `zxfer_transfer_properties` flow
 - [../src/zxfer_snapshot_discovery.sh](../src/zxfer_snapshot_discovery.sh):
   unified single-owner snapshot discovery (`zxfer_run_snapshot_discovery`),
-  source and destination listing commands (`list -Hpr -o name,guid,creation`
-  on the destination under `-d`), the registered background source producer,
-  foreground destination listing and normalization (shared by the fast no-op
-  proof and full discovery), diffing, reusable run-root record/scratch files
-  truncated in-shell (raw oldest-first source cache and destination cache), and
-  the work lists (the only writer of the source, source-inventory, and
-  destination-delete lists, including the `-N` and `-n` lists)
+  source and destination listing commands (keeping recursive destination
+  discovery on fast-stat `list -Hr -o name,guid -t snapshot` even under `-d` so
+  OpenZFS preserves `ZFS_ITER_SIMPLE`), the registered background source
+  producer, foreground destination listing and normalization (shared by the fast
+  no-op proof and full discovery), diffing, reusable run-root record/scratch
+  files truncated in-shell (raw oldest-first source cache and destination
+  cache), and the work lists (the only writer of the source, source-inventory,
+  and destination-delete lists, including the `-N` and `-n` lists)
 - [../src/zxfer_send_receive.sh](../src/zxfer_send_receive.sh): pipeline
   construction and dispatch, the `-D` progress stage, compression and ssh
   wrapping, job limits and destination-ancestry serialization, status-file
@@ -208,16 +209,20 @@ module or a chain of setters.
 - [../src/zxfer_snapshot_plan.sh](../src/zxfer_snapshot_plan.sh):
   single-pass AWK snapshot planning (`ZXFER_SNAPSHOT_PLAN_AWK`) over the
   oldest-first source cache and destination cache (common snapshot, transfer
-  range, capped divergence summary, `deleted_dest_newer_snapshots` summary
-  flag, and file-backed `-d` `delete<TAB>PATH[<TAB>EPOCH]` records). Deferred
-  malformed-identity failures still report at the dataset boundary. In-shell
-  `-g` grandfather protection (`zxfer_enforce_grandfather_protection_for_plan`)
-  evaluates discovery-captured creation epochs against one lazily cached
-  `date +%s` per pass without an extra `zfs get creation` batch. Also owns
-  deletion with safety rechecks, the divergence contract, live re-planning
-  after a `-d` destroy, and reusable run-scoped plan scratch files.
-  `zxfer_publish_snapshot_transfer_plan` is the only writer of the published
-  plan; a seed receive records its new anchor through it
+  range, capped divergence summary, file-backed `-d` `delete<TAB>PATH` records,
+  and the pass delete-plan manifest on stdout). Deferred malformed-identity
+  failures still report at the dataset boundary. Lazy pass-level creation-time
+  batching (`zxfer_prepare_snapshot_delete_creation_state` /
+  `zxfer_query_snapshot_creation_batch`) queries `zfs get -H -o name,value -p
+  creation` in `<=128`-path batches only when `-d` actually schedules deletions
+  and caches results in shell memory (`g_zxfer_snapshot_creation_cache`)
+  alongside one lazily cached `date +%s` epoch per pass for pure-shell rollback
+  eligibility and `-g` grandfather protection (zero `zfs get` on no-ops or
+  send-only runs, and zero extra AWK pass). Also owns deletion with safety
+  rechecks, the divergence contract, live re-planning after a `-d` destroy, and
+  reusable run-scoped plan scratch files. `zxfer_publish_snapshot_transfer_plan`
+  is the only writer of the published plan; a seed receive records its new
+  anchor through it
 - [../src/zxfer_replication.sh](../src/zxfer_replication.sh): the pass roots,
   `-m` preparation (mount checks, source unmounts, snapshot, rediscovery) and
   Solaris/illumos SMF service stopping, restart, and exit recovery
@@ -419,23 +424,25 @@ one `ZXFER_REPLICATION_ITERATION_AWK` pass (handling empty and single-dataset
 queues in-shell). `zxfer_prepare_snapshot_plans` then runs one single-pass
 `ZXFER_SNAPSHOT_PLAN_AWK` invocation over the raw oldest-first source cache and
 the destination cache under subshell `umask 077`, writing `BASE.N.p` (prepared
-plan) for each queued dataset with checked `close()` calls. The planner
-iterates oldest-first source rows in reverse in `END` (retiring the separate
-`zxfer_reverse_file_lines`, keyed sort, and `.s` slice files), computes the
-`deleted_dest_newer_snapshots` flag directly into summary line 7, and emits
-ordered `delete<TAB>PATH[<TAB>EPOCH]` rows carrying the creation epoch gathered
-during `-d` discovery (`zfs list -Hpr -o name,guid,creation -t snapshot`).
-Plans retain exact common/pending identities and ordered deletion records on
-disk, followed by a fixed-order summary block (range endpoints, destroy
-argument, destination presence, source count, divergence count, and
-`deleted_dest_newer_snapshots`) and an explicit completion marker at EOF.
-Whole-line reads preserve empty values and literal record tabs without shell
-evaluation. The loader rejects partial blocks, invalid counts/presence and
-trailing data, and starts no AWK process for a prepared plan. Under `-g`,
-`zxfer_enforce_grandfather_protection_for_plan` validates each plan's tagged
-delete epochs in-shell against one lazily cached `date +%s` epoch per pass,
-eliminating the separate `zfs get creation` batch and creation-verdict AWK
-pass. The destroy argument retains the reverse deletion order and remains one
+plan) for each queued dataset with checked `close()` calls and capturing the
+pass delete-plan manifest (`g_zxfer_snapshot_delete_plans`) on stdout. The
+planner iterates oldest-first source rows in reverse in `END` (retiring the
+separate `zxfer_reverse_file_lines`, keyed sort, and `.s` slice files) and
+emits ordered `delete<TAB>PATH` rows. Plans retain exact common/pending
+identities and ordered deletion records on disk, followed by a fixed-order
+six-line summary block (range endpoints, destroy argument, destination
+presence, source count, and divergence count) and an explicit completion marker
+at EOF. Whole-line reads preserve empty values and literal record tabs without
+shell evaluation. The loader rejects partial blocks, invalid counts/presence
+and trailing data, and starts no AWK process for a prepared plan. When `-d`
+actually schedules deletions (and either a common snapshot or `-g` is active),
+`zxfer_prepare_snapshot_delete_creation_state` lazily batches eligible pass
+delete plans into `<=128`-path `zfs get -H -o name,value -p creation` queries
+once per pass into `g_zxfer_snapshot_creation_cache` and evaluates rollback
+eligibility and `-g` protection in-shell against one lazily cached `date +%s`
+epoch per pass (reused across `-g` preflight, later datasets, and
+`zxfer_delete_snaps` with zero extra AWK pass and zero `zfs get` on no-ops).
+The destroy argument retains the reverse deletion order and remains one
 command.
 
 Preflight and execution load the same immutable plans without launching a
@@ -792,12 +799,11 @@ flowchart TD
 `zxfer_get_zfs_list()` delegates to one unified owner,
 `zxfer_run_snapshot_discovery()`, which owns the initial source and destination
 view used by later delete, seed, send, and property decisions. Snapshot records
-stay identity-aware at this layer: source listings use
-`zfs list -Hr -o name,guid -t snapshot`, destination listings use
-`zfs list -Hr -o name,guid -t snapshot` (or `zfs list -Hpr -o name,guid,creation -t snapshot`
-when `-d` is active so deletion epochs travel with discovery), and destination
-records are normalized by rewriting only the leading destination dataset prefix
-(stripping the 3rd creation column for diffing while the raw cache keeps it).
+stay identity-aware at this layer: both source and destination listings use
+`zfs list -Hr -o name,guid -t snapshot` (keeping recursive discovery restricted
+to fast-stat properties so OpenZFS stays on `ZFS_ITER_SIMPLE` /
+`dsl_dataset_fast_stat()` even under `-d`), and destination records are
+normalized by rewriting only the leading destination dataset prefix.
 
 For eligible recursive runs — local sources and remote-origin `-O` pulls
 alike — `zxfer_run_snapshot_discovery()` attempts a clean no-op proof before
@@ -883,7 +889,7 @@ still overlaps.
 flowchart TD
     A["zxfer_get_zfs_list() -> zxfer_run_snapshot_discovery()"] --> B{"Fast recursive no-op proof eligible?"}
     B -- "yes" --> C["Start one background source name,guid snapshot producer"]
-    C --> D["Run foreground destination listing once (name,guid or -d name,guid,creation), normalize, and sort into reusable run-root files"]
+    C --> D["Run foreground destination listing once (fast-stat name,guid), normalize, and sort into reusable run-root files"]
     D --> E["Wait for fast source producer and compare sorted files with cmp -s"]
     E --> F{"Sorted identity records are identical?"}
     F -- "yes" --> F1["Validate producer result and check sorted source file for snapshots"]
@@ -918,7 +924,7 @@ flowchart TD
     C --> D["Load common snapshot, first/final pending records and capped divergence summary"]
     D --> D1["Refuse destination snapshots that share a source snapshot's name but not its guid, unless -d and -F are both set (then warn and converge)"]
     D1 --> E{"-d enabled?"}
-    E -- "yes" --> F["Read ordered delete records; enforce -g protection in-shell using discovery creation epochs, then issue one destroy"]
+    E -- "yes" --> F["Read ordered delete records; lazily batch/reuse creation times in-shell for rollback eligibility and -g protection, then issue one destroy"]
     E -- "no" --> G{"Property pass required?"}
     F --> G
     G -- "yes" --> H["Run zxfer_transfer_properties() under failure_stage property transfer: collect source properties, check -o against the initial source, create a missing destination or plan and apply property changes, and buffer -k metadata when enabled; then failure_stage replication again"]

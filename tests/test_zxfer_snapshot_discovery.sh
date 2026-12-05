@@ -1068,36 +1068,28 @@ test_fast_recursive_noop_compares_the_whole_unterminated_source_record() {
 	done
 }
 
-test_write_destination_snapshot_list_to_files_requests_creation_epochs_only_with_d() {
+test_write_destination_snapshot_list_to_files_keeps_fast_stat_properties_even_with_d() {
 	raw_file="$TEST_TMPDIR/dest_d_raw.txt"
 	sorted_file="$TEST_TMPDIR/dest_d_sorted.txt"
 	DEST_LIST_LOG="$TEST_TMPDIR/dest_d_list.log"
 
-	: >"$DEST_LIST_LOG"
-	(
-		g_option_d_delete_destination_snapshots=0
-		DEST_LIST_STDOUT="backup/dst/src@snap1${ZXFER_TAB}111"
-		zxfer_test_stub_destination_listing
-		zxfer_write_destination_snapshot_list_to_files "$raw_file" "$sorted_file"
-	)
-	assertEquals "Without -d, destination listing must keep list -Hr -o name,guid." \
-		"list -Hr -o name,guid -t snapshot backup/dst/src" "$(cat "$DEST_LIST_LOG")"
-	assertEquals "Without -d, normalized output keeps name@snap<TAB>guid." \
-		"tank/src@snap1	111" "$(cat "$sorted_file")"
-
-	: >"$DEST_LIST_LOG"
-	(
-		g_option_d_delete_destination_snapshots=1
-		DEST_LIST_STDOUT="backup/dst/src@snap1${ZXFER_TAB}111${ZXFER_TAB}1700000001"
-		zxfer_test_stub_destination_listing
-		zxfer_write_destination_snapshot_list_to_files "$raw_file" "$sorted_file"
-	)
-	assertEquals "With -d, destination listing must request parsable creation epochs (-Hpr -o name,guid,creation)." \
-		"list -Hpr -o name,guid,creation -t snapshot backup/dst/src" "$(cat "$DEST_LIST_LOG")"
-	assertEquals "Raw destination cache must retain the 3rd creation column under -d." \
-		"backup/dst/src@snap1	111	1700000001" "$(cat "$raw_file")"
-	assertEquals "Normalized destination diff file must strip the 3rd creation column for comm/cmp." \
-		"tank/src@snap1	111" "$(cat "$sorted_file")"
+	# Both with and without -d, recursive destination discovery must stay on
+	# fast-stat properties (-Hr -o name,guid) so OpenZFS preserves ZFS_ITER_SIMPLE.
+	for delete_flag in 0 1; do
+		: >"$DEST_LIST_LOG"
+		(
+			g_option_d_delete_destination_snapshots=$delete_flag
+			DEST_LIST_STDOUT="backup/dst/src@snap1${ZXFER_TAB}111"
+			zxfer_test_stub_destination_listing
+			zxfer_write_destination_snapshot_list_to_files "$raw_file" "$sorted_file"
+		)
+		assertEquals "Destination listing with -d=$delete_flag must keep list -Hr -o name,guid." \
+			"list -Hr -o name,guid -t snapshot backup/dst/src" "$(cat "$DEST_LIST_LOG")"
+		assertEquals "Raw destination cache keeps name@snap<TAB>guid (-d=$delete_flag)." \
+			"backup/dst/src@snap1	111" "$(cat "$raw_file")"
+		assertEquals "Normalized output keeps name@snap<TAB>guid (-d=$delete_flag)." \
+			"tank/src@snap1	111" "$(cat "$sorted_file")"
+	done
 }
 
 test_try_fast_recursive_noop_discovery_reports_compare_failures() {
@@ -2526,10 +2518,8 @@ normalize|backup/dst|tank/src||backup/dst/child@snap2,backup/dst@snap1|tank/src/
 normalize|tank/dst|tank/dst||tank/dst@snapB,tank/dst@snapA|tank/dst@snapA,tank/dst@snapB
 normalize|backup/dst|tank/src||backup/dst/backup/dst/child@snap2=222,backup/dst@snap1=111|tank/src/backup/dst/child@snap2=222,tank/src@snap1=111
 normalize|backup/dst|tank/src||backup/dst-old@snap1,backup/dst@snap1|backup/dst-old@snap1,tank/src@snap1
-normalize|backup/dst|tank/src||backup/dst@snap1=111=1700000001,backup/dst/child@snap2=222=1700000002|tank/src/child@snap2=222,tank/src@snap1=111
 stream|backup/dst/src|tank/src|/replica$|backup/dst/src@snapA,backup/dst/src/replica@snapB|tank/src@snapA
 stream|backup/dst|tank/src||backup/dst@snapA|tank/src@snapA
-stream|backup/dst|tank/src|/replica$|backup/dst@snapA=111=1700000001,backup/dst/replica@snapB=222=1700000002|tank/src@snapA=111
 EOF
 }
 

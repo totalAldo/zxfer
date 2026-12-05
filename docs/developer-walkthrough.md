@@ -56,9 +56,9 @@ same relative mapping, and each dataset gets its own snapshot and property plan.
    in one loop, retaining the first parent's diagnostic if absence stays unproven.
    Discovery has one owner, `zxfer_run_snapshot_discovery`, which allocates and
    truncates reusable run-root scratch files, overlaps the background source
-   producer with one foreground destination listing (listing `name,guid,creation`
-   under `-d` so grandfather protection needs no extra `zfs get creation` batch),
-   and evaluates the eligible fast recursive no-op proof before falling back to
+   producer with one foreground destination listing (always keeping recursive
+   destination discovery on fast-stat `name,guid` so OpenZFS stays on
+   `ZFS_ITER_SIMPLE`), and evaluates the eligible fast recursive no-op proof before falling back to
    full creation-order source discovery on a mismatch while reusing the already
    completed destination listing and its pre-sorted normalized file when `-x`
    is unset. Delta processing
@@ -89,20 +89,20 @@ same relative mapping, and each dataset gets its own snapshot and property plan.
    the same time; it is not simply a collection of independent background jobs.
 4. **Plan snapshots.** `zxfer_inspect_delete_snap` in
    [snapshot planning](../src/zxfer_snapshot_plan.sh) loads the prepared
-   name-and-GUID comparison as a common snapshot, first/final pending records,
-   and whether `-d` deletes newer destination snapshots.
-   Exact pending identities and ordered deletions (carrying their `-d` creation
-   epochs from discovery) stay in the private plan file;
-   an ordered whole-line summary ends with a checked completion marker, so
-   loading needs no AWK process. The divergence summary retains a count and up
-   to three examples. A GUID-less row is recorded during preparation
-   and refused here with its original status; `-g` refuses it during preflight.
-   Here `@one` is the shared anchor and `@two` needs transfer. Destination
-   deletion is a separate, guarded action; `-g` protection checks each delete
-   record's discovery-captured creation epoch in-shell against one lazily cached
-   `date +%s` epoch per pass. A
-   same-named snapshot with a different GUID is divergence, not an incremental
-   anchor.
+   name-and-GUID comparison as a common snapshot and first/final pending
+   records. Exact pending identities and ordered deletions stay in the private
+   plan file; an ordered whole-line summary ends with a checked completion
+   marker, so loading needs no AWK process. The divergence summary retains a
+   count and up to three examples. A GUID-less row is recorded during
+   preparation and refused here with its original status; `-g` refuses it
+   during preflight. Here `@one` is the shared anchor and `@two` needs
+   transfer. Destination deletion is a separate, guarded action; when `-d`
+   actually schedules deletions (and either a common snapshot or `-g` is
+   active), `zxfer_prepare_snapshot_delete_creation_state` lazily batches
+   `zfs get -H -o name,value -p creation` once per pass into shell memory and
+   evaluates rollback eligibility and `-g` protection in-shell against one
+   lazily cached `date +%s` epoch per pass. A same-named snapshot with a
+   different GUID is divergence, not an incremental anchor.
    Live re-planning consumes the retained listing file only after a successful
    listing. Runtime owns file allocation and reuse; the dataset modules retain
    the paths and decide when their contents can be used.

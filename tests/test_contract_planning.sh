@@ -167,6 +167,20 @@ test_identical_source_and_destination_is_a_proven_noop() {
 	planning_assert_no_send_receive
 	assertFalse "existing datasets must not get a creation-attempt notice" \
 		"grep -Fq 'attempting creation before continuing recursive replication.' '$CASE_DIR/zxfer.stderr'"
+
+	# A -d -g clean no-op must keep the exact same 2 fast-stat name,guid
+	# listings (OpenZFS ZFS_ITER_SIMPLE) with zero creation queries.
+	: >"$ZFS_LOG"
+	planning_run_recursive "$FIXTURE_DIR/noop" -d -g 30
+	assertEquals "-d -g clean no-op should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
+		0 $?
+	planning_assert_log_has_line \
+		"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
+	assertEquals "a -d -g clean no-op must still cost only the two fast-stat proof listings" \
+		2 "$(wc -l <"$ZFS_LOG" | tr -d ' ')"
+	assertFalse "a -d -g clean no-op must never request creation epochs" \
+		"grep -q 'creation' '$ZFS_LOG'"
+	planning_assert_no_mutations
 }
 
 # Invariant (current dry-run contract, pinned 2026-06): -n issues ZERO zfs
@@ -515,9 +529,11 @@ test_delete_option_live_destroys_only_extra_destination_snapshot() {
 	assertFalse "an up-to-date destination must not be sent to" \
 		"grep -q '^send ' '$ZFS_LOG'"
 	planning_assert_log_has_line \
-		"list -Hpr -o name,guid,creation -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
-	assertFalse "-d deletion planning should read creation epochs from discovery without zfs get" \
-		"grep -q '^get -H -o name,value -p creation ' '$ZFS_LOG'"
+		"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
+	assertFalse "recursive destination discovery must never request creation (preserves OpenZFS ZFS_ITER_SIMPLE)" \
+		"grep -q '^list .*,creation' '$ZFS_LOG'"
+	assertTrue "deletion planning should lazily query candidate creation times" \
+		"grep -q '^get -H -o name,value -p creation $ZXFER_MOCKBIN_DEST_MAPPED_ROOT@' '$ZFS_LOG'"
 	assertTrue "-v must identify the extra snapshot using its actual destination path" \
 		"grep -Fqx '  $ZXFER_MOCKBIN_DEST_MAPPED_ROOT@snap9 (GUID: 9999900009000000007)' '$CASE_DIR/zxfer.stdout'"
 }
@@ -534,8 +550,6 @@ test_recursive_target_only_datasets_do_not_block_synchronization() {
 			>>"$STATE_DIR/dst_datasets.list"
 		printf '%s@keep\t9999910000000000007\n%s/child@keep\t9999910000000000008\n' \
 			"$l_target_only_dest" "$l_target_only_dest" >>"$STATE_DIR/dst_snapshots.list"
-		printf '%s@keep\t9999910000000000007\t1700000001\n%s/child@keep\t9999910000000000008\t1700000002\n' \
-			"$l_target_only_dest" "$l_target_only_dest" >>"$STATE_DIR/dst_snapshots_creation.list"
 		set --
 		case $l_target_only_mode in
 		delete) set -- -d ;;
@@ -1521,38 +1535,34 @@ test_delete_option_rechecks_the_source_before_deleting_every_destination_snapsho
 	planning_assert_no_mutations
 }
 
-# Invariant (-d, fail closed): a failed creation-epoch destination listing or
-# destroy stops the run with that zfs call's status and diagnostic, and no
-# destroy starts.
+# Invariant (-d, fail closed): a failed creation-time query or destroy stops
+# the run with that zfs call's status and diagnostic, and no destroy starts.
 test_delete_failures_keep_the_zfs_status_and_diagnostic() {
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/noop" delete_failures
 	planning_add_extra_destination_snapshot
 
 	for l_delfail_case in \
-		"list -Hpr -o name,guid,creation -t snapshot *|5|snapshot discovery|Failed to retrieve snapshot list from the destination." \
-		"destroy *|6|replication|Error when executing command."; do
+		"get -H -o name,value -p creation *|5|Failed to query destination snapshot creation times while planning snapshot deletions." \
+		"destroy *|6|Error when executing command."; do
 		l_delfail_match=${l_delfail_case%%|*}
 		l_delfail_rest=${l_delfail_case#*|}
 		l_delfail_status=${l_delfail_rest%%|*}
-		l_delfail_rest=${l_delfail_rest#*|}
-		l_delfail_stage=${l_delfail_rest%%|*}
 		: >"$ZFS_LOG"
 		blackbox_run_with_fault zfs 1 "$l_delfail_match" "$l_delfail_status" \
 			"Permission denied (publickey)." planning_run_recursive "$STATE_DIR" -d
 		l_run_status=$?
 		assertEquals "a failed [$l_delfail_match] must keep its status; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
 			"$l_delfail_status" "$l_run_status"
-		planning_assert_failure_report "$l_delfail_stage" "${l_delfail_rest#*|}"
+		planning_assert_failure_report replication "${l_delfail_rest#*|}"
 		assertTrue "the zfs diagnostic must reach stderr [$l_delfail_match]" \
 			"grep -Fqx 'Permission denied (publickey).' '$CASE_DIR/zxfer.stderr'"
 		planning_assert_no_mutations
 	done
 }
 
-# Invariant (-d, names with spaces): the creation-epoch destination listing,
-# the destroy and the re-list after it pass a dataset name holding a space as
-# one argument.
+# Invariant (-d, names with spaces): the creation-time query, the destroy and
+# the re-list after it pass a dataset name holding a space as one argument.
 test_delete_option_keeps_dataset_names_with_spaces_whole() {
 	planning_use_fixture_roots "srcpool/my data" "$ZXFER_MOCKBIN_DEST_ROOT" \
 		"$ZXFER_MOCKBIN_DEST_ROOT/my data"
@@ -1567,7 +1577,7 @@ test_delete_option_keeps_dataset_names_with_spaces_whole() {
 	assertEquals "-d over names with spaces should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
 		0 "$l_run_status"
 	for l_spaces_argv in \
-		"[list] [-Hpr] [-o] [name,guid,creation] [-t] [snapshot] [$l_spaces_root] " \
+		"[get] [-H] [-o] [name,value] [-p] [creation] [$l_spaces_root@snap3] [$l_spaces_root@snap9] " \
 		"[destroy] [$l_spaces_root@snap9] " \
 		"[list] [-H] [-d] [1] [-o] [name,guid] [-t] [snapshot] [$l_spaces_root] "; do
 		assertTrue "zfs must get [$l_spaces_argv]; argv: $(cat "$ARGV_LOG")" \

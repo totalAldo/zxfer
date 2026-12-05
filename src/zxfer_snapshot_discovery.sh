@@ -72,20 +72,18 @@
 # Discovery stages at most one flat snapshot record file per side inside the
 # 0700 run-private temp root: g_zxfer_source_snapshot_record_cache_file
 # ("dataset@snapshot<TAB>guid", oldest first in creation order) and
-# g_zxfer_destination_snapshot_record_cache_file ("dataset@snapshot<TAB>guid"
-# or "dataset@snapshot<TAB>guid<TAB>creation" under -d). Those files are the
-# snapshot-record index that per-dataset planning reads. Spent transient
-# scratch files are truncated in-shell and removed once when zxfer_trap_exit
-# deletes the run root.
+# g_zxfer_destination_snapshot_record_cache_file ("dataset@snapshot<TAB>guid").
+# Those files are the snapshot-record index that per-dataset planning reads.
+# Spent transient scratch files are truncated in-shell and removed once when
+# zxfer_trap_exit deletes the run root.
 
 ################################################################################
 # SOURCE AND DESTINATION LISTING COMMANDS AND PRODUCERS
 ################################################################################
 
-# Awk program over snapshot records (dataset@snapshot<TAB>guid[<TAB>creation]).
-# Strips any optional 3rd creation column so diffing compares exact name/guid
-# identities. When ZXFER_AWK_DESTINATION_DATASET is set, a record for it or a
-# descendant is rewritten to the same path under ZXFER_AWK_INITIAL_SOURCE. When
+# Awk program over snapshot records (dataset@snapshot<TAB>guid). When
+# ZXFER_AWK_DESTINATION_DATASET is set, a record for it or a descendant is
+# rewritten to the same path under ZXFER_AWK_INITIAL_SOURCE. When
 # ZXFER_AWK_EXCLUDE_PATTERN is set, records whose dataset matches it are
 # dropped. Inputs travel through ENVIRON so awk -v never interprets backslash
 # escapes (such as \. in -x patterns).
@@ -98,13 +96,6 @@ BEGIN {
 }
 {
 	record = $0
-	tab_pos = index(record, "\t")
-	if (tab_pos > 0) {
-		rest = substr(record, tab_pos + 1)
-		tab2 = index(rest, "\t")
-		if (tab2 > 0)
-			record = substr(record, 1, tab_pos + tab2 - 1)
-	}
 	if (destination_dataset != "" && index(record, destination_dataset) == 1) {
 		suffix = substr(record, length(destination_dataset) + 1)
 		if (substr(suffix, 1, 1) == "@" || substr(suffix, 1, 1) == "/")
@@ -499,8 +490,8 @@ zxfer_write_source_snapshot_list_to_file() {
 	g_source_snapshot_list_pid=$g_last_background_pid
 }
 
-# Purpose: Rewrite a destination snapshot listing to source paths, strip any
-# optional creation column, optionally drop -x matches, and byte-sort in place.
+# Purpose: Rewrite a destination snapshot listing to source paths, optionally
+# drop -x matches, and byte-sort in place.
 # Usage: zxfer_normalize_destination_snapshot_list DEST_DATASET INPUT OUTPUT
 # [EXCLUDE_PATTERN]; OUTPUT gets the byte-sorted name@snap<TAB>guid records
 # that comm or cmp compares with the source listing.
@@ -583,11 +574,11 @@ zxfer_publish_destination_dataset_inventory() {
 # sorted form.
 # Usage: zxfer_write_destination_snapshot_list_to_files RAW SORTED [EXCLUDE];
 # a missing destination root leaves both files empty and sets
-# g_zxfer_destination_listing_root_missing=1 (0 when present). With -d,
-# requests parsable creation epochs (-Hpr -o name,guid,creation) so planning
-# evaluates deletion age and rollback eligibility without separate zfs get
-# queries. A -T listing that ssh could not deliver (status 255) stops the run
-# with that status.
+# g_zxfer_destination_listing_root_missing=1 (0 when present). Always lists
+# only fast-stat properties (-Hr -o name,guid) so OpenZFS stays on its
+# ZFS_ITER_SIMPLE / dsl_dataset_fast_stat() fast path; -d/-g creation times are
+# queried lazily only for snapshots actually scheduled for destruction. A -T
+# listing that ssh could not deliver (status 255) stops the run with that status.
 zxfer_write_destination_snapshot_list_to_files() {
 	l_dest_list_raw_file=$1
 	l_dest_list_sorted_file=$2
@@ -600,14 +591,14 @@ zxfer_write_destination_snapshot_list_to_files() {
 		zxfer-destination-listing-err ||
 		zxfer_throw_error "Failed to allocate the destination snapshot listing error file." "$?"
 	g_zxfer_destination_listing_error_file=$g_zxfer_runtime_artifact_path_result
-	if [ "${g_option_d_delete_destination_snapshots:-0}" -eq 1 ]; then
-		set -- list -Hpr -o name,guid,creation -t snapshot "$l_dest_list_dataset"
-	else
-		set -- list -Hr -o name,guid -t snapshot "$l_dest_list_dataset"
-	fi
-	zxfer_trace_zfs_command_for_role "Running command" destination "$@"
+	# Keep recursive destination discovery restricted to fast-stat properties
+	# (name,guid): in OpenZFS, requesting non-fast properties like creation
+	# disables ZFS_ITER_SIMPLE / dsl_dataset_fast_stat() and forces per-snapshot
+	# ZAP property lookups across the entire destination tree even on no-ops.
+	zxfer_trace_zfs_command_for_role "Running command" destination \
+		list -Hr -o name,guid -t snapshot "$l_dest_list_dataset"
 	if zxfer_run_zfs_cmd_capturing_stderr destination "$g_zxfer_destination_listing_error_file" \
-		"$@" >|"$l_dest_list_raw_file"; then
+		list -Hr -o name,guid -t snapshot "$l_dest_list_dataset" >|"$l_dest_list_raw_file"; then
 		zxfer_set_destination_existence_cache_entry "$l_dest_list_dataset" 1
 		# Pass on any warnings of a successful listing.
 		if [ -s "$g_zxfer_destination_listing_error_file" ]; then
@@ -1404,7 +1395,7 @@ zxfer_run_snapshot_discovery() {
 #
 # zxfer relies on `zfs list` in machine-readable mode (`-H`), recursive dataset
 # traversal (`-r`) where needed, identity-aware output during initial discovery
-# (`-o name,guid`, plus `,creation` with `-p` under `-d` on the destination),
+# (`-o name,guid`, keeping OpenZFS on its `ZFS_ITER_SIMPLE` fast path),
 # snapshot-only listing (`-t snapshot`), and ascending creation-order sorting
 # for per-dataset snapshot discovery on the source side. The fast recursive
 # no-op proof uses the same identity-aware records without the creation-order

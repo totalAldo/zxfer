@@ -84,28 +84,28 @@ tank/src@two<TAB>102
 1
 2
 0
-0
 __ZXFER_SNAPSHOT_PLAN__
 ```
 
-Summary line 7 is the `0`/`1` `deleted_dest_newer_snapshots` flag (whether `-d`
-deletes a destination snapshot positioned after the last common snapshot).
 Prepared plans live in `BASE.POSITION.p` (written in one single-pass
 `ZXFER_SNAPSHOT_PLAN_AWK` invocation over the oldest-first source cache and
 destination cache; live rechecks reuse the same algorithm against the retained
-raw source cache). Each `delete<TAB>PATH[<TAB>EPOCH]` row carries the
-destination snapshot's creation epoch collected during `-d` discovery
-(`zfs list -Hpr -o name,guid,creation -t snapshot`), so `-g` grandfather
-protection validates deletion candidates in-shell against one lazily cached
-`date +%s` epoch per pass without an extra `zfs get creation` batch. The shell
-loads summaries without another AWK process, rejecting missing values, invalid
-counts or presence, wrong completion markers, and trailing data. An identity
-failure ends with `error` instead of a summary. Preflight and execution read
-the same plans. No plan is published when preparation fails, and loading a
-draft never changes the active transfer plan. Verbose-only `skip` rows are
-reported after divergence enforcement during dataset execution, so `-g`
-preflight does not duplicate them. They never authorize sends, deletes or
-adoption of an older live anchor.
+raw source cache). In batch mode, `ZXFER_SNAPSHOT_PLAN_AWK` also emits one
+delete-manifest row (`PLAN_FILE<TAB>HAS_SOURCE_HAS_DIVERGED<TAB>COMMON_DEST`)
+per dataset with planned deletions so `zxfer_prepare_snapshot_delete_creation_state`
+lazily batches `zfs get -H -o name,value -p creation` in `<=128`-path chunks
+once per pass into `g_zxfer_snapshot_creation_cache` and evaluates rollback
+eligibility and `-g` grandfather protection in-shell against one lazily cached
+`date +%s` epoch per pass (keeping recursive discovery on fast-stat
+`name,guid` so OpenZFS preserves `ZFS_ITER_SIMPLE`). The shell loads summaries
+without another AWK process, rejecting missing values, invalid counts or
+presence, wrong completion markers, and trailing data. An identity failure ends
+with `error` instead of a summary. Preflight and execution read the same plans.
+No plan is published when preparation fails, and loading a draft never changes
+the active transfer plan. Verbose-only `skip` rows are reported after
+divergence enforcement during dataset execution, so `-g` preflight does not
+duplicate them. They never authorize sends, deletes or adoption of an older
+live anchor.
 
 Fields are tab-separated, including the name and GUID inside a snapshot
 record. A delete candidate is not authorization to delete: option checks,
