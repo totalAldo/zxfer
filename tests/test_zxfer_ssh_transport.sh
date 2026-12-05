@@ -354,10 +354,7 @@ EOF
 
 zxfer_test_run_ssh_command_mode() {
 	(
-		zxfer_throw_error() {
-			printf 'throw: %s\n' "$1"
-			exit 3
-		}
+		zxfer_test_stub_throw_error_to_stdout exit 3 'throw: '
 		if [ "$1" = publish ]; then
 			zxfer_publish_prepared_ssh_shell_command_for_host_or_throw "$2" "$3"
 		else
@@ -1198,23 +1195,50 @@ test_open_ssh_control_sockets_overlaps_masters_only_in_batch_mode() {
 	zxfer_test_remote_host_fixture_setup || return
 	fake_ssh="$TEST_TMPDIR/fake_ssh_open_order"
 	order_log="$TEST_TMPDIR/open_order.log"
-	cat >"$fake_ssh" <<'EOF'
-#!/bin/sh
+	origin_started="$TEST_TMPDIR/open_order.origin"
+	target_started="$TEST_TMPDIR/open_order.target"
+	zxfer_test_write_script "$fake_ssh" <<'EOF'
 for l_arg in "$@"; do
 	l_host=$l_arg
 done
 printf 'start %s\n' "$l_host" >>"$ORDER_LOG"
-sleep 1
+case "$l_host" in
+origin.example)
+	: >"$ORIGIN_STARTED"
+	if [ "$TEST_BATCH_MODE" = yes ]; then
+		l_wait_count=0
+		while [ ! -f "$TARGET_STARTED" ] && [ "$l_wait_count" -lt 60 ]; do
+			l_wait_count=$((l_wait_count + 1))
+			sleep 0.05 2>/dev/null || sleep 1
+		done
+	else
+		sleep 0.15 2>/dev/null || sleep 1
+	fi
+	;;
+target.example)
+	: >"$TARGET_STARTED"
+	if [ "$TEST_BATCH_MODE" = yes ]; then
+		l_wait_count=0
+		while [ ! -f "$ORIGIN_STARTED" ] && [ "$l_wait_count" -lt 60 ]; do
+			l_wait_count=$((l_wait_count + 1))
+			sleep 0.05 2>/dev/null || sleep 1
+		done
+	fi
+	;;
+esac
 printf 'end %s\n' "$l_host" >>"$ORDER_LOG"
 EOF
-	chmod +x "$fake_ssh"
 
 	# Print the start/end order of both master opens under BatchMode=$1.
 	zxfer_test_open_order() {
 		: >"$order_log"
+		rm -f "$origin_started" "$target_started"
 		(
 			ORDER_LOG=$order_log
-			export ORDER_LOG
+			ORIGIN_STARTED=$origin_started
+			TARGET_STARTED=$target_started
+			TEST_BATCH_MODE=$1
+			export ORDER_LOG ORIGIN_STARTED TARGET_STARTED TEST_BATCH_MODE
 			ZXFER_SSH_BATCH_MODE=$1
 			g_cmd_ssh=$fake_ssh
 			g_ssh_supports_control_sockets=1

@@ -45,18 +45,9 @@ SH
 }
 
 write_fake_suite() {
-	l_fake_suite_path=$1
-	l_fake_suite_marker=$2
-	cat >"$l_fake_suite_path" <<EOF
-#!/bin/sh
-printf '%s\n' "$l_fake_suite_marker" >>"\${FAKE_SUITE_LOG:?}"
-exit 0
-EOF
-}
-
-write_fake_suite_with_body() {
-	l_fake_suite_path=$1
-	cat >"$l_fake_suite_path"
+	zxfer_test_write_script "$1" \
+		"printf '%s\\n' \"$2\" >>\"\${FAKE_SUITE_LOG:?}\"" \
+		'exit 0'
 }
 
 # Generate named fake functions at test runtime. Keeping the definitions out of
@@ -72,44 +63,39 @@ write_fake_named_suite() {
 		fail "Invalid fake suite marker: $l_fake_suite_marker"
 		;;
 	esac
+	for l_fake_test_name in "$@"; do
+		case "$l_fake_test_name" in
+		test*) ;;
+		*) fail "Invalid fake test name: $l_fake_test_name" ;;
+		esac
+		case "$l_fake_test_name" in
+		'' | [!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_]* | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*)
+			fail "Invalid fake test name: $l_fake_test_name"
+			;;
+		esac
+	done
 	{
-		printf '%s\n' '#!/bin/sh'
 		for l_fake_test_name in "$@"; do
-			case "$l_fake_test_name" in
-			test*) ;;
-			*) fail "Invalid fake test name: $l_fake_test_name" ;;
-			esac
-			case "$l_fake_test_name" in
-			'' | [!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_]* | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*)
-				fail "Invalid fake test name: $l_fake_test_name"
-				;;
-			esac
-			printf '%s() {\n' "$l_fake_test_name"
-			printf '\t:\n'
-			printf '%s\n' '}'
+			printf '%s() {\n\t:\n}\n' "$l_fake_test_name"
 		done
 		printf "FAKE_NAMED_SUITE_MARKER='%s'\n" "$l_fake_suite_marker"
-		printf '%s\n' 'printf "%s" "$FAKE_NAMED_SUITE_MARKER" >>"${FAKE_SUITE_LOG:?}"'
-		printf '%s\n' 'printf ":%s" "$@" >>"${FAKE_SUITE_LOG:?}"'
-		printf '%s\n' 'printf "\n" >>"${FAKE_SUITE_LOG:?}"'
-	} >"$l_fake_suite_path"
-	chmod +x "$l_fake_suite_path"
+		printf '%s\n' \
+			'printf "%s" "$FAKE_NAMED_SUITE_MARKER" >>"${FAKE_SUITE_LOG:?}"' \
+			'printf ":%s" "$@" >>"${FAKE_SUITE_LOG:?}"' \
+			'printf "\n" >>"${FAKE_SUITE_LOG:?}"'
+	} | zxfer_test_write_script "$l_fake_suite_path"
 }
 
 write_fake_test_shell() {
-	l_fake_shell_path=$1
-	cat >"$l_fake_shell_path" <<'EOF'
-#!/bin/sh
+	zxfer_test_write_script "$1" <<'EOF'
 printf '%s\n' "$@" >>"${FAKE_TEST_SHELL_LOG:?}"
 exec /bin/sh "$@"
 EOF
-	chmod +x "$l_fake_shell_path"
 }
 
 test_run_shunit_tests_runs_explicit_suite_directly_by_default() {
 	l_suite_path="$TEST_TMPDIR/default-suite.sh"
 	write_fake_suite "$l_suite_path" "direct-default"
-	chmod +x "$l_suite_path"
 
 	output=$(
 		env -i \
@@ -131,19 +117,10 @@ test_run_shunit_tests_runs_explicit_suite_directly_by_default() {
 
 test_run_shunit_tests_lists_suites_and_named_tests_without_running_them() {
 	l_suite_path="$TEST_TMPDIR/listable-suite.sh"
-	{
-		printf '%s\n' '#!/bin/sh'
-		printf '%s\n' 'test_first_case() {'
-		printf '\t:\n'
-		printf '%s\n' '}'
-		printf '%s\n' 'helper_case() {'
-		printf '\t:\n'
-		printf '%s\n' '}'
-		printf '%s\n' 'test_second_case() {'
-		printf '\t:\n'
-		printf '%s\n' '}'
-	} >"$l_suite_path"
-	chmod +x "$l_suite_path"
+	zxfer_test_write_script "$l_suite_path" \
+		'test_first_case() {' '	:' '}' \
+		'helper_case() {' '	:' '}' \
+		'test_second_case() {' '	:' '}'
 
 	suite_output=$("$RUN_SHUNIT_TESTS_BIN" --list-suites "$l_suite_path")
 	compat_suite_output=$("$RUN_SHUNIT_TESTS_BIN" --list "$l_suite_path")
@@ -168,7 +145,6 @@ test_run_shunit_tests_list_tests_requires_one_explicit_suite() {
 	l_second_suite="$TEST_TMPDIR/list-second-suite.sh"
 	write_fake_suite "$l_first_suite" "list-first"
 	write_fake_suite "$l_second_suite" "list-second"
-	chmod +x "$l_first_suite" "$l_second_suite"
 
 	capture_case() {
 		FAKE_SUITE_LOG="$FAKE_SUITE_LOG" \
@@ -324,7 +300,6 @@ test_run_shunit_tests_rejects_named_tests_without_one_suite() {
 	l_second_suite="$TEST_TMPDIR/named-second-suite.sh"
 	write_fake_suite "$l_first_suite" "named-first"
 	write_fake_suite "$l_second_suite" "named-second"
-	chmod +x "$l_first_suite" "$l_second_suite"
 
 	zxfer_test_capture_subshell env FAKE_SUITE_LOG="$FAKE_SUITE_LOG" "$RUN_SHUNIT_TESTS_BIN" --test test_case "$l_first_suite" "$l_second_suite"
 
@@ -339,7 +314,6 @@ test_run_shunit_tests_rejects_named_tests_without_one_suite() {
 test_run_shunit_tests_rejects_non_positive_and_nonnumeric_jobs() {
 	l_suite_path="$TEST_TMPDIR/jobs-suite.sh"
 	write_fake_suite "$l_suite_path" "jobs"
-	chmod +x "$l_suite_path"
 
 	zxfer_test_capture_subshell "$RUN_SHUNIT_TESTS_BIN" --jobs 0 "$l_suite_path"
 
@@ -361,7 +335,6 @@ test_run_shunit_tests_rejects_non_positive_and_nonnumeric_jobs() {
 test_run_shunit_tests_limits_explicit_jobs_to_runnable_suite_count() {
 	l_suite_path="$TEST_TMPDIR/clamped-jobs-suite.sh"
 	write_fake_suite "$l_suite_path" "clamped"
-	chmod +x "$l_suite_path"
 
 	output=$(
 		FAKE_SUITE_LOG="$FAKE_SUITE_LOG" \
@@ -380,41 +353,37 @@ test_run_shunit_tests_replays_parallel_output_in_suite_order() {
 	l_slow_suite="$TEST_TMPDIR/slow-suite.sh"
 	l_fast_suite="$TEST_TMPDIR/fast-suite.sh"
 
-	write_fake_suite_with_body "$l_slow_suite" <<'EOF'
-#!/bin/sh
-	printf '%s\n' "slow-start"
-	printf '%s\n' "slow-start" >>"${FAKE_SUITE_LOG:?}"
-	: >"${FAKE_SUITE_STARTED:?}"
-	l_wait_count=0
-	while [ ! -f "${FAKE_SUITE_RELEASE:?}" ] && [ "$l_wait_count" -lt 5 ]; do
-		l_wait_count=$((l_wait_count + 1))
-		sleep 1
-	done
-	if [ ! -f "${FAKE_SUITE_RELEASE:?}" ]; then
-		printf '%s\n' "slow-timeout" >&2
-		exit 9
-	fi
-	printf '%s\n' "slow-end"
-	printf '%s\n' "slow-end" >>"${FAKE_SUITE_LOG:?}"
+	zxfer_test_write_script "$l_slow_suite" <<'EOF'
+printf '%s\n' "slow-start"
+printf '%s\n' "slow-start" >>"${FAKE_SUITE_LOG:?}"
+: >"${FAKE_SUITE_STARTED:?}"
+l_wait_count=0
+while [ ! -f "${FAKE_SUITE_RELEASE:?}" ] && [ "$l_wait_count" -lt 100 ]; do
+	l_wait_count=$((l_wait_count + 1))
+	sleep 0.05 2>/dev/null || sleep 1
+done
+if [ ! -f "${FAKE_SUITE_RELEASE:?}" ]; then
+	printf '%s\n' "slow-timeout" >&2
+	exit 9
+fi
+printf '%s\n' "slow-end"
+printf '%s\n' "slow-end" >>"${FAKE_SUITE_LOG:?}"
 EOF
-	chmod +x "$l_slow_suite"
 
-	write_fake_suite_with_body "$l_fast_suite" <<'EOF'
-#!/bin/sh
-	l_wait_count=0
-	while [ ! -f "${FAKE_SUITE_STARTED:?}" ] && [ "$l_wait_count" -lt 10 ]; do
-		l_wait_count=$((l_wait_count + 1))
-		sleep 1
-	done
-	if [ ! -f "${FAKE_SUITE_STARTED:?}" ]; then
-		printf '%s\n' "fast-missed-slow" >&2
-		exit 7
-	fi
-	: >"${FAKE_SUITE_RELEASE:?}"
-	printf '%s\n' "fast-sees-slow"
-	printf '%s\n' "fast-sees-slow" >>"${FAKE_SUITE_LOG:?}"
+	zxfer_test_write_script "$l_fast_suite" <<'EOF'
+l_wait_count=0
+while [ ! -f "${FAKE_SUITE_STARTED:?}" ] && [ "$l_wait_count" -lt 200 ]; do
+	l_wait_count=$((l_wait_count + 1))
+	sleep 0.05 2>/dev/null || sleep 1
+done
+if [ ! -f "${FAKE_SUITE_STARTED:?}" ]; then
+	printf '%s\n' "fast-missed-slow" >&2
+	exit 7
+fi
+: >"${FAKE_SUITE_RELEASE:?}"
+printf '%s\n' "fast-sees-slow"
+printf '%s\n' "fast-sees-slow" >>"${FAKE_SUITE_LOG:?}"
 EOF
-	chmod +x "$l_fast_suite"
 
 	output=$(
 		FAKE_SUITE_LOG="$FAKE_SUITE_LOG" \
@@ -447,43 +416,37 @@ test_run_shunit_tests_reuses_parallel_slots_when_newer_suite_finishes_first() {
 	l_third_started="$TEST_TMPDIR/slot-reuse.third-started"
 	rm -f "$l_first_started" "$l_third_started"
 
-	write_fake_suite_with_body "$l_first_suite" <<'EOF'
-#!/bin/sh
-	: >"${FAKE_SUITE_STARTED:?}"
-	l_wait_count=0
-	while [ ! -f "${FAKE_SUITE_RELEASE:?}" ] && [ "$l_wait_count" -lt 5 ]; do
-		l_wait_count=$((l_wait_count + 1))
-		sleep 1
-	done
-	if [ ! -f "${FAKE_SUITE_RELEASE:?}" ]; then
-		printf '%s\n' "slot-reuse-timeout" >&2
-		exit 9
-	fi
-	printf '%s\n' "slot-one-done"
+	zxfer_test_write_script "$l_first_suite" <<'EOF'
+: >"${FAKE_SUITE_STARTED:?}"
+l_wait_count=0
+while [ ! -f "${FAKE_SUITE_RELEASE:?}" ] && [ "$l_wait_count" -lt 100 ]; do
+	l_wait_count=$((l_wait_count + 1))
+	sleep 0.05 2>/dev/null || sleep 1
+done
+if [ ! -f "${FAKE_SUITE_RELEASE:?}" ]; then
+	printf '%s\n' "slot-reuse-timeout" >&2
+	exit 9
+fi
+printf '%s\n' "slot-one-done"
 EOF
-	chmod +x "$l_first_suite"
 
-	write_fake_suite_with_body "$l_second_suite" <<'EOF'
-#!/bin/sh
-	l_wait_count=0
-	while [ ! -f "${FAKE_SUITE_STARTED:?}" ] && [ "$l_wait_count" -lt 5 ]; do
-		l_wait_count=$((l_wait_count + 1))
-		sleep 1
-	done
-	if [ ! -f "${FAKE_SUITE_STARTED:?}" ]; then
-		printf '%s\n' "slot-reuse-missed-first" >&2
-		exit 7
-	fi
-	printf '%s\n' "slot-two-done"
+	zxfer_test_write_script "$l_second_suite" <<'EOF'
+l_wait_count=0
+while [ ! -f "${FAKE_SUITE_STARTED:?}" ] && [ "$l_wait_count" -lt 100 ]; do
+	l_wait_count=$((l_wait_count + 1))
+	sleep 0.05 2>/dev/null || sleep 1
+done
+if [ ! -f "${FAKE_SUITE_STARTED:?}" ]; then
+	printf '%s\n' "slot-reuse-missed-first" >&2
+	exit 7
+fi
+printf '%s\n' "slot-two-done"
 EOF
-	chmod +x "$l_second_suite"
 
-	write_fake_suite_with_body "$l_third_suite" <<'EOF'
-#!/bin/sh
-	: >"${FAKE_SUITE_RELEASE:?}"
-	printf '%s\n' "slot-three-done"
+	zxfer_test_write_script "$l_third_suite" <<'EOF'
+: >"${FAKE_SUITE_RELEASE:?}"
+printf '%s\n' "slot-three-done"
 EOF
-	chmod +x "$l_third_suite"
 
 	output=$(
 		FAKE_SUITE_STARTED="$l_first_started" \
@@ -502,22 +465,20 @@ test_run_shunit_tests_streams_serial_output_when_jobs_is_one() {
 	l_output_path="$TEST_TMPDIR/serial-stream.output"
 	l_status_path="$TEST_TMPDIR/serial-stream.status"
 
-	write_fake_suite_with_body "$l_suite_path" <<'EOF'
-#!/bin/sh
-	printf '%s\n' "serial-start"
-	: >"${FAKE_SUITE_STARTED:?}"
-	l_wait_count=0
-	while [ ! -f "${FAKE_SUITE_RELEASE:?}" ] && [ "$l_wait_count" -lt 5 ]; do
-		l_wait_count=$((l_wait_count + 1))
-		sleep 1
-	done
-	if [ ! -f "${FAKE_SUITE_RELEASE:?}" ]; then
-		printf '%s\n' "serial-timeout" >&2
-		exit 9
-	fi
-	printf '%s\n' "serial-end"
+	zxfer_test_write_script "$l_suite_path" <<'EOF'
+printf '%s\n' "serial-start"
+: >"${FAKE_SUITE_STARTED:?}"
+l_wait_count=0
+while [ ! -f "${FAKE_SUITE_RELEASE:?}" ] && [ "$l_wait_count" -lt 100 ]; do
+	l_wait_count=$((l_wait_count + 1))
+	sleep 0.05 2>/dev/null || sleep 1
+done
+if [ ! -f "${FAKE_SUITE_RELEASE:?}" ]; then
+	printf '%s\n' "serial-timeout" >&2
+	exit 9
+fi
+printf '%s\n' "serial-end"
 EOF
-	chmod +x "$l_suite_path"
 
 	(
 		FAKE_SUITE_STARTED="$FAKE_SUITE_STARTED" \
@@ -529,7 +490,8 @@ EOF
 
 	l_saw_live_output=1
 	l_wait_count=0
-	while [ "$l_wait_count" -lt "$RUN_SHUNIT_TESTS_WAIT_LIMIT" ]; do
+	l_wait_ticks=$((RUN_SHUNIT_TESTS_WAIT_LIMIT * 20))
+	while [ "$l_wait_count" -lt "$l_wait_ticks" ]; do
 		if [ -f "$FAKE_SUITE_STARTED" ]; then
 			case "$(cat "$l_output_path" 2>/dev/null || true)" in
 			*"serial-start"*)
@@ -539,7 +501,7 @@ EOF
 			esac
 		fi
 		l_wait_count=$((l_wait_count + 1))
-		sleep 1
+		sleep 0.05 2>/dev/null || sleep 1
 	done
 
 	assertEquals "Serial execution should stream suite output before the suite finishes when --jobs 1 is selected." \
@@ -560,19 +522,8 @@ test_run_shunit_tests_preserves_last_failed_suite_status_in_parallel() {
 	l_first_suite="$TEST_TMPDIR/first-fail-suite.sh"
 	l_second_suite="$TEST_TMPDIR/second-fail-suite.sh"
 
-	write_fake_suite_with_body "$l_first_suite" <<'EOF'
-#!/bin/sh
-	printf '%s\n' "first-fail"
-	exit 3
-EOF
-	chmod +x "$l_first_suite"
-
-	write_fake_suite_with_body "$l_second_suite" <<'EOF'
-#!/bin/sh
-	printf '%s\n' "second-fail"
-	exit 7
-EOF
-	chmod +x "$l_second_suite"
+	zxfer_test_write_script "$l_first_suite" "printf '%s\\n' 'first-fail'" 'exit 3'
+	zxfer_test_write_script "$l_second_suite" "printf '%s\\n' 'second-fail'" 'exit 7'
 
 	zxfer_test_capture_subshell "$RUN_SHUNIT_TESTS_BIN" --jobs 2 "$l_first_suite" "$l_second_suite"
 
@@ -619,7 +570,6 @@ test_run_shunit_tests_uses_zxfer_test_shell_for_non_executable_suites_in_paralle
 test_run_shunit_tests_rejects_missing_zxfer_test_shell() {
 	l_suite_path="$TEST_TMPDIR/missing-shell-suite.sh"
 	write_fake_suite "$l_suite_path" "missing-shell"
-	chmod +x "$l_suite_path"
 
 	zxfer_test_capture_subshell env ZXFER_TEST_SHELL="$TEST_TMPDIR/does-not-exist" FAKE_SUITE_LOG="$FAKE_SUITE_LOG" "$RUN_SHUNIT_TESTS_BIN" "$l_suite_path"
 
@@ -672,19 +622,73 @@ test_test_helper_keeps_domain_fixtures_opt_in() {
 	/bin/sh -c '
 		TESTS_DIR=$1
 		. "$1/test_helper.sh"
-		if command -v zxfer_test_render_current_backup_metadata_contents >/dev/null 2>&1 ||
+		if command -v zxfer_property_test_table_add >/dev/null 2>&1 ||
 			command -v zxfer_test_write_env_fake_ssh >/dev/null 2>&1; then
 			exit 1
 		fi
-		. "$1/helpers/backup_fixtures.sh"
+		. "$1/helpers/property_fixtures.sh"
 		. "$1/helpers/fake_tool_fixtures.sh"
-		command -v zxfer_test_render_current_backup_metadata_contents >/dev/null 2>&1 &&
+		command -v zxfer_property_test_table_add >/dev/null 2>&1 &&
 			command -v zxfer_test_write_env_fake_ssh >/dev/null 2>&1
 	' sh "$TESTS_DIR"
 	l_status=$?
 
-	assertEquals "Domain-specific backup and fake-tool fixtures should load only after a suite explicitly sources them." \
+	assertEquals "Domain-specific property and fake-tool fixtures should load only after a suite explicitly sources them." \
 		0 "$l_status"
+}
+
+test_lifecycle_write_script_and_throw_error_stub_helpers() {
+	l_inline_script="$TEST_TMPDIR/helper-inline.sh"
+	l_stdin_script="$TEST_TMPDIR/helper-stdin.sh"
+	l_chmod_log="$TEST_TMPDIR/helper-write-script-chmod.log"
+	# shellcheck disable=SC2016  # Literal script body expanded when executed.
+	zxfer_test_write_script "$l_inline_script" 'printf "inline:%s\n" "$1"'
+	zxfer_test_write_script "$l_stdin_script" <<'EOF'
+printf 'stdin:%s\n' "$1"
+EOF
+	assertEquals "inline:ok" "$("$l_inline_script" ok)"
+	assertEquals "stdin:ok" "$("$l_stdin_script" ok)"
+
+	l_fail_status=0
+	/bin/sh -c '
+		. "$1/helpers/lifecycle.sh"
+		chmod_log=$2
+		cat() { return 73; }
+		chmod() { : >"$chmod_log"; }
+		zxfer_test_write_script "$3" </dev/null
+	' sh "$TESTS_DIR" "$l_chmod_log" "$TEST_TMPDIR/helper-fail.sh" || l_fail_status=$?
+	assertEquals "zxfer_test_write_script should preserve write failures before chmod." 73 "$l_fail_status"
+	assertFalse "zxfer_test_write_script should not chmod after a write failure." "[ -e \"$l_chmod_log\" ]"
+
+	while IFS=';' read -r l_mode l_arg1 l_arg2 l_throw_msg l_throw_code l_want_status l_want_out; do
+		capture_case() {
+			if [ -n "$l_arg2" ]; then
+				zxfer_test_stub_throw_error_to_stdout "$l_mode" "$l_arg1" "$l_arg2"
+			elif [ -n "$l_arg1" ]; then
+				zxfer_test_stub_throw_error_to_stdout "$l_mode" "$l_arg1"
+			elif [ -n "$l_mode" ]; then
+				zxfer_test_stub_throw_error_to_stdout "$l_mode"
+			else
+				zxfer_test_stub_throw_error_to_stdout
+			fi
+			if [ -n "$l_throw_code" ]; then
+				zxfer_throw_error "$l_throw_msg" "$l_throw_code"
+			else
+				zxfer_throw_error "$l_throw_msg"
+			fi
+		}
+		zxfer_test_capture_subshell capture_case
+		assertEquals "throw stub status [$l_mode]" "$l_want_status" "$ZXFER_TEST_CAPTURE_STATUS"
+		assertEquals "throw stub output [$l_mode]" "$l_want_out" "$ZXFER_TEST_CAPTURE_OUTPUT"
+	done <<'EOF'
+;;;boom;9;1;boom
+status;;;boom;9;9;boom
+status;throw=;;boom;9;9;throw=boom
+pipe-status;;;boom;6;6;boom|6
+pipe-status;;;boom;;1;boom|
+status-prefix;error=;;boom;41;41;error=41:boom
+exit;7;throw: ;boom;9;7;throw: boom
+EOF
 }
 
 test_fake_tool_fixture_returns_write_failure_before_chmod() {
@@ -760,11 +764,11 @@ status=0'
 # data.
 # Usage: wait_for_nonempty_file FILE; returns 1 on timeout.
 wait_for_nonempty_file() {
-	l_wait_remaining=$RUN_SHUNIT_TESTS_WAIT_LIMIT
+	l_wait_remaining=$((RUN_SHUNIT_TESTS_WAIT_LIMIT * 20))
 	while [ ! -s "$1" ]; do
 		[ "$l_wait_remaining" -gt 0 ] || return 1
 		l_wait_remaining=$((l_wait_remaining - 1))
-		sleep 1
+		sleep 0.05 2>/dev/null || sleep 1
 	done
 }
 
@@ -773,7 +777,7 @@ wait_for_nonempty_file() {
 # Usage: live_pids_in FILE...
 live_pids_in() {
 	l_live_pids=$(cat "$@" 2>/dev/null)
-	l_live_remaining=5
+	l_live_remaining=100
 	while :; do
 		l_live_left=
 		for l_live_pid in $l_live_pids; do
@@ -784,7 +788,7 @@ live_pids_in() {
 			break
 		fi
 		l_live_remaining=$((l_live_remaining - 1))
-		sleep 1
+		sleep 0.05 2>/dev/null || sleep 1
 	done
 	printf '%s\n' "${l_live_left# }"
 }
@@ -798,10 +802,9 @@ live_pids_in() {
 test_run_shunit_tests_reports_each_finished_suite_at_once() {
 	set --
 	for l_quick_index in 1 2 3 4 5 6; do
-		printf '%s\n' '#!/bin/sh' 'sleep 0.3 2>/dev/null || :' \
-			"printf '%s\\n' quick-$l_quick_index >>\"\${FAKE_SUITE_LOG:?}\"" \
-			>"$TEST_TMPDIR/quick-suite-$l_quick_index.sh"
-		chmod +x "$TEST_TMPDIR/quick-suite-$l_quick_index.sh"
+		zxfer_test_write_script "$TEST_TMPDIR/quick-suite-$l_quick_index.sh" \
+			'sleep 0.3 2>/dev/null || :' \
+			"printf '%s\\n' quick-$l_quick_index >>\"\${FAKE_SUITE_LOG:?}\""
 		set -- "$@" "$TEST_TMPDIR/quick-suite-$l_quick_index.sh"
 	done
 
@@ -837,19 +840,29 @@ test_run_shunit_tests_starts_known_slow_suites_first_with_more_than_one_job() {
 	l_order_dir="$TEST_TMPDIR/slow-first"
 	rm -rf "$l_order_dir"
 	mkdir -p "$l_order_dir"
-	# aaa holds its slot for a second, so bbb can start only after the
-	# slow suite has recorded its start.
-	printf '%s\n' '#!/bin/sh' 'printf "%s\n" aaa >>"${FAKE_SUITE_LOG:?}"' \
-		'sleep 1' >"$l_order_dir/test_aaa_fast.sh"
-	printf '%s\n' '#!/bin/sh' 'printf "%s\n" bbb >>"${FAKE_SUITE_LOG:?}"' \
-		>"$l_order_dir/test_bbb_fast.sh"
-	printf '%s\n' '#!/bin/sh' 'printf "%s\n" slow >>"${FAKE_SUITE_LOG:?}"' \
-		>"$l_order_dir/$l_slow_name"
-	chmod +x "$l_order_dir"/*.sh
+	l_slow_started="$l_order_dir/slow.started"
+	# In parallel mode aaa holds its slot until the slow suite records its start
+	# (bounded so a broken scheduler still finishes and fails the order check).
+	zxfer_test_write_script "$l_order_dir/test_aaa_fast.sh" <<'EOF'
+printf "%s\n" aaa >>"${FAKE_SUITE_LOG:?}"
+if [ -n "${FAKE_SLOW_STARTED:-}" ]; then
+	l_wait_count=0
+	while [ ! -f "$FAKE_SLOW_STARTED" ] && [ "$l_wait_count" -lt 40 ]; do
+		l_wait_count=$((l_wait_count + 1))
+		sleep 0.05 2>/dev/null || sleep 1
+	done
+fi
+EOF
+	zxfer_test_write_script "$l_order_dir/test_bbb_fast.sh" \
+		'printf "%s\n" bbb >>"${FAKE_SUITE_LOG:?}"'
+	zxfer_test_write_script "$l_order_dir/$l_slow_name" \
+		'printf "%s\n" slow >>"${FAKE_SUITE_LOG:?}"' \
+		'[ -z "${FAKE_SLOW_STARTED:-}" ] || : >"$FAKE_SLOW_STARTED"'
 	set -- "$l_order_dir/test_aaa_fast.sh" "$l_order_dir/test_bbb_fast.sh" \
 		"$l_order_dir/$l_slow_name"
 
-	output=$(FAKE_SUITE_LOG="$FAKE_SUITE_LOG" "$RUN_SHUNIT_TESTS_BIN" --jobs 2 "$@")
+	output=$(FAKE_SUITE_LOG="$FAKE_SUITE_LOG" FAKE_SLOW_STARTED="$l_slow_started" \
+		"$RUN_SHUNIT_TESTS_BIN" --jobs 2 "$@")
 	parallel_starts=$(tr '\n' ' ' <"$FAKE_SUITE_LOG")
 	: >"$FAKE_SUITE_LOG"
 	FAKE_SUITE_LOG="$FAKE_SUITE_LOG" "$RUN_SHUNIT_TESTS_BIN" --jobs 1 "$@" >/dev/null
@@ -876,15 +889,13 @@ test_run_shunit_tests_watchdog_stops_a_stalled_suite_and_continues() {
 	l_next_suite="$TEST_TMPDIR/after-stall-suite.sh"
 	l_stalled_pids="$TEST_TMPDIR/stalled-suite.pids"
 	rm -f "$l_stalled_pids"
-	write_fake_suite_with_body "$l_stalled_suite" <<'EOS'
-#!/bin/sh
+	zxfer_test_write_script "$l_stalled_suite" <<'EOS'
 printf '%s\n' "stalled-start"
 sleep 30 &
 printf '%s %s\n' "$$" "$!" >"${STALLED_PIDS:?}"
 wait
 EOS
 	write_fake_suite "$l_next_suite" "after-stall"
-	chmod +x "$l_stalled_suite" "$l_next_suite"
 
 	l_start=$(date +%s)
 	output=$(STALLED_PIDS="$l_stalled_pids" FAKE_SUITE_LOG="$FAKE_SUITE_LOG" \
@@ -924,20 +935,17 @@ test_run_shunit_tests_term_stops_running_suites_and_exits_143() {
 	l_output="$TEST_TMPDIR/term-runner.output"
 	rm -rf "$l_stubborn_pids" "$l_plain_pids" "$l_runner_tmpdir"
 	mkdir -p "$l_runner_tmpdir"
-	write_fake_suite_with_body "$l_stubborn_suite" <<'EOS'
-#!/bin/sh
+	zxfer_test_write_script "$l_stubborn_suite" <<'EOS'
 trap '' TERM
 sleep 60 &
 printf '%s %s\n' "$$" "$!" >"${STUBBORN_PIDS:?}"
 wait
 EOS
-	write_fake_suite_with_body "$l_plain_suite" <<'EOS'
-#!/bin/sh
+	zxfer_test_write_script "$l_plain_suite" <<'EOS'
 sleep 60 &
 printf '%s %s\n' "$$" "$!" >"${PLAIN_PIDS:?}"
 wait
 EOS
-	chmod +x "$l_stubborn_suite" "$l_plain_suite"
 
 	STUBBORN_PIDS="$l_stubborn_pids" PLAIN_PIDS="$l_plain_pids" \
 		TMPDIR="$l_runner_tmpdir" \
@@ -977,7 +985,6 @@ test_run_shunit_tests_skip_tool_suites_runs_only_product_suites() {
 	for l_skip_name in test_ci_fake test_generate_solaris_manpage test_run_fake \
 		test_validate test_zxfer_fake; do
 		write_fake_suite "$l_skip_dir/$l_skip_name.sh" "$l_skip_name"
-		chmod +x "$l_skip_dir/$l_skip_name.sh"
 	done
 
 	listing=$("$RUN_SHUNIT_TESTS_BIN" --skip-tool-suites --list-suites "$l_skip_dir"/*.sh)
@@ -997,7 +1004,6 @@ test_run_shunit_tests_skip_tool_suites_runs_only_product_suites() {
 test_run_shunit_tests_rejects_a_non_numeric_suite_timeout() {
 	l_suite_path="$TEST_TMPDIR/timeout-option-suite.sh"
 	write_fake_suite "$l_suite_path" "timeout-option"
-	chmod +x "$l_suite_path"
 
 	option_output=$("$RUN_SHUNIT_TESTS_BIN" --suite-timeout soon "$l_suite_path" 2>&1)
 	option_status=$?
@@ -1021,7 +1027,6 @@ test_run_shunit_tests_checks_names_and_numbers_as_ascii_in_a_utf8_locale() {
 	l_e_acute=$(printf '\303\251')
 	l_suite_path="$TEST_TMPDIR/utf8-suite.sh"
 	write_fake_suite "$l_suite_path" "utf8"
-	chmod +x "$l_suite_path"
 
 	jobs_output=$(FAKE_SUITE_LOG=$FAKE_SUITE_LOG LC_ALL=en_US.UTF-8 \
 		"$RUN_SHUNIT_TESTS_BIN" --jobs "$l_roman_six" "$l_suite_path" 2>&1)

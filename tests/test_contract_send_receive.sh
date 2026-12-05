@@ -674,7 +674,7 @@ test_post_seed_property_pass_reconciles_every_seeded_dataset_after_the_receives(
 	planning_add_parallel_source_discovery_fixtures
 	planning_write_mock_parallel "$MOCKBIN_DIR/parallel" ||
 		fail "Unable to write the mock parallel helper."
-	planning_delay_canned_zfs_receive "$D/child2" 1
+	planning_delay_canned_zfs_receive "$D/child2" 0.4
 	planning_run_zxfer "$STATE_DIR" -j 2 -P -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
 	assertEquals "-j 2 -P over missing children should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
@@ -763,7 +763,8 @@ sendrecv_setup_nested_jobs_env() {
 # to its receive's END line). Every dataset sends its own increment once.
 test_parallel_jobs_start_a_descendant_as_soon_as_its_own_ancestor_is_done() {
 	sendrecv_setup_nested_jobs_env nested_jobs
-	planning_delay_canned_zfs_receive "$D/child1" 4
+	planning_delay_canned_zfs_receive "$D/child1" 4 \
+		"send -I $S/child2/sub@snap2 $S/child2/sub@snap3"
 
 	sendrecv_run_zxfer "$JOB_TMP_DIR" "$STATE_DIR" -j 2 -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
@@ -831,7 +832,7 @@ test_parallel_jobs_check_a_converged_destination_only_after_its_receive() {
 	if ! mkdir -p "$JOB_TMP_DIR" || ! chmod 700 "$JOB_TMP_DIR"; then
 		fail "Unable to create the per-run temp root."
 	fi
-	planning_delay_canned_zfs_receive "$D" 1
+	planning_delay_canned_zfs_receive "$D" 0.4
 
 	sendrecv_run_zxfer "$JOB_TMP_DIR" "$STATE_DIR" -V -j 2 -d -F -R "$S" \
 		"$ZXFER_MOCKBIN_DEST_ROOT"

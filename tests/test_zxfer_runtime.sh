@@ -980,10 +980,7 @@ test_get_temp_file_throws_when_mktemp_fails() {
 			mktemp() {
 				return 1
 			}
-			zxfer_throw_error() {
-				printf '%s\n' "$1"
-				exit 1
-			}
+			zxfer_test_stub_throw_error_to_stdout
 			zxfer_get_temp_file
 		)
 	)

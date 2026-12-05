@@ -615,10 +615,7 @@ test_zxfer_capture_remote_probe_output_throws_before_staging_or_running_ssh() {
 				zxfer_ensure_runtime_artifact_file() {
 					printf 'staged\n'
 				}
-				zxfer_throw_error() {
-					printf 'throw: %s\n' "$1"
-					exit 7
-				}
+				zxfer_test_stub_throw_error_to_stdout exit 7 'throw: '
 				zxfer_capture_remote_probe_output "$l_capture_spec" "'true'" source
 			) 2>&1
 		)
@@ -639,10 +636,7 @@ test_zxfer_capture_remote_probe_output_rethrows_tempfile_allocation_failures() {
 			zxfer_create_runtime_artifact_file() {
 				return 1
 			}
-			zxfer_throw_error() {
-				printf 'message=%s\n' "$1" >&2
-				exit 1
-			}
+			zxfer_test_stub_throw_error_to_stdout exit 1 'message='
 			zxfer_capture_remote_probe_output "origin.example" "'sh' '-c' 'printf ok'" source
 		) 2>&1
 	)
@@ -767,10 +761,7 @@ err_line1=Running remote probe [origin: origin.example]: 'true'" "$output"
 				[ "$1" != record ] || return 0
 				printf 'ssh ran\n'
 			}
-			zxfer_throw_error() {
-				printf 'throw=%s:%s\n' "${2:-1}" "$1"
-				exit "${2:-1}"
-			}
+			zxfer_test_stub_throw_error_to_stdout status-prefix 'throw='
 			zxfer_capture_remote_probe_output "origin.example" "'true'" source
 		) 2>&1
 	)

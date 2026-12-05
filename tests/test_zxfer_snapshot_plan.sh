@@ -188,10 +188,7 @@ test_prepare_snapshot_delete_creation_state_stops_after_a_failed_full_batch() {
 				printf '%s\n' "$#" >>"$log_file"
 				return 28
 			}
-			zxfer_throw_error() {
-				printf '%s\n' "$1"
-				exit "${2:-1}"
-			}
+			zxfer_test_stub_throw_error_to_stdout status
 			prepare_test_delete_creation_state "$delete_list"
 		)
 	) || status=$?
@@ -224,10 +221,7 @@ backup/a\tb@old	100'
 		(
 			stub_creation_rows "backup/dst@common	200"
 			zxfer_write_runtime_artifact_file() { return 47; }
-			zxfer_throw_error() {
-				printf '%s\n' "$1"
-				exit "${2:-1}"
-			}
+			zxfer_test_stub_throw_error_to_stdout status
 			prepare_test_delete_creation_state "backup/dst@old"
 		)
 	) || reset_status=$?
@@ -298,10 +292,7 @@ backup/dst@older"
 		unknown_output=$(
 			(
 				stub_creation_rows "$unknown_rows"
-				zxfer_throw_error() {
-					printf '%s\n' "$1"
-					exit 1
-				}
+				zxfer_test_stub_throw_error_to_stdout
 				prepare_test_delete_creation_state "backup/dst@snap1"
 				printf 'unreachable\n'
 			)
@@ -315,10 +306,7 @@ backup/dst@older"
 	unreadable_status=0
 	unreadable_output=$(
 		(
-			zxfer_throw_error() {
-				printf '%s\n' "$1"
-				exit 1
-			}
+			zxfer_test_stub_throw_error_to_stdout
 			zxfer_prepare_snapshot_delete_creation_state "$TEST_TMPDIR/missing.plan"
 		)
 	) || unreadable_status=$?
@@ -346,10 +334,7 @@ test_grandfather_policy_fails_closed_when_the_current_time_is_unknown() {
 			date() {
 				printf '%s\n' "%s"
 			}
-			zxfer_throw_error() {
-				printf '%s\n' "$1"
-				exit 1
-			}
+			zxfer_test_stub_throw_error_to_stdout
 			prepare_test_delete_creation_state "backup/dst@snap1"
 			printf 'unreachable\n'
 		)
@@ -644,10 +629,7 @@ test_plan_dataset_snapshots_preserves_awk_failures() {
 	output=$(
 		(
 			g_cmd_awk=$failing_awk
-			zxfer_throw_error() {
-				printf '%s\n' "$1"
-				exit "${2:-1}"
-			}
+			zxfer_test_stub_throw_error_to_stdout status
 			zxfer_plan_dataset_snapshots "tank/src" "backup/dst"
 			printf 'planned\n'
 		)
@@ -916,10 +898,7 @@ test_live_destination_planning_stops_on_partial_listing_failures() {
 				return 42
 			}
 			zxfer_plan_dataset_snapshots() { printf 'unexpected planning\n'; }
-			zxfer_throw_error() {
-				printf '%s\n' "$1"
-				exit "${2:-1}"
-			}
+			zxfer_test_stub_throw_error_to_stdout status
 			if [ "$operation" = reconcile ]; then
 				zxfer_reconcile_live_destination_snapshot_state tank/current
 			else
@@ -1158,10 +1137,7 @@ EOF
 		l_nonempty_status=0
 		zxfer_all_destination_snapshot_delete_is_safe "tank/nonempty" || l_nonempty_status=$?
 		printf 'nonempty=%s\n' "$l_nonempty_status"
-		zxfer_throw_error() {
-			printf 'THROW:%s:%s\n' "${2:-1}" "$1"
-			exit "${2:-1}"
-		}
+		zxfer_test_stub_throw_error_to_stdout status-prefix 'THROW:'
 		zxfer_all_destination_snapshot_delete_is_safe "tank/fail"
 	) >"$TEST_TMPDIR/delete_safe_v.stdout" 2>"$TEST_TMPDIR/delete_safe_v.stderr"
 	l_run_status=$?

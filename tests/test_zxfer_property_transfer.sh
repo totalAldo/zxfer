@@ -763,13 +763,17 @@ test_property_planners_accept_large_lists_without_exporting_values() {
 		"$l_files_before" "$g_zxfer_profile_runtime_artifact_files_created"
 }
 
+zxfer_property_test_stub_throw_with_summary() {
+	zxfer_throw_error() {
+		printf '%s|%s|<%s>\n' "$1" "$2" "$g_zxfer_property_plan_summary_result"
+		exit "$2"
+	}
+}
+
 test_property_input_allocation_and_write_failures_publish_no_plan() {
 	(
 		zxfer_ensure_runtime_artifact_file() { return 37; }
-		zxfer_throw_error() {
-			printf '%s|%s|<%s>\n' "$1" "$2" "$g_zxfer_property_plan_summary_result"
-			exit "$2"
-		}
+		zxfer_property_test_stub_throw_with_summary
 		g_zxfer_property_plan_summary_result=stale
 		zxfer_property_test_plan 1 "" "" 0 volume "" "" ""
 	) >"$TEST_TMPDIR/plan-allocation.out"
@@ -780,10 +784,7 @@ test_property_input_allocation_and_write_failures_publish_no_plan() {
 		g_zxfer_property_input_file=$g_zxfer_run_tmp_root
 		# Keep this fault at the input writer rather than allocating a new path.
 		zxfer_ensure_runtime_artifact_file() { g_zxfer_runtime_artifact_path_result=$1; }
-		zxfer_throw_error() {
-			printf '%s|%s|<%s>\n' "$1" "$2" "$g_zxfer_property_plan_summary_result"
-			exit "$2"
-		}
+		zxfer_property_test_stub_throw_with_summary
 		g_zxfer_property_plan_summary_result=stale
 		zxfer_property_test_plan 1 "" "" 0 volume "" "" ""
 	) >"$TEST_TMPDIR/plan-write.out"
@@ -900,10 +901,7 @@ test_property_plan_output_allocation_and_write_failures_clear_publication() {
 			[ "$2" != property-plan ] || return 43
 			g_zxfer_runtime_artifact_path_result=$1
 		}
-		zxfer_throw_error() {
-			printf '%s|%s|<%s>\n' "$1" "$2" "$g_zxfer_property_plan_summary_result"
-			exit "$2"
-		}
+		zxfer_property_test_stub_throw_with_summary
 		g_zxfer_property_plan_summary_result=stale
 		zxfer_property_test_plan 1 "" "" 0 volume "" "" ""
 	) >"$TEST_TMPDIR/output-allocation.out"
@@ -914,10 +912,7 @@ test_property_plan_output_allocation_and_write_failures_clear_publication() {
 		g_zxfer_property_plan_file=$g_zxfer_run_tmp_root
 		# Keep this fault at the output writer rather than allocating a new path.
 		zxfer_ensure_runtime_artifact_file() { g_zxfer_runtime_artifact_path_result=$1; }
-		zxfer_throw_error() {
-			printf '%s|%s|<%s>\n' "$1" "$2" "$g_zxfer_property_plan_summary_result"
-			exit "$2"
-		}
+		zxfer_property_test_stub_throw_with_summary
 		g_zxfer_property_plan_summary_result=stale
 		zxfer_property_test_plan 1 "" "" 0 volume "" "" ""
 	) >"$TEST_TMPDIR/output-write.out"
@@ -1040,10 +1035,7 @@ test_create_destination_dataset_stops_before_any_create_when_the_child_override_
 			}
 			zxfer_resolve_parent_property_plan() { return 6; }
 			zxfer_run_destination_zfs_cmd() { printf 'unexpected zfs %s\n' "$*"; }
-			zxfer_throw_error() {
-				printf '%s|%s\n' "$1" "$2"
-				exit "$2"
-			}
+			zxfer_test_stub_throw_error_to_stdout pipe-status
 			zxfer_property_test_create 0 "" "compression=lz4=override" filesystem "" \
 				"backup/dst/child" "readonly"
 		)
@@ -1283,10 +1275,7 @@ test_property_owner_preserves_parent_guards_and_failure_ordering() {
 			}
 			zxfer_run_destination_zfs_cmd() { printf '%s\n' "$*"; }
 			zxfer_capture_backup_metadata_for_completed_transfer() { :; }
-			zxfer_throw_error() {
-				printf '%s|%s\n' "$1" "$2"
-				exit "$2"
-			}
+			zxfer_test_stub_throw_error_to_stdout pipe-status
 			zxfer_transfer_properties tank/src/child
 		) >"$TEST_TMPDIR/owner-$l_owner_test_mode.out"
 		l_owner_test_status=$?
@@ -1330,10 +1319,7 @@ test_property_owner_stops_before_capture_when_the_action_file_cannot_be_loaded()
 		zxfer_load_property_plan() { return 1; }
 		zxfer_run_destination_zfs_cmd() { printf 'unexpected mutation\n'; }
 		zxfer_capture_backup_metadata_for_completed_transfer() { printf 'unexpected capture\n'; }
-		zxfer_throw_error() {
-			printf '%s|%s\n' "$1" "$2"
-			exit "${2:-1}"
-		}
+		zxfer_test_stub_throw_error_to_stdout pipe-status
 		zxfer_transfer_properties tank/src
 	) >"$TEST_TMPDIR/missing-action-file.out"
 	l_owner_test_status=$?
@@ -1709,10 +1695,7 @@ backup/dst/badvol"
 		zxfer_find_property_row "$g_zxfer_property_batch_plan_index" tank/src
 		l_pos=${g_zxfer_property_row_result%%:*}
 		printf 'set\tcompression=lz4=local=\n' >|"$g_zxfer_property_batch_plan_base.$l_pos.p"
-		zxfer_throw_error() {
-			printf 'corrupt_throw=%s\n' "$1"
-			exit 51
-		}
+		zxfer_test_stub_throw_error_to_stdout exit 51 'corrupt_throw='
 		zxfer_try_use_prepared_property_plan tank/src backup/dst
 	) >"$TEST_TMPDIR/batch_guards.out"
 	assertEquals 51 "$?"

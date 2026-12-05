@@ -184,8 +184,8 @@ test_validate_quick_maps_shared_unit_helpers_to_representative_suites() {
 			"$FAKE_ROOT/tests/validate.sh" quick \
 			tests/helpers/lifecycle.sh \
 			tests/helpers/process_capture.sh \
-			tests/helpers/loader.sh \
-			tests/helpers/backup_fixtures.sh
+			tests/test_helper.sh \
+			tests/helpers/property_fixtures.sh
 	)
 
 	l_mapping_block=$(validation_mapping_block "$output" tests/helpers/lifecycle.sh)
@@ -202,21 +202,25 @@ test_validate_quick_maps_shared_unit_helpers_to_representative_suites() {
 	assertContains "Process-capture mappings should explain their supervision concern." \
 		"$l_mapping_block" "Shared process-capture changes"
 
-	l_mapping_block=$(validation_mapping_block "$output" tests/helpers/loader.sh)
-	assertContains "Loader helpers should select launcher module-loading coverage." \
+	l_mapping_block=$(validation_mapping_block "$output" tests/test_helper.sh)
+	assertContains "The shared test helper should select launcher module-loading coverage." \
 		"$l_mapping_block" "tests/test_zxfer_launcher.sh"
-	assertContains "Loader mappings should explain full module loading." \
-		"$l_mapping_block" "Shared loader changes"
-
-	l_mapping_block=$(validation_mapping_block "$output" tests/helpers/backup_fixtures.sh)
-	assertContains "Backup fixtures should select the stable backup-metadata suite." \
+	assertContains "The shared test helper should select the backup-metadata suite." \
 		"$l_mapping_block" "tests/test_zxfer_backup_metadata.sh"
-	assertContains "Backup-fixture mappings should explain their stable parent." \
-		"$l_mapping_block" "Shared backup-fixture changes"
+	assertContains "The shared test-helper mapping should explain loading and composition." \
+		"$l_mapping_block" "The minimal shared unit helper"
+
+	l_mapping_block=$(validation_mapping_block "$output" tests/helpers/property_fixtures.sh)
+	assertContains "Property fixtures should select the property-state suite." \
+		"$l_mapping_block" "tests/test_zxfer_property_state.sh"
+	assertContains "Property fixtures should select the property-transfer suite." \
+		"$l_mapping_block" "tests/test_zxfer_property_transfer.sh"
+	assertContains "Property-fixture mappings should explain their owning suites." \
+		"$l_mapping_block" "The property fixture serves"
 
 	assertEquals "Shared helper mappings should deduplicate conservative representative suites." \
 		"lint:budget
-shunit:--jobs 4 tests/test_run_shunit_tests.sh tests/test_zxfer_launcher.sh tests/test_zxfer_backup_metadata.sh" \
+shunit:--jobs 4 tests/test_run_shunit_tests.sh tests/test_zxfer_launcher.sh tests/test_zxfer_backup_metadata.sh tests/test_zxfer_property_state.sh tests/test_zxfer_property_transfer.sh" \
 		"$(cat "$VALIDATION_LOG")"
 }
 
@@ -307,7 +311,6 @@ test_validate_quick_without_paths_inspects_git_changes() {
 	mkdir -p "$FAKE_ROOT/src"
 	printf '%s\n' "baseline" >"$FAKE_ROOT/src/zxfer_session.sh"
 	: >"$FAKE_ROOT/tests/test_zxfer_session.sh"
-	: >"$FAKE_ROOT/tests/test_zxfer_cli.sh"
 	: >"$FAKE_ROOT/tests/test_zxfer_runtime.sh"
 	: >"$FAKE_ROOT/tests/test_contract_example.sh"
 	(
@@ -341,7 +344,7 @@ test_validate_quick_without_paths_inspects_git_changes() {
 		"$output" "quick map: tests/test_untracked.sh"
 	assertEquals "Git-derived quick validation should deduplicate suites from unstaged, staged, and untracked paths." \
 		"lint:budget
-shunit:--jobs 4 tests/test_zxfer_session.sh tests/test_contract_example.sh tests/test_zxfer_cli.sh tests/test_zxfer_runtime.sh tests/test_untracked.sh" \
+shunit:--jobs 4 tests/test_zxfer_session.sh tests/test_contract_example.sh tests/test_zxfer_runtime.sh tests/test_untracked.sh" \
 		"$(cat "$VALIDATION_LOG")"
 }
 

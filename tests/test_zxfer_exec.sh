@@ -177,8 +177,8 @@ test_spawn_mode_isolation_holds_inside_subshells() {
 		# setsid(1) creates the group just before it execs the job shell, so
 		# check for the group only once the job shell has run.
 		tries=0
-		while [ ! -e "$started" ] && [ "$tries" -lt 20 ]; do
-			sleep 1
+		while [ ! -e "$started" ] && [ "$tries" -lt 200 ]; do
+			sleep 0.1 2>/dev/null || sleep 1
 			tries=$((tries + 1))
 		done
 		if [ "$scope" = wrapper ]; then
@@ -914,7 +914,7 @@ test_cleanup_kills_group_descendants_after_the_leader_exits_on_term() {
 	cleanup_status=$?
 	attempts=0
 	while kill -s 0 "$child_pid" 2>/dev/null && [ "$attempts" -lt 50 ]; do
-		sleep 0.1
+		sleep 0.1 2>/dev/null || sleep 1
 		attempts=$((attempts + 1))
 	done
 	assertEquals "Group cleanup succeeds after the leader exits." 0 "$cleanup_status"

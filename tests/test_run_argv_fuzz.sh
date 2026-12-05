@@ -230,5 +230,110 @@ test_bad_arguments_are_usage_errors() {
 	done
 }
 
+test_invalid_jobs_values_are_usage_errors() {
+	for l_jobs_val in 0 00 -1 abc 1000000000000000 ""; do
+		fuzz_run --jobs "$l_jobs_val"
+		assertEquals "[--jobs $l_jobs_val] must be a usage error: $(cat "$FUZZ_OUT")" \
+			2 "$FUZZ_STATUS"
+		fuzz_assert_output_has "[--jobs $l_jobs_val] prints the usage" \
+			"Usage: tests/run_argv_fuzz.sh"
+	done
+	fuzz_run --jobs
+	assertEquals "[--jobs] without a value must be a usage error: $(cat "$FUZZ_OUT")" \
+		2 "$FUZZ_STATUS"
+	fuzz_assert_output_has "[--jobs] prints the usage" "Usage: tests/run_argv_fuzz.sh"
+}
+
+# Seed 30 cases 1 and 2 are both one-line small trees, so comparing --jobs 1
+# (serial), --jobs 2 (case-parallel: iterations == jobs), and --jobs 4
+# (mode-parallel: jobs > iterations) exercises all three execution paths while
+# staying fast.
+test_parallel_jobs_match_serial_output_byte_for_byte() {
+	fuzz_run --seed 30 --iterations 2 --jobs 1
+	assertEquals "--jobs 1 should pass: $(cat "$FUZZ_OUT")" 0 "$FUZZ_STATUS"
+	cp "$FUZZ_OUT" "$TEST_TMPDIR/serial.out" || fail "Unable to save serial output."
+	assertEquals "--jobs 1 removes the work directory" "" "$(ls "$CASE_DIR")"
+
+	fuzz_run --seed 30 --iterations 2 --jobs 2
+	assertEquals "--jobs 2 should pass: $(cat "$FUZZ_OUT")" 0 "$FUZZ_STATUS"
+	cp "$FUZZ_OUT" "$TEST_TMPDIR/case_par.out" || fail "Unable to save --jobs 2 output."
+	assertEquals "--jobs 2 removes the work directory" "" "$(ls "$CASE_DIR")"
+	assertTrue "--jobs 2 must match --jobs 1 byte for byte" \
+		"cmp -s '$TEST_TMPDIR/serial.out' '$TEST_TMPDIR/case_par.out'"
+
+	fuzz_run --seed 30 --iterations 2 --jobs 4
+	assertEquals "--jobs 4 should pass: $(cat "$FUZZ_OUT")" 0 "$FUZZ_STATUS"
+	cp "$FUZZ_OUT" "$TEST_TMPDIR/mode_par.out" || fail "Unable to save --jobs 4 output."
+	assertEquals "--jobs 4 removes the work directory" "" "$(ls "$CASE_DIR")"
+	assertTrue "--jobs 4 must match --jobs 1 byte for byte" \
+		"cmp -s '$TEST_TMPDIR/serial.out' '$TEST_TMPDIR/mode_par.out'"
+}
+
+test_parallel_jobs_preserve_failure_reporting_and_order() {
+	# Case-parallel failure reporting: two failing cases must replay in strict
+	# case order (case 1 before case 2) and preserve exit status 1.
+	ZXFER_ARGV_FUZZ_FAULT="inject"
+	export ZXFER_ARGV_FUZZ_FAULT
+	fuzz_run --seed 30 --iterations 2 --jobs 2
+	unset ZXFER_ARGV_FUZZ_FAULT
+
+	assertEquals "case-parallel injected fault must fail" 1 "$FUZZ_STATUS"
+	fuzz_assert_output_has "case 1 fails in all property modes" \
+		"case 1: FAILED in P L j O T"
+	fuzz_assert_output_has "case 2 fails in all property modes" \
+		"case 2: FAILED in P L j O T"
+	fuzz_assert_output_has "summary counts both failed cases" \
+		"seed=30 cases=2 runs=14 failed_cases=2"
+	l_line1=$(awk '/^case 1: FAILED / { print NR; exit }' "$FUZZ_OUT")
+	l_line2=$(awk '/^case 2: FAILED / { print NR; exit }' "$FUZZ_OUT")
+	assertTrue "case 1 failure report must precede case 2 ($l_line1 < $l_line2)" \
+		"[ -n '$l_line1' ] && [ -n '$l_line2' ] && [ '$l_line1' -lt '$l_line2' ]"
+	assertEquals "work directory is removed on case-parallel failure" "" "$(ls "$CASE_DIR")"
+
+	# Mode-parallel failure reporting with --jobs 4 on a single case: mode L's
+	# check_same_mutations must still run after mode P completes.
+	ZXFER_ARGV_FUZZ_FAULT="prefetch"
+	export ZXFER_ARGV_FUZZ_FAULT
+	fuzz_run --seed 1 --iterations 1 --jobs 4
+	unset ZXFER_ARGV_FUZZ_FAULT
+
+	assertEquals "mode-parallel prefetch fault must fail" 1 "$FUZZ_STATUS"
+	fuzz_assert_output_has "mode L still compares against finished mode P" \
+		"per-dataset reads (L) and the recursive prefetch (P) differ at mutation 1"
+	fuzz_assert_output_has "mode-parallel failure lists modes in canonical order" \
+		"case 1: FAILED in P L j O T"
+	fuzz_assert_output_has "mode-parallel summary counts the failed case" \
+		"seed=1 cases=1 runs=7 failed_cases=1"
+	assertEquals "work directory is removed on mode-parallel failure" "" "$(ls "$CASE_DIR")"
+}
+
+test_parallel_jobs_clean_up_on_sigterm() {
+	TMPDIR=$CASE_DIR sh "$FUZZ_BIN" --seed 1 --iterations 4 --jobs 4 \
+		>"$TEST_TMPDIR/sig.out" 2>"$TEST_TMPDIR/sig.err" </dev/null &
+	l_sig_pid=$!
+
+	l_sig_ready=0
+	l_sig_tries=0
+	while [ "$l_sig_tries" -lt 100 ]; do
+		for l_sig_pidfile in "$CASE_DIR"/zxfer-argv-fuzz.*/.pool/c-*.pid; do
+			if [ -f "$l_sig_pidfile" ]; then
+				l_sig_ready=1
+				break
+			fi
+		done
+		[ "$l_sig_ready" -eq 1 ] && break
+		sleep 0.05 2>/dev/null || sleep 1
+		l_sig_tries=$((l_sig_tries + 1))
+	done
+	assertEquals "at least one worker should be active before SIGTERM" 1 "$l_sig_ready"
+
+	kill -s TERM "$l_sig_pid" 2>/dev/null || :
+	l_sig_status=0
+	wait "$l_sig_pid" || l_sig_status=$?
+	assertEquals "SIGTERM should exit 143" 143 "$l_sig_status"
+	assertEquals "SIGTERM cleanup removes the work directory" "" "$(ls "$CASE_DIR")"
+	assertEquals "SIGTERM cleanup emits no stderr noise" "" "$(cat "$TEST_TMPDIR/sig.err")"
+}
+
 # shellcheck source=tests/shunit2/shunit2
 . "$SHUNIT2_BIN"

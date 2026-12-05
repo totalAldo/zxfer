@@ -1,9 +1,9 @@
 # Keep Linux and portable-shell shunit2 runs at the documented four-worker
-# validation bound. macOS runs serially because several suites intentionally
-# exercise process groups, signals, FIFOs, and nested runners, and nesting them
-# under a parallel worker can strand shell-level waits. VM-backed platform jobs
-# use two workers to match their smaller guest CPU allocation. The tool
-# self-tests (tests/test_run_*.sh, test_validate.sh, test_ci_*.sh and
+# validation bound. macOS runs with three workers to match hosted Apple Silicon
+# runners while tests/run_shunit_tests.sh isolates process-heavy suites
+# (RUNNER_SERIAL_SUITES) behind a serial barrier. VM-backed platform jobs use
+# two workers to match their smaller guest CPU allocation. The tool self-tests
+# (tests/test_run_*.sh, test_validate.sh, test_ci_*.sh and
 # test_generate_solaris_manpage.sh) run on ubuntu-26.04 and macos-26 only;
 # every other lane passes --skip-tool-suites.
 name: Unit Tests
@@ -31,12 +31,12 @@ jobs:
             unit_jobs: 4
             unit_flags: ""
           - os: macos-26
-            unit_jobs: 1
+            unit_jobs: 3
             unit_flags: ""
           # GitHub has no macos-27 label yet; the xcode-27 preview image is
           # the hosted macOS 27 runner (macOS 27.0 base, bash 3.2 /bin/sh).
           - os: xcode-27
-            unit_jobs: 1
+            unit_jobs: 3
             unit_flags: --skip-tool-suites
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,6 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install portable shells
+        if: matrix.shell_kind == 'busybox-ash'
         shell: bash
         run: |
           set -euo pipefail

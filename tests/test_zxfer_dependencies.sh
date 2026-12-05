@@ -166,10 +166,7 @@ test_zxfer_apply_secure_path_refuses_an_empty_secure_path() {
 		(
 			g_zxfer_secure_path=""
 			PATH=/usr/bin:/bin
-			zxfer_throw_error() {
-				printf 'throw=%s\n' "$1"
-				exit 7
-			}
+			zxfer_test_stub_throw_error_to_stdout exit 7 'throw='
 			zxfer_apply_secure_path
 			printf 'path=%s\n' "$PATH"
 		)

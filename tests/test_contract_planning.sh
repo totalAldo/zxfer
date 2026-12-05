@@ -777,13 +777,13 @@ test_parallel_jobs_term_tears_down_jobs_and_removes_run_tmp_root() {
 
 # Invariant: with -j 3, ancestor/descendant destinations are serialized: no
 # child receive starts until the parent receive (dstpool/back/data) has
-# ended. The parent receive is held open for a second, so a child launched
+# ended. The parent receive is held open briefly, so a child launched
 # alongside it would log its receive before the parent's END line. Both the
 # replication ready queue and the send-job scheduler defer a conflicting
 # child, so this fails only when neither does.
 test_parallel_jobs_child_receive_starts_after_parent_receive_ends() {
 	planning_setup_parallel_jobs_env paralleljobsorder
-	planning_delay_canned_zfs_receive "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" 1
+	planning_delay_canned_zfs_receive "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" 0.4
 
 	TMPDIR="$JOB_TMP_DIR" planning_run_recursive "$STATE_DIR" -j 3
 	l_run_status=$?

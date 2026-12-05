@@ -62,10 +62,7 @@ test_calculate_size_estimate_reads_every_probe_output_shape_and_fails_closed_oth
 				[ -z "$SIZE_PROBE_STDERR" ] || printf '%s\n' "$SIZE_PROBE_STDERR" >&2
 				return "$SIZE_PROBE_STATUS"
 			}
-			zxfer_throw_error() {
-				printf 'error=%s:%s\n' "${2:-1}" "$1"
-				exit "${2:-1}"
-			}
+			zxfer_test_stub_throw_error_to_stdout status-prefix 'error='
 			zxfer_calculate_size_estimate "tank/src@snap2" "$row_previous"
 			printf 'size=%s\n' "$g_zxfer_progress_size_estimate_result"
 		)
@@ -371,10 +368,7 @@ test_wrap_command_with_ssh_rejects_missing_safe_compression_commands() {
 	output=$(
 		(
 			exec 8</dev/null
-			zxfer_throw_error() {
-				printf '%s\n' "$1"
-				exit 1
-			}
+			zxfer_test_stub_throw_error_to_stdout
 			g_cmd_compress_safe=""
 			g_cmd_decompress_safe=""
 			zxfer_wrap_command_with_ssh "zfs send tank/src@snap" "origin.example" 1 send
@@ -430,10 +424,7 @@ test_zfs_send_receive_stops_when_ssh_wrapping_fails_without_throwing() {
 				zxfer_publish_prepared_ssh_shell_command_for_host_or_throw() {
 					return 5
 				}
-				zxfer_throw_error() {
-					printf 'throw=%s\n' "$1"
-					exit "${2:-1}"
-				}
+				zxfer_test_stub_throw_error_to_stdout status 'throw='
 				zxfer_execute_rendered_shell_command() {
 					printf 'scheduled=%s\n' "$1"
 				}
@@ -465,10 +456,7 @@ test_zfs_send_receive_throws_nonthrowing_progress_wrapper_failures() {
 			zxfer_handle_progress_bar_option() {
 				return 23
 			}
-			zxfer_throw_error() {
-				printf 'throw=%s\n' "$1"
-				exit "${2:-1}"
-			}
+			zxfer_test_stub_throw_error_to_stdout status 'throw='
 			zxfer_execute_rendered_shell_command() {
 				printf 'scheduled=%s\n' "$1"
 			}
@@ -490,10 +478,7 @@ test_zfs_send_receive_propagates_background_spawn_failure() {
 	output=$(
 		(
 			zxfer_spawn_background_shell() { return 41; }
-			zxfer_throw_error() {
-				printf '%s\n' "$1"
-				exit "${2:-1}"
-			}
+			zxfer_test_stub_throw_error_to_stdout status
 			g_option_j_jobs=2
 			zxfer_zfs_send_receive "tank/a@base" "tank/a@new" "backup/a" 1
 		)
@@ -617,10 +602,7 @@ test_reap_send_job_reports_a_job_shell_that_died_before_recording_status() {
 		(
 			BGJOB_HOOK_LOG=$hook_log
 			bgjob_test_stub_finalize_hooks
-			zxfer_throw_error() {
-				printf 'message=%s\n' "$1"
-				exit "${2:-1}"
-			}
+			zxfer_test_stub_throw_error_to_stdout status 'message='
 			# $$ inside the pipeline is the job shell itself.
 			zxfer_spawn_send_job 'kill -s KILL "$$"' "tank/a@snap2" "backup/a"
 			zxfer_wait_for_zfs_send_jobs "unit"

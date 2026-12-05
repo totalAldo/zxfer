@@ -103,10 +103,11 @@ suite at the unit runner's default (the CPU count, at most 4), which
 - `--jobs N` bounds concurrent suites (default: the CPU count, at most 4,
   never more than the runnable suites; a larger explicit value is announced
   and clamped). With more than one job each suite's output is buffered and
-  replayed in suite order, and the known-slow suites (`RUNNER_SLOW_SUITES`
-  in the runner, longest first) start before the rest, so a long suite never
-  starts last and stretches the run; `--jobs 1` runs and streams in suite
-  order.
+  replayed in suite order, the known-slow suites (`RUNNER_SLOW_SUITES` in
+  the runner, longest first) start before the rest so a long suite never
+  starts last and stretches the run, and process-heavy suites
+  (`RUNNER_SERIAL_SUITES`) run one at a time after all parallel suites drain;
+  `--jobs 1` runs and streams in suite order.
 - `--suite-timeout SECONDS` (or `ZXFER_TEST_SUITE_TIMEOUT`; default 900,
   0 disables) stops a suite that runs longer: the runner prints the suite
   and its processes, sends TERM, then KILL, replays the partial output and
@@ -177,7 +178,7 @@ A suite that needs clean module state calls
 resets without creating a run root or narrowing PATH. Stub `src/` functions
 inside a subshell. Domain fixtures are opt-in files in
 `tests/helpers/*_fixtures.sh` (`exec`, `remote_host`, `runtime`, `send_job`,
-`property`, `replication`, `snapshot_discovery`, `fake_tool`, `backup`), and
+`property`, `replication`, `fake_tool`), and
 validation/runner scripts share `tests/helpers/runner_common.sh`;
 contract suites share `tests/helpers/blackbox.sh` (the fixture tree, canned
 zfs wrappers, and mock ssh, parallel, zstd and `svcadm`). Use
@@ -191,12 +192,14 @@ programs; shared helpers contain no `eval`. An intentional reload after stubbing
 uses `zxfer_source_modules_for_tests "$ZXFER_ROOT"`; partial-load test aliases
 have been removed.
 
-The vendored `tests/shunit2/shunit2` (2.1.8) carries two local changes:
-`_shunit_escapeCharInStr` escapes with `awk` (BSD `sed` rejects upstream's
-expression), and `assertContains`/`assertNotContains` match the expected text
-as one literal substring (`_shunit_containsLiteral`), which
-`test_vendored_shunit2_contains_matches_literal_text` pins. Keep both when
-updating shunit2.
+The vendored `tests/shunit2/shunit2` (2.1.8) carries local changes to keep when
+updating shunit2: `_shunit_escapeCharInStr` escapes with `awk` (BSD `sed`
+rejects upstream's expression), `assertContains`/`assertNotContains` match the
+expected text as one literal substring (`_shunit_containsLiteral`, pinned by
+`test_vendored_shunit2_contains_matches_literal_text`), hot counter arithmetic
+uses POSIX `$((...))` instead of `expr`, `assertTrue`/`assertFalse` use POSIX
+`case` integer checks, and `assertNull`/`assertNotNull` use direct `[ -z ]` /
+`[ -n ]` checks (while keeping `_shunit_escapeCharactersInString` defined).
 
 The FreeBSD and OmniOS unit guests run the suites as root, so owner and
 permission tests must fake the other identity rather than assume a non-root
@@ -235,17 +238,20 @@ must not change its backup files. The default run is about 160 zxfer runs;
 
 ## Argv Fuzz
 
-`tests/run_argv_fuzz.sh [--seed N] [--iterations N] [--case K] [--keep]`
+`tests/run_argv_fuzz.sh [--seed N] [--iterations N] [--case K] [--jobs N] [--keep]`
 generates small trees (a root and one to four children, prefix-sharing
 sibling names, some volumes) with names of alnum, space, `-`, `_`, `.` and
 `:`, and user property values that mix bytes 0x01-0x7f with tabs, newlines,
 CR, `\001`, quotes, backslashes, `$(`, backticks, `%`, commas and `=`,
 including values shaped like another `zfs get -H` record. It runs the real
-launcher against a model-backed fake zfs (`tests/helpers/argv_fuzz.awk`) in
+launcher against a model-backed fake zfs (`tests/helpers/argv_fuzz_zfs.awk`,
+shared with the generator/checker in `tests/helpers/argv_fuzz.awk`) in
 seven modes (`-R`, `-P -R`, `-P -R` with recursive gets refused, `-j 2 -P -R`,
 `-O localhost`, `-T localhost`, and a control-byte operand that must fail
 closed), and requires every value to arrive as one byte-identical argument
-and the destination to converge. The generator has its own Park-Miller
+and the destination to converge. `--jobs N` bounds parallel workers (default:
+the CPU count, at most 4) while replaying output and exit status in
+deterministic case and mode order. The generator has its own Park-Miller
 stream, so a seed reproduces with any awk; a failure prints
 `./tests/run_argv_fuzz.sh --seed N --case K --iterations 1 --keep`.
 `tests/test_run_argv_fuzz.sh` runs one fixed seed, proves that injected
@@ -451,7 +457,7 @@ need root.
 
 | Workflow | Jobs |
 | --- | --- |
-| `tests.yml` | shunit2 on ubuntu-26.04 (`--jobs 4`), macos-26 and xcode-27 (macOS 27 preview, `--jobs 1`); dash, `bash --posix` and busybox ash (`--jobs 4`); FreeBSD 15.1 (ZFS root) and OmniOS r151060 `vmactions` guests (`--jobs 2`, OmniOS through `bash --posix`); and the gating `argv-fuzz` job. Only ubuntu-26.04 and macos-26 run the tool self-tests. |
+| `tests.yml` | shunit2 on ubuntu-26.04 (`--jobs 4`), macos-26 and xcode-27 (macOS 27 preview, `--jobs 3`); dash, `bash --posix` and busybox ash (`--jobs 4`); FreeBSD 15.1 (ZFS root) and OmniOS r151060 `vmactions` guests (`--jobs 2`, OmniOS through `bash --posix`); and the gating `argv-fuzz` job. Only ubuntu-26.04 and macos-26 run the tool self-tests. |
 | `lint.yml` | Every `tests/run_lint.sh` target as a matrix; `tests/test_ci_workflow_contracts.sh` keeps the matrix equal to `run_lint.sh --list`. |
 | `coverage.yml` | Report-only bash-xtrace coverage (summary in the job summary, report as an artifact) and a non-blocking kcov pass over the contract and module suites in the digest-pinned `kcov/kcov` image with `procps` and `openssh-client` added (zxfer requires `ps`; the remote backup cases resolve `ssh`). |
 | `perf.yml` | The advisory `perf-advisory` job: `run_perf_ab.sh` against `origin/upstream-compat-final`, then against the code the push replaces (the merge base with `origin/main`, or the pre-push tip on `main`) with `props`, plus the micro-bench TOTAL and ssh rows; never gates. |

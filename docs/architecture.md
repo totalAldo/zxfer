@@ -273,8 +273,8 @@ The startup path is intentionally explicit:
    [../src/zxfer_backup_metadata.sh](../src/zxfer_backup_metadata.sh), and
    [../src/zxfer_property_state.sh](../src/zxfer_property_state.sh).
 5. `zxfer_prepare_remote_host_connections()` resolves ssh, opens each remote
-   role's control master through `zxfer_open_ssh_control_sockets()` (ssh
-   transport), then preloads each host's capabilities over it (remote hosts,
+   role's control master through `zxfer_open_ssh_control_sockets()`, then
+   preloads each host's capabilities over it (both in SSH transport,
    passing an explicit quiet flag outside `-v`/`-V` so ordinary probe stderr
    stays suppressed while fatal `zxfer_throw_error` diagnostics and failure
    reports still reach stderr),
@@ -289,12 +289,13 @@ The startup path is intentionally explicit:
    codec, then publishes the complete context directly; no publication helper
    or scratch copies sit between preparation and the endpoint globals.
 
-Command preparation flows from CLI/session to remote-host resolution, then to
-dependency lookup and path validation. `zxfer_resolve_cli_command_safe()` in
-remote hosts preserves the command's arguments around its resolved head;
-`zxfer_refresh_compression_commands()` in CLI prepares both local codecs after
-parsing, before remote connection setup. Dependency mechanisms never call back
-into remote-host coordination.
+Command preparation flows from session to SSH transport's remote-host
+resolution, then to dependency lookup and path validation.
+`zxfer_resolve_cli_command_safe()` in `src/zxfer_ssh_transport.sh` preserves the
+command's arguments around its resolved head;
+`zxfer_refresh_compression_commands()` in `src/zxfer_session.sh` prepares both
+local codecs after CLI parsing, before remote connection setup. Dependency
+mechanisms never call back into remote-host coordination.
 
 Resolved executable paths and lookup diagnostics use
 `g_zxfer_required_tool_result`, including path normalization and lazy local SSH
@@ -329,7 +330,7 @@ its raw and effective views across later helper calls.
 
 The stable `tests/test_helper.sh` entry point loads every module in manifest
 order and owns only test lifecycle and process capture. Domain helpers such as
-backup renderers and environment-driven fake tools are opt-in fixture modules
+property fixtures and environment-driven fake tools are opt-in fixture modules
 sourced only by their owning suites; this keeps fixture functions from
 becoming an implicit global test API.
 
@@ -764,7 +765,7 @@ flowchart TD
     D --> D1["Bootstrap awk from the built-in secure PATH"]
     D1 --> D2["Register zxfer_trap_exit() for EXIT and signals"]
     D2 --> D3["Run zxfer_init_session_environment()"]
-    D3 --> E["Parse flags and prepare local codecs in CLI with zxfer_read_command_line_switches()"]
+    D3 --> E["Parse flags and prepare local codecs in session with zxfer_read_command_line_switches()"]
     E --> F["Validate combinations and prepare the -o policy with zxfer_consistency_check()"]
     F --> G["When -O or -T is configured: open each role's ssh control master (a -T spec equal to -O shares the origin's; sockets go under the run root, or a short zxfer.ssh.XXXXXX directory when a long TMPDIR would pass sun_path), then probe each remote host's capabilities once over it into in-memory state"]
     G --> H["In session: set local codec defaults, prepare and publish each endpoint with zxfer_init_variables(), then prepare destination readonly policy"]

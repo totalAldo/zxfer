@@ -11,10 +11,129 @@ TEST_ORIGINAL_PATH=$PATH
 
 # shellcheck source=tests/test_helper.sh
 . "$TESTS_DIR/test_helper.sh"
-# shellcheck source=tests/helpers/snapshot_discovery_fixtures.sh
-. "$TESTS_DIR/helpers/snapshot_discovery_fixtures.sh"
+# shellcheck source=tests/helpers/fake_tool_fixtures.sh
+. "$TESTS_DIR/helpers/fake_tool_fixtures.sh"
 # shellcheck source=tests/helpers/exec_fixtures.sh
 . "$TESTS_DIR/helpers/exec_fixtures.sh"
+
+create_selective_awk_failure_bin() {
+	l_path=$1
+	l_exit_status=$2
+	l_real_awk=$(command -v awk 2>/dev/null || printf '%s\n' awk)
+	cat >"$l_path" <<EOF
+#!/bin/sh
+if [ "\$1" = "-F@" ]; then
+	printf '%s\n' "awk failed" >&2
+	exit $l_exit_status
+fi
+exec "$l_real_awk" "\$@"
+EOF
+	chmod +x "$l_path"
+}
+
+create_fake_ssh_bin() {
+	l_path=$1
+	cat >"$l_path" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-M" ] && [ "$2" = "-V" ]; then
+	exit 1
+fi
+printf '%s\n' "$@"
+exit 0
+EOF
+	chmod +x "$l_path"
+}
+
+# Purpose: Write the parallel and ssh stand-ins the discovery cases share.
+# Usage: zxfer_test_snapshot_discovery_fixture_write_tools, from oneTimeSetUp
+# after zxfer_test_create_tmpdir.
+zxfer_test_snapshot_discovery_fixture_write_tools() {
+	mkdir -p "$TEST_TMPDIR/.discovery_tools"
+	PARALLEL_BIN="$TEST_TMPDIR/.discovery_tools/parallel"
+	FAKE_SSH_BIN="$TEST_TMPDIR/.discovery_tools/fake_ssh"
+	create_parallel_bin "$PARALLEL_BIN" "parallel (fake)"
+	create_fake_ssh_bin "$FAKE_SSH_BIN"
+}
+
+# Purpose: Reset public discovery options and root mappings.
+# Usage: Called by zxfer_test_snapshot_discovery_fixture_setup.
+zxfer_test_reset_snapshot_discovery_option_fixture() {
+	TMPDIR="$TEST_TMPDIR"
+	g_option_n_dryrun=0
+	g_option_v_verbose=0
+	g_option_V_very_verbose=0
+	g_option_j_jobs=1
+	g_option_O_origin_host=""
+	g_option_R_recursive=""
+	g_option_z_compress=0
+	g_option_x_exclude_datasets=""
+	g_option_P_transfer_property=0
+	g_option_o_override_property=""
+	g_option_U_skip_unsupported_properties=0
+	g_option_d_delete_destination_snapshots=0
+	g_initial_source_had_trailing_slash=0
+	g_initial_source="tank/src"
+	g_destination="backup/dst"
+}
+
+# Purpose: Reset origin and target capability-cache fixtures.
+# Usage: Called by zxfer_test_snapshot_discovery_fixture_setup so remote
+# capability tests never share probe state.
+zxfer_test_reset_snapshot_discovery_remote_capability_fixture() {
+	zxfer_reset_remote_host_state
+}
+
+# Purpose: Reset fake helper commands and rendered-command state.
+# Usage: Called by zxfer_test_snapshot_discovery_fixture_setup before
+# producer, SSH, and ZFS command tests.
+zxfer_test_reset_snapshot_discovery_command_fixture() {
+	PARALLEL_BIN="$TEST_TMPDIR/.discovery_tools/parallel"
+	FAKE_SSH_BIN="$TEST_TMPDIR/.discovery_tools/fake_ssh"
+	g_cmd_parallel="$PARALLEL_BIN"
+	g_origin_parallel_cmd=""
+	g_origin_parallel_cmd_host=""
+	g_cmd_compress="zstd -3"
+	g_cmd_decompress="zstd -d"
+	g_cmd_compress_safe="'zstd' '-3'"
+	g_cmd_decompress_safe="'zstd' '-d'"
+	g_origin_cmd_compress_safe=""
+	g_cmd_ssh="$FAKE_SSH_BIN"
+	g_cmd_awk=${g_cmd_awk:-$(command -v awk 2>/dev/null || printf '%s\n' awk)}
+	g_cmd_zfs="/sbin/zfs"
+	g_target_cmd_zfs=""
+}
+
+# Purpose: Reset discovery outputs, staged-result channels, and job scratch.
+# Usage: Called by zxfer_test_snapshot_discovery_fixture_setup before cache
+# and orchestration behavior tests.
+zxfer_test_reset_snapshot_discovery_result_fixture() {
+	zxfer_reset_snapshot_discovery_session_state
+	g_recursive_dest_list=""
+	g_ssh_origin_control_socket=""
+	g_ssh_target_control_socket=""
+	g_last_background_pid=""
+}
+
+# Purpose: Reset every discovery input and output before a case.
+# Usage: zxfer_test_snapshot_discovery_fixture_setup || return, from setUp.
+zxfer_test_snapshot_discovery_fixture_setup() {
+	# Some cases re-enable errexit after capturing a status. Clear it so a
+	# failed assertion in a later case is reported instead of ending the suite.
+	set +e
+	zxfer_test_reset_snapshot_discovery_option_fixture
+	zxfer_test_allocate_runtime_root "$TEST_TMPDIR" || return "$?"
+	zxfer_test_reset_snapshot_discovery_remote_capability_fixture
+	zxfer_test_reset_snapshot_discovery_command_fixture
+	zxfer_test_reset_snapshot_discovery_result_fixture
+	zxfer_reset_background_shell_spawn_mode
+	zxfer_reset_destination_existence_cache
+	zxfer_reset_failure_context "unit"
+	# Producers count with or without -V, so each case starts at 0; a 0
+	# prescan skips the start-clock read.
+	g_zxfer_profile_prescan=0
+	zxfer_reset_profile_state
+	unset g_zxfer_profile_prescan
+}
 
 oneTimeSetUp() {
 	zxfer_test_create_tmpdir "zxfer_snapshot_discovery"
@@ -1172,15 +1291,6 @@ test_get_zfs_list_throws_on_stage_failures_that_did_not_throw() {
 test_get_zfs_list_tracks_stage_timings_when_very_verbose() {
 	output=$(
 		(
-			counter_file="$TEST_TMPDIR/get_zfs_profile.counter"
-			printf '%s\n' 0 >"$counter_file"
-			zxfer_get_temp_file() {
-				idx=$(cat "$counter_file")
-				idx=$((idx + 1))
-				printf '%s\n' "$idx" >"$counter_file"
-				g_zxfer_runtime_artifact_path_result="$TEST_TMPDIR/get_zfs_profile.$idx"
-				: >"$g_zxfer_runtime_artifact_path_result"
-			}
 			# One reading per clock read, in this shell: source start,
 			# destination start and end, source end (reused as diff start), and diff end.
 			clock_readings="1000 1500 1900 2600 3150"

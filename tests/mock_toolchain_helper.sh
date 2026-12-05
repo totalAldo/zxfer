@@ -37,7 +37,13 @@
 #   MOCK_ZFS_DELAY_RECEIVE_GLOB
 #                           optional sh glob matched against receive's last
 #                           operand; matching calls sleep
-#                           $MOCK_ZFS_DELAY_RECEIVE_SECONDS before running.
+#                           $MOCK_ZFS_DELAY_RECEIVE_SECONDS before running
+#                           (fractional values fall back to 1s if sleep lacks
+#                           fractional support).
+#   MOCK_ZFS_DELAY_RECEIVE_UNTIL_LOG
+#                           optional exact line awaited in $MOCK_ZFS_LOG
+#                           before the delayed receive proceeds, capped at
+#                           $MOCK_ZFS_DELAY_RECEIVE_SECONDS seconds (default 4).
 #   MOCK_ZFS_RECEIVE_BYTES_LOG
 #                           optional path appending "<dataset> <bytes>" per
 #                           receive and failing on 0 bytes.
@@ -285,8 +291,8 @@ zxfer_mockbin_write_canned_zfs() {
 mock_key=$*
 mock_fixture=""
 mock_status=0
-
 EOF
+		printf "mock_tab='\t'\n\n"
 		zxfer_mockbin_emit_fail_injection
 		cat <<'EOF'
 
@@ -336,7 +342,6 @@ mock_encode_key() {
 # lookup for the same argv falls through to a later rule.
 mock_manifest_lookup() {
 	[ -n "${MOCK_ZFS_FIXTURE_DIR:-}" ] || return 1
-	mock_tab=$(printf '\t')
 	if [ -d "$MOCK_ZFS_FIXTURE_DIR/.exact" ]; then
 		mock_encode_key "$mock_key"
 		if [ "${#mock_encoded_key}" -le 200 ]; then
@@ -404,6 +409,9 @@ mock_manifest_lookup() {
 
 mock_emit_fixture() {
 	if [ -n "$mock_fixture" ] && [ "$mock_fixture" != "-" ]; then
+		if [ "$mock_after_output_triggered" -eq 0 ] && [ "$mock_status" = 0 ]; then
+			exec cat "$MOCK_ZFS_FIXTURE_DIR/$mock_fixture"
+		fi
 		cat "$MOCK_ZFS_FIXTURE_DIR/$mock_fixture"
 	fi
 }
@@ -494,7 +502,44 @@ receive | recv)
 		# shellcheck disable=SC2254  # delay target is a glob on purpose
 		case "${mock_receive_dataset:-}" in
 		$MOCK_ZFS_DELAY_RECEIVE_GLOB)
-			sleep "${MOCK_ZFS_DELAY_RECEIVE_SECONDS:-1}" || exit "$?"
+			if [ -n "${MOCK_ZFS_DELAY_RECEIVE_UNTIL_LOG:-}" ] &&
+				[ -n "${MOCK_ZFS_LOG:-}" ]; then
+				mock_delay_cap_s=${MOCK_ZFS_DELAY_RECEIVE_SECONDS:-4}
+				case "$mock_delay_cap_s" in
+				'' | *[!0123456789]*) mock_delay_cap_s=4 ;;
+				esac
+				if sleep 0.01 2>/dev/null; then
+					mock_delay_step=0.05
+					mock_delay_cap=$((mock_delay_cap_s * 20))
+				else
+					mock_delay_step=1
+					mock_delay_cap=$mock_delay_cap_s
+				fi
+				mock_delay_seen=0
+				mock_delay_ticks=0
+				while [ "$mock_delay_ticks" -lt "$mock_delay_cap" ]; do
+					if [ -r "$MOCK_ZFS_LOG" ]; then
+						while IFS= read -r mock_delay_line ||
+							[ -n "$mock_delay_line" ]; do
+							if [ "$mock_delay_line" = "$MOCK_ZFS_DELAY_RECEIVE_UNTIL_LOG" ]; then
+								mock_delay_seen=1
+								break
+							fi
+						done <"$MOCK_ZFS_LOG"
+					fi
+					[ "$mock_delay_seen" -eq 0 ] || break
+					sleep "$mock_delay_step" || exit "$?"
+					mock_delay_ticks=$((mock_delay_ticks + 1))
+				done
+			else
+				mock_delay_s=${MOCK_ZFS_DELAY_RECEIVE_SECONDS:-1}
+				case "$mock_delay_s" in
+				*.*)
+					sleep 0.01 2>/dev/null || mock_delay_s=1
+					;;
+				esac
+				sleep "$mock_delay_s" || exit "$?"
+			fi
 			;;
 		esac
 	fi
@@ -1241,7 +1286,7 @@ zxfer_mockbin_run_zxfer() {
 
 	MOCK_ZFS_LOG="$l_mockbin_run_log" \
 		MOCK_ZFS_FIXTURE_DIR="$l_mockbin_run_state" \
-		ZXFER_SECURE_PATH=$(zxfer_mockbin_secure_path_env "$l_mockbin_run_mockdir") \
+		ZXFER_SECURE_PATH="$l_mockbin_run_mockdir:$ZXFER_MOCKBIN_SYSTEM_SECURE_PATH" \
 		ZXFER_SECURE_PATH_APPEND="" \
 		"$l_mockbin_run_bin" "$@"
 }

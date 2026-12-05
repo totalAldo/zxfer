@@ -97,6 +97,16 @@ contract_setup() {
 	CONTRACT_SORTED=0
 	CONTRACT_BACKUP_EMPTY=0
 	CONTRACT_BACKUP_CHECK=""
+	CONTRACT_STATE_MUTABLE=""
+}
+
+# Purpose: Return 0 when a fixture directory's manifest contains any consumable
+# "once" rule that mutates the manifest during a run.
+# Usage: contract_state_has_once_rule <state-dir>
+contract_state_has_once_rule() {
+	[ -r "$1/manifest" ] &&
+		awk -F '\t' '$1 != "" && substr($1, 1, 1) != "#" && $4 == "once" { found = 1; exit }
+			END { exit !found }' "$1/manifest"
 }
 
 # Purpose: Answer the live existence probe (`zfs list -H`) for one
@@ -123,8 +133,9 @@ contract_add_extra_child_snapshot() {
 # ---------------------------------------------------------------------------
 # Runs.
 
-# Purpose: Run ./zxfer once from a fresh copy of STATE_DIR (and of
-# CONTRACT_BACKUP_TEMPLATE as ZXFER_BACKUP_DIR, when set) in RUN_DIR, with
+# Purpose: Run ./zxfer once from STATE_DIR (copying STATE_DIR into
+# RUN_DIR/state when CONTRACT_STATE_MUTABLE is not 0, and copying
+# CONTRACT_BACKUP_TEMPLATE as ZXFER_BACKUP_DIR when set) in RUN_DIR, with
 # the counter armed for one tool, under a watchdog.
 # Usage: contract_run <tool> <call> <match> [zxfer-arg...]; an empty match
 # counts every call of the tool. Sets CONTRACT_STATUS; RUN_DIR keeps
@@ -142,11 +153,19 @@ contract_run() {
 		return 1
 	fi
 	if ! rm -rf "$RUN_DIR" || ! mkdir "$RUN_DIR" ||
-		! cp -Rp "$STATE_DIR" "$RUN_DIR/state" ||
 		! mkdir "$RUN_DIR/calls" "$RUN_DIR/tmp" ||
 		! chmod 700 "$RUN_DIR/tmp"; then
 		fail "Unable to stage the run directory $RUN_DIR."
 		return 1
+	fi
+	if [ "${CONTRACT_STATE_MUTABLE:-1}" -eq 0 ]; then
+		l_run_state_dir=$STATE_DIR
+	else
+		if ! cp -Rp "$STATE_DIR" "$RUN_DIR/state"; then
+			fail "Unable to stage the run directory $RUN_DIR."
+			return 1
+		fi
+		l_run_state_dir="$RUN_DIR/state"
 	fi
 	if [ -n "$CONTRACT_BACKUP_TEMPLATE" ] &&
 		! cp -Rp "$CONTRACT_BACKUP_TEMPLATE" "$RUN_DIR/backup"; then
@@ -158,13 +177,13 @@ contract_run() {
 
 	(
 		MOCK_ZFS_LOG="$RUN_DIR/zfs.log"
-		MOCK_ZFS_FIXTURE_DIR="$RUN_DIR/state"
+		MOCK_ZFS_FIXTURE_DIR="$l_run_state_dir"
 		MOCK_ZFS_STRICT_RECEIVE=1
 		MOCK_SSH_LOG="$RUN_DIR/ssh.log"
 		MOCK_FAIL_TOOL=$l_run_tool
 		MOCK_FAIL_CALL=$l_run_call
 		MOCK_FAIL_DIR="$RUN_DIR/calls"
-		ZXFER_SECURE_PATH=$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")
+		ZXFER_SECURE_PATH="$MOCKBIN_DIR:$ZXFER_MOCKBIN_SYSTEM_SECURE_PATH"
 		ZXFER_SECURE_PATH_APPEND=""
 		PATH=$ZXFER_SECURE_PATH
 		TMPDIR="$RUN_DIR/tmp"
@@ -258,9 +277,20 @@ contract_sweep() {
 	CONTRACT_ABSORBED=0
 	CONTRACT_STOPPED=0
 	l_sweep_started=$(date '+%s')
+	if contract_state_has_once_rule "$STATE_DIR"; then
+		CONTRACT_STATE_MUTABLE=1
+	else
+		CONTRACT_STATE_MUTABLE=0
+		zxfer_mockbin_index_manifest "$STATE_DIR" ||
+			fail "Unable to index read-only sweep manifest in $STATE_DIR."
+	fi
 
-	contract_run "$l_sweep_tool" 0 "" "$@" || return 0
+	if ! contract_run "$l_sweep_tool" 0 "" "$@"; then
+		CONTRACT_STATE_MUTABLE=""
+		return 0
+	fi
 	if [ "$CONTRACT_STATUS" -ne 0 ]; then
+		CONTRACT_STATE_MUTABLE=""
 		fail "[$l_sweep_label] the clean run must succeed (status $CONTRACT_STATUS); stderr: $(cat "$RUN_DIR/stderr")"
 		return 0
 	fi
@@ -273,8 +303,12 @@ contract_sweep() {
 	contract_mutations "$CONTRACT_CLEAN_DIR/zfs.log" \
 		>"$CONTRACT_CLEAN_DIR/mutations"
 	sort "$CONTRACT_CLEAN_DIR/mutations" >"$CONTRACT_CLEAN_DIR/mutations.sorted"
-	contract_backup_digest "$CONTRACT_CLEAN_DIR/backup" \
-		>"$CONTRACT_CLEAN_DIR/backup.digest"
+	if [ -n "$CONTRACT_BACKUP_CHECK" ]; then
+		contract_backup_digest "$CONTRACT_CLEAN_DIR/backup" \
+			>"$CONTRACT_CLEAN_DIR/backup.digest"
+	else
+		: >"$CONTRACT_CLEAN_DIR/backup.digest"
+	fi
 	if [ "$CONTRACT_BACKUP_CHECK" = readonly ] &&
 		[ "$(contract_backup_digest "$CONTRACT_BACKUP_TEMPLATE")" != "$(cat "$CONTRACT_CLEAN_DIR/backup.digest")" ]; then
 		fail "[$l_sweep_label] the clean run must not change its backup files"
@@ -306,6 +340,7 @@ contract_sweep() {
 		>"$CONTRACT_CLEAN_DIR/targets"
 	if [ "$l_sweep_tool" = zfs ] &&
 		[ "$(wc -l <"$CONTRACT_CLEAN_DIR/targets" | tr -d ' ')" -ne "$l_sweep_calls" ]; then
+		CONTRACT_STATE_MUTABLE=""
 		fail "[$l_sweep_label] a zfs argv holds a newline; the sweep cannot target it"
 		return 0
 	fi
@@ -334,12 +369,16 @@ contract_sweep() {
 			contract_run "$l_sweep_tool" "$l_sweep_call" "$l_sweep_match" "$@" ||
 				l_sweep_staged=1
 			contract_clear_failure_shape
-			[ "$l_sweep_staged" -eq 0 ] || return 0
+			if [ "$l_sweep_staged" -ne 0 ]; then
+				CONTRACT_STATE_MUTABLE=""
+				return 0
+			fi
 			contract_check_failed_run "$l_sweep_label" \
 				"$l_sweep_tool call $l_sweep_index/$l_sweep_calls ($l_sweep_shape): $l_sweep_argv" \
 				"FAIL $l_sweep_call $l_sweep_tool $l_sweep_argv"
 		done
 	done
+	CONTRACT_STATE_MUTABLE=""
 
 	l_sweep_elapsed=$(($(date '+%s') - l_sweep_started))
 	printf 'contract sweep: %s %s: %s calls (%s mutating), %s runs, %s absorbed, %s stopped, %ss\n' \
@@ -391,8 +430,9 @@ contract_clear_failure_shape() {
 contract_glob_literal() {
 	case $1 in
 	*\\*) return 1 ;;
+	*\** | *\?* | *\[*) printf '%s\n' "$1" | sed 's/[*?[]/[&]/g' ;;
+	*) printf '%s\n' "$1" ;;
 	esac
-	printf '%s\n' "$1" | sed 's/[*?[]/[&]/g'
 }
 
 # Purpose: Hold one failing run to the contract in the header and count it.
@@ -437,14 +477,24 @@ contract_classify_run() {
 		CONTRACT_VERDICT_DETAIL="zxfer hung after the injected failure and was stopped after ${CONTRACT_RUN_TIMEOUT}s."
 		return 0
 	fi
-	l_classify_fail_at=$(awk '/^FAIL / { print NR; exit }' "$l_classify_log")
-	l_classify_fail_line=$(grep '^FAIL ' "$l_classify_log" | contract_mask_sockets)
-	if [ -z "$l_classify_fail_at" ] ||
-		[ "$l_classify_fail_line" != "$(printf '%s\n' "$1" | contract_mask_sockets)" ]; then
+	l_classify_check_late=0
+	[ "$CONTRACT_STATUS" -eq 0 ] || l_classify_check_late=1
+	l_classify_inspect=$(contract_inspect_zfs_log "$l_classify_log" "$1" "$l_classify_check_late")
+	l_classify_nl='
+'
+	case $l_classify_inspect in
+	ok)
+		l_classify_late=""
+		;;
+	ok"$l_classify_nl"*)
+		l_classify_late=${l_classify_inspect#ok"$l_classify_nl"}
+		;;
+	*)
 		CONTRACT_VERDICT=missed
 		CONTRACT_VERDICT_DETAIL="The injected failure must hit the intended call exactly once: expected $1"
 		return 0
-	fi
+		;;
+	esac
 
 	if [ "$CONTRACT_STATUS" -eq 0 ]; then
 		contract_mutations "$l_classify_log" >"$RUN_DIR/mutations"
@@ -476,29 +526,30 @@ $(contract_backup_digest "$RUN_DIR/backup")"
 			CONTRACT_VERDICT_DETAIL="A failed run must end with one structured runtime failure report whose exit_status is its status."
 			return 0
 		fi
-		l_classify_late=$(contract_late_mutations "$l_classify_log" "$l_classify_fail_at")
 		if [ -n "$l_classify_late" ]; then
 			CONTRACT_VERDICT=fail-open
 			CONTRACT_VERDICT_DETAIL="FAIL-OPEN: a mutating call started after the injected failure:
 $l_classify_late"
 			return 0
 		fi
-		l_classify_backup=$(contract_backup_digest "$RUN_DIR/backup")
-		l_classify_backup_changed=0
-		case $CONTRACT_BACKUP_CHECK in
-		publish)
-			[ -z "$l_classify_backup" ] || l_classify_backup_changed=1
-			;;
-		readonly)
-			[ "$l_classify_backup" = "$(cat "$CONTRACT_CLEAN_DIR/backup.digest")" ] ||
-				l_classify_backup_changed=1
-			;;
-		esac
-		if [ "$l_classify_backup_changed" -eq 1 ]; then
-			CONTRACT_VERDICT=fail-open
-			CONTRACT_VERDICT_DETAIL="FAIL-OPEN: the stopped run changed backup files:
+		if [ -n "$CONTRACT_BACKUP_CHECK" ]; then
+			l_classify_backup=$(contract_backup_digest "$RUN_DIR/backup")
+			l_classify_backup_changed=0
+			case $CONTRACT_BACKUP_CHECK in
+			publish)
+				[ -z "$l_classify_backup" ] || l_classify_backup_changed=1
+				;;
+			readonly)
+				[ "$l_classify_backup" = "$(cat "$CONTRACT_CLEAN_DIR/backup.digest")" ] ||
+					l_classify_backup_changed=1
+				;;
+			esac
+			if [ "$l_classify_backup_changed" -eq 1 ]; then
+				CONTRACT_VERDICT=fail-open
+				CONTRACT_VERDICT_DETAIL="FAIL-OPEN: the stopped run changed backup files:
 $l_classify_backup"
-			return 0
+				return 0
+			fi
 		fi
 		CONTRACT_VERDICT=stopped
 	fi
@@ -510,33 +561,40 @@ $l_classify_backup"
 	fi
 }
 
-# Purpose: Mask the per-run ssh control socket paths (-S operands) so a FAIL
-# line compares with the clean call's argv.
-# Usage: ... | contract_mask_sockets
-contract_mask_sockets() {
-	sed 's|-S [^ ]*|-S SOCKET|g'
-}
-
 # Purpose: Return 0 when RUN_DIR/stderr holds exactly one structured runtime
 # failure report whose exit_status is CONTRACT_STATUS.
 # Usage: contract_has_failure_report
 contract_has_failure_report() {
-	l_report_err="$RUN_DIR/stderr"
-	[ "$(grep -c '^zxfer: failure report begin$' "$l_report_err")" -eq 1 ] &&
-		[ "$(grep -c '^zxfer: failure report end$' "$l_report_err")" -eq 1 ] &&
-		grep -qx "exit_status: $CONTRACT_STATUS" "$l_report_err" &&
-		grep -qx 'failure_class: runtime' "$l_report_err" &&
-		grep -q '^failure_stage: .' "$l_report_err" &&
-		grep -q '^message: .' "$l_report_err"
+	awk -v expected_status="exit_status: $CONTRACT_STATUS" '
+		$0 == "zxfer: failure report begin" { begin_count++ }
+		$0 == "zxfer: failure report end" { end_count++ }
+		$0 == expected_status { has_status = 1 }
+		$0 == "failure_class: runtime" { has_class = 1 }
+		/^failure_stage: ./ { has_stage = 1 }
+		/^message: ./ { has_message = 1 }
+		END {
+			exit !(begin_count == 1 && end_count == 1 &&
+				has_status && has_class && has_stage && has_message)
+		}
+	' "$RUN_DIR/stderr"
 }
 
-# Purpose: Print the mutating calls that start after the injected failure,
-# minus the pipeline partner and -j sibling starts the header allows.
-# Usage: contract_late_mutations <zfs-log> <fail-line-number>
-contract_late_mutations() {
-	awk -v fail_at="$2" -v source_root="$ZXFER_MOCKBIN_SOURCE_ROOT" \
+# Purpose: Inspect a run's zfs.log in one awk pass: verify the intended FAIL
+# line hit exactly once (masking per-run ssh -S socket paths) and, when
+# check-late is 1, collect any mutating calls starting after it minus the
+# pipeline partner and -j sibling starts the header allows.
+# Usage: contract_inspect_zfs_log <zfs-log> <expected-fail-line> <check-late>;
+# prints "missed" or "ok" on line 1, followed by any disallowed late mutations.
+contract_inspect_zfs_log() {
+	CONTRACT_EXPECTED_FAIL=$2 \
+		awk -v check_late="$3" \
+		-v source_root="$ZXFER_MOCKBIN_SOURCE_ROOT" \
 		-v dest_root="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
 		-v siblings="$CONTRACT_SIBLINGS" '
+		function mask_sockets(line) {
+			gsub(/-S [^ ]*/, "-S SOCKET", line)
+			return line
+		}
 		# Drop the shell quoting a rendered remote command adds.
 		function unquote(word) {
 			gsub(quote, "", word)
@@ -552,39 +610,59 @@ contract_late_mutations() {
 		}
 		BEGIN {
 			quote = sprintf("%c", 39)
+			expected = mask_sockets(ENVIRON["CONTRACT_EXPECTED_FAIL"])
+			fail_count = 0
+			fail_at = 0
+			late_n = 0
 		}
-		NR == fail_at {
-			n = split(siblings, sibling, " ")
-			for (i = 4; i <= NF; i++) {
-				word = unquote($i)
-				if (word == "send")
-					is_send = 1
-				for (s = 1; s <= n; s++) {
-					sibling_dest = destination_of(sibling[s])
-					if (word == sibling_dest || destination_of(word) == sibling_dest)
-						touched[s] = 1
+		/^FAIL / {
+			fail_count++
+			if (fail_count == 1) {
+				fail_at = NR
+				fail_line = $0
+				if (check_late) {
+					n = split(siblings, sibling, " ")
+					for (i = 4; i <= NF; i++) {
+						word = unquote($i)
+						if (word == "send")
+							is_send = 1
+						for (s = 1; s <= n; s++) {
+							sibling_dest = destination_of(sibling[s])
+							if (word == sibling_dest || destination_of(word) == sibling_dest)
+								touched[s] = 1
+						}
+					}
+					# The pipeline partner of a failed send.
+					if (is_send) {
+						partner = destination_of(unquote($NF))
+						if (partner != "")
+							allowed[partner] = 1
+					}
+					# Every other sibling of a -j child whose call failed.
+					for (s = 1; s <= n; s++)
+						if (s in touched)
+							for (t = 1; t <= n; t++)
+								if (!(t in touched))
+									allowed[destination_of(sibling[t])] = 1
 				}
 			}
-			# The pipeline partner of a failed send.
-			if (is_send) {
-				partner = destination_of(unquote($NF))
-				if (partner != "")
-					allowed[partner] = 1
-			}
-			# Every other sibling of a -j child whose call failed.
-			for (s = 1; s <= n; s++)
-				if (s in touched)
-					for (t = 1; t <= n; t++)
-						if (!(t in touched))
-							allowed[destination_of(sibling[t])] = 1
 			next
 		}
-		NR > fail_at && /^(MUTATE |receive |recv |unmount |mount )/ {
+		check_late && fail_at > 0 && /^(MUTATE |receive |recv |unmount |mount )/ {
 			if (($1 == "receive" || $1 == "recv") && ($NF in allowed)) {
 				delete allowed[$NF]
 				next
 			}
-			print
+			late[++late_n] = $0
+		}
+		END {
+			if (fail_count != 1 || mask_sockets(fail_line) != expected) {
+				print "missed"
+				exit 0
+			}
+			print "ok"
+			for (i = 1; i <= late_n; i++)
+				print late[i]
 		}
 	' "$1"
 }
@@ -1009,7 +1087,7 @@ contract_run_remote() {
 	: >"$SSH_LOG"
 	(
 		MOCK_SSH_LOG=$SSH_LOG
-		PATH=$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")
+		PATH="$MOCKBIN_DIR:$ZXFER_MOCKBIN_SYSTEM_SECURE_PATH"
 		export MOCK_SSH_LOG PATH
 		planning_run_zxfer "$l_remote_state" "$@"
 	)

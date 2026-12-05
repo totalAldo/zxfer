@@ -20,8 +20,10 @@
 planning_default_source_root=$ZXFER_MOCKBIN_SOURCE_ROOT
 planning_default_dest_root=$ZXFER_MOCKBIN_DEST_ROOT
 planning_default_dest_mapped_root=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
+planning_default_template_dir=""
 
 oneTimeSetUp() {
+	planning_default_template_dir=""
 	zxfer_test_create_tmpdir "zxfer_blackbox"
 }
 
@@ -29,13 +31,14 @@ planning_reset_mock_env() {
 	unset MOCK_ZFS_LOG MOCK_ZFS_FIXTURE_DIR MOCK_ZFS_DEFAULT_STATUS \
 		MOCK_ZFS_STRICT_RECEIVE MOCK_ZFS_ARGV_LOG MOCK_ZFS_ARGV_VERBS \
 		MOCK_ZFS_ARGV_FORMAT MOCK_ZFS_DELAY_RECEIVE_GLOB \
-		MOCK_ZFS_DELAY_RECEIVE_SECONDS MOCK_ZFS_RECEIVE_BYTES_LOG \
-		MOCK_ZFS_RECEIVE_STREAM_DIR MOCK_ZFS_FAIL_AFTER_OUTPUT_DIR \
-		MOCK_SPAWN_LOG MOCK_SSH_LOG MOCK_SSH_HANDSHAKE_S MOCK_SSH_MUX_S \
-		MOCK_SSH_REJECT_CONTROL_MASTER MOCK_SSH_READ_STDIN \
-		MOCK_SSH_CAPABILITY_RESPONSE_FILE MOCK_PARALLEL_ARGV_LOG \
-		MOCK_SVCADM_FAIL MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_MATCH \
-		MOCK_FAIL_DIR MOCK_FAIL_STDERR MOCK_FAIL_STATUS ZXFER_BACKUP_DIR
+		MOCK_ZFS_DELAY_RECEIVE_SECONDS MOCK_ZFS_DELAY_RECEIVE_UNTIL_LOG \
+		MOCK_ZFS_RECEIVE_BYTES_LOG MOCK_ZFS_RECEIVE_STREAM_DIR \
+		MOCK_ZFS_FAIL_AFTER_OUTPUT_DIR MOCK_SPAWN_LOG MOCK_SSH_LOG \
+		MOCK_SSH_HANDSHAKE_S MOCK_SSH_MUX_S MOCK_SSH_REJECT_CONTROL_MASTER \
+		MOCK_SSH_READ_STDIN MOCK_SSH_CAPABILITY_RESPONSE_FILE \
+		MOCK_PARALLEL_ARGV_LOG MOCK_SVCADM_FAIL MOCK_FAIL_TOOL MOCK_FAIL_CALL \
+		MOCK_FAIL_MATCH MOCK_FAIL_DIR MOCK_FAIL_STDERR MOCK_FAIL_STATUS \
+		ZXFER_BACKUP_DIR
 }
 
 setUp() {
@@ -66,20 +69,59 @@ planning_use_fixture_roots() {
 	ZXFER_MOCKBIN_DEST_MAPPED_ROOT=$3
 }
 
+# Purpose: Lazily build the immutable default-root template (canned zfs plus
+# the 2-child x 3-snapshot noop and incremental trees) once per suite process
+# under TEST_TMPDIR so planning_setup_env can reuse it without rebuilding.
+# Usage: planning_ensure_default_template; sets planning_default_template_dir.
+planning_ensure_default_template() {
+	l_tpl_dir="$TEST_TMPDIR/default_template"
+	if [ -f "$l_tpl_dir/.ready" ] && [ -x "$l_tpl_dir/zfs" ] &&
+		[ -d "$l_tpl_dir/fixtures/noop" ] &&
+		[ -d "$l_tpl_dir/fixtures/incremental" ]; then
+		planning_default_template_dir=$l_tpl_dir
+		return 0
+	fi
+	rm -rf "$l_tpl_dir"
+	mkdir -p "$l_tpl_dir" ||
+		fail "Unable to create blackbox default template directory."
+	zxfer_mockbin_write_canned_zfs "$l_tpl_dir/zfs" ||
+		fail "Unable to write template canned zfs."
+	zxfer_mockbin_build_fixture_tree "$l_tpl_dir/fixtures" 2 3 ||
+		fail "Unable to build template fixture tree."
+	: >"$l_tpl_dir/.ready" ||
+		fail "Unable to mark blackbox default template ready."
+	planning_default_template_dir=$l_tpl_dir
+}
+
 # Purpose: Build the standard environment: canned zfs in MOCKBIN_DIR plus the
 # 2-child x 3-snapshot fixture tree in FIXTURE_DIR ("noop" and "incremental").
+# Default-root cases reuse a suite-scoped read-only template (symlinking zfs
+# into each case's private MOCKBIN_DIR); custom roots build into CASE_DIR.
 # Usage: planning_setup_env
 planning_setup_env() {
 	planning_reset_mock_env
 	MOCKBIN_DIR="$CASE_DIR/mockbin"
-	FIXTURE_DIR="$CASE_DIR/fixtures"
 	ZFS_LOG="$CASE_DIR/zfs.log"
 
 	mkdir -p "$MOCKBIN_DIR" || fail "Unable to create mock bin directory."
-	zxfer_mockbin_write_canned_zfs "$MOCKBIN_DIR/zfs" ||
-		fail "Unable to write canned zfs."
-	zxfer_mockbin_build_fixture_tree "$FIXTURE_DIR" 2 3 ||
-		fail "Unable to build fixture tree."
+	if [ "$ZXFER_MOCKBIN_SOURCE_ROOT" = "$planning_default_source_root" ] &&
+		[ "$ZXFER_MOCKBIN_DEST_ROOT" = "$planning_default_dest_root" ] &&
+		[ "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" = "$planning_default_dest_mapped_root" ] &&
+		[ -n "${TEST_TMPDIR:-}" ] && [ -d "$TEST_TMPDIR" ]; then
+		planning_ensure_default_template
+		rm -f "$MOCKBIN_DIR/zfs"
+		ln -s "$planning_default_template_dir/zfs" "$MOCKBIN_DIR/zfs" ||
+			fail "Unable to link canned zfs."
+		FIXTURE_DIR="$planning_default_template_dir/fixtures"
+	else
+		FIXTURE_DIR="$CASE_DIR/fixtures"
+		rm -f "$MOCKBIN_DIR/zfs"
+		zxfer_mockbin_write_canned_zfs "$MOCKBIN_DIR/zfs" ||
+			fail "Unable to write canned zfs."
+		rm -rf "$FIXTURE_DIR"
+		zxfer_mockbin_build_fixture_tree "$FIXTURE_DIR" 2 3 ||
+			fail "Unable to build fixture tree."
+	fi
 }
 
 # Purpose: Run ./zxfer against one fixture state dir, capturing stdout and
@@ -246,14 +288,22 @@ planning_force_manifest_failure() {
 		fail "Unable to install rewritten manifest."
 }
 
-# Purpose: Configure the canned zfs so a receive into a matching dataset sleeps
+# Purpose: Configure the canned zfs so a receive into a matching dataset waits
 # first, keeping that receive in flight for ordering or signal tests.
-# Usage: planning_delay_canned_zfs_receive <dataset-glob> <seconds>; the glob
-# is a sh case pattern matched against the receive's last argument.
+# Usage: planning_delay_canned_zfs_receive <dataset-glob> <seconds>
+# [until-log-line]; the glob is a sh case pattern matched against the receive's
+# last argument. When until-log-line is given, the receive polls $MOCK_ZFS_LOG
+# until that exact line appears, capped at <seconds> seconds.
 planning_delay_canned_zfs_receive() {
 	MOCK_ZFS_DELAY_RECEIVE_GLOB=$1
 	MOCK_ZFS_DELAY_RECEIVE_SECONDS=$2
 	export MOCK_ZFS_DELAY_RECEIVE_GLOB MOCK_ZFS_DELAY_RECEIVE_SECONDS
+	if [ "$#" -ge 3 ] && [ -n "$3" ]; then
+		MOCK_ZFS_DELAY_RECEIVE_UNTIL_LOG=$3
+		export MOCK_ZFS_DELAY_RECEIVE_UNTIL_LOG
+	else
+		unset MOCK_ZFS_DELAY_RECEIVE_UNTIL_LOG
+	fi
 }
 
 # Purpose: Configure the canned zfs so each call also appends its arguments,
@@ -1004,7 +1054,7 @@ planning_run_backup_zxfer_over_ssh() {
 	: >"$SSH_LOG"
 	export MOCK_SSH_LOG="$SSH_LOG"
 	(
-		PATH=$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")
+		PATH="$MOCKBIN_DIR:$ZXFER_MOCKBIN_SYSTEM_SECURE_PATH"
 		export PATH
 		planning_run_backup_zxfer "$@"
 	)

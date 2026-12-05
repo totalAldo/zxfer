@@ -150,8 +150,7 @@ test_run_coverage_xtrace_shell_keeps_tracing_after_a_suite_closes_fd_9() {
 		return 0
 	fi
 	l_script_file="$TEST_TMPDIR/trace-survives-fd9-close.sh"
-	cat >"$l_script_file" <<'EOS'
-#!/bin/sh
+	zxfer_test_write_script "$l_script_file" <<'EOS'
 before=1
 exec 9<&- 2>/dev/null || true
 after=1
@@ -186,8 +185,7 @@ test_run_coverage_zxfer_wrapper_traces_the_launcher_and_its_modules() {
 	l_trace_dir="$TEST_TMPDIR/wrapped-traces"
 	rm -rf "$l_root" "$l_trace_dir"
 	mkdir -p "$l_root/src" "$l_trace_dir"
-	cat >"$l_root/zxfer" <<'EOS'
-#!/bin/sh
+	zxfer_test_write_script "$l_root/zxfer" <<'EOS'
 . "${0%/*}/src/zxfer_mod.sh"
 zxfer_mod_report "$0" "$@"
 exit 3
@@ -197,7 +195,6 @@ zxfer_mod_report() {
 	printf 'launcher=%s args=%s|%s\n' "$1" "$2" "$3"
 }
 EOS
-	chmod 700 "$l_root/zxfer"
 
 	output=$(run_coverage_helper '
 		ZXFER_ROOT=$1
@@ -220,15 +217,13 @@ test_run_coverage_render_bash_xtrace_report_emits_single_aggregate_total_row() {
 	prepare_coverage_fixture total-row
 	l_second_file="$l_fake_root/src/second.sh"
 	printf '%s\n%s\n' "$l_source_file" "$l_second_file" >"$l_target_list_file"
-	cat >"$l_source_file" <<'EOF'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'EOF'
 printf '%s\n' a1
 printf '%s\n' a2
 printf '%s\n' a3
 printf '%s\n' a4
 EOF
-	cat >"$l_second_file" <<'EOF'
-#!/bin/sh
+	zxfer_test_write_script "$l_second_file" <<'EOF'
 printf '%s\n' b1
 printf '%s\n' b2
 EOF
@@ -255,8 +250,7 @@ EOF
 
 test_run_coverage_render_bash_xtrace_report_uses_repo_relative_paths() {
 	prepare_coverage_fixture 'relative paths'
-	cat >"$l_source_file" <<'EOF'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'EOF'
 printf '%s\n' one
 printf '%s\n' two
 EOF
@@ -304,8 +298,7 @@ test_render_report_rejects_unreadable_inputs_and_accepts_empty_files() {
 test_runner_reports_a_missing_target_after_the_suite_passes() {
 	l_suite_dir="$TEST_TMPDIR/successful-suite"
 	mkdir -p "$l_suite_dir"
-	printf '#!/bin/sh\nexit 0\n' >"$l_suite_dir/run_shunit_tests.sh"
-	chmod +x "$l_suite_dir/run_shunit_tests.sh"
+	zxfer_test_write_script "$l_suite_dir/run_shunit_tests.sh" 'exit 0'
 	output=$(run_coverage_helper '
 		TEST_DIR=$1
 		COVERAGE_DIR="$TEST_TMPDIR/missing-target-report"
@@ -323,8 +316,7 @@ test_runner_reports_a_missing_target_after_the_suite_passes() {
 
 test_run_coverage_render_bash_xtrace_report_ignores_untraceable_shell_syntax() {
 	prepare_coverage_fixture syntax
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 (
 printf '%s\n' one
 )
@@ -370,8 +362,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_ignores_quoted_heredoc_payloads() {
 	prepare_coverage_fixture quoted-heredoc
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 {
 printf '%s\n' block
 } <<-'QUOTED'
@@ -402,8 +393,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_ignores_compound_control_delimiters() {
 	prepare_coverage_fixture control-delimiters
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 if (
 printf '%s\n' condition
 ); then
@@ -441,8 +431,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_ignores_multiline_command_substitutions() {
 	prepare_coverage_fixture command-subst
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 captured=$(
 printf '%s\n' one
 )
@@ -464,8 +453,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_ignores_unattributable_command_substitution_openers() {
 	prepare_coverage_fixture command-subst-openers
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 continued=$(render_value \
 	'one')
 piped=$(printf '%s\n' input |
@@ -497,8 +485,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_ignores_quoted_closes_in_command_substitution_openers() {
 	prepare_coverage_fixture command-subst-quoted-close
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 continued=$(printf "%s)" \
 	input)
 printf '%s\n' "$continued"
@@ -519,8 +506,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_balances_nested_parentheses_in_command_substitution_openers() {
 	prepare_coverage_fixture command-subst-nested-opener
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 continued=$( (printf '%s\n' one) |
 	sed 's/one/two/')
 printf '%s\n' "$continued"
@@ -542,8 +528,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_ignores_command_substitution_close_lines_with_redirections() {
 	prepare_coverage_fixture command-subst-redir
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 captured=$(
 printf '%s\n' one
 ) 2>/dev/null
@@ -565,8 +550,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_tracks_nested_scopes_inside_multiline_command_substitutions() {
 	prepare_coverage_fixture command-subst-nested
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 captured=$(
 (
 printf '%s\n' one
@@ -589,8 +573,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_ignores_multiline_single_quoted_bodies() {
 	prepare_coverage_fixture single-quote
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 awk '
 BEGIN {
 	print "hello"
@@ -614,8 +597,7 @@ TRACE
 
 test_run_coverage_ignores_multiline_single_quote_openers_with_inline_data() {
 	prepare_coverage_fixture inline-single-quote
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 MANIFEST='first-item
 second-item
 third-item'
@@ -635,8 +617,7 @@ TRACE
 
 test_run_coverage_single_quoted_double_quotes_do_not_hide_following_executable_lines() {
 	prepare_coverage_fixture single-quoted-double-quote
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 MANIFEST='first " item
 second-item
 third-item'
@@ -660,8 +641,7 @@ TRACE
 # shellcheck disable=SC1003  # The assertion matches literal shell source.
 test_run_coverage_does_not_treat_escaped_or_double_quoted_apostrophes_as_multiline_openers() {
 	prepare_coverage_fixture literal-apostrophe
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 escaped=${escaped#*\'}
 quoted="an apostrophe isn't a shell quote here"
 printf '%s\n' before-comment;# operator isn't a shell quote
@@ -688,8 +668,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_ignores_multiline_single_quoted_bodies_started_on_backslash_continuations() {
 	prepare_coverage_fixture single-quote-continuation
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 awk \
 	-v mode=1 '
 BEGIN {
@@ -713,8 +692,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_ignores_backslash_continuation_lines() {
 	prepare_coverage_fixture continuation
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 rm -f "$1" \
 	"$2" \
 	"$3"
@@ -735,8 +713,7 @@ TRACE
 
 test_run_coverage_render_bash_xtrace_report_overwrites_existing_outputs() {
 	prepare_coverage_fixture overwrite
-	cat >"$l_source_file" <<'SCRIPT'
-#!/bin/sh
+	zxfer_test_write_script "$l_source_file" <<'SCRIPT'
 printf '%s\n' one
 printf '%s\n' two
 SCRIPT

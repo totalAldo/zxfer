@@ -35,8 +35,9 @@ same relative mapping, and each dataset gets its own snapshot and property plan.
    cleanup traps, trusted helpers, and private temporary storage, then calls
    `zxfer_session_run`. That function parses and validates the CLI, prepares
    remote connections when requested, and initializes endpoint policy.
-   CLI prepares local codecs after parsing, before any SSH connection.
-   `zxfer_resolve_cli_command_safe` in remote hosts resolves a command head
+   CLI parsing in session prepares local codecs after parsing, before any SSH
+   connection. `zxfer_resolve_cli_command_safe` in
+   [SSH transport](../src/zxfer_ssh_transport.sh) resolves a command head
    locally or remotely and quotes its arguments. Dependency lookup and path
    validation support that operation without calling remote coordination.
    Session's endpoint initializer publishes the resolved OS, zfs command and
