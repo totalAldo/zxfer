@@ -281,7 +281,7 @@ zxfer_reset_session_state() {
 	zxfer_reset_property_session_state
 	zxfer_reset_remote_host_state
 
-	g_zxfer_version="2.0.20261119"
+	g_zxfer_version="2.0.20261204"
 	g_zxfer_local_os=""
 	g_backup_file_extension=".zxfer_backup_info"
 }
