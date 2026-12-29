@@ -1,4 +1,4 @@
 interface:
   display_name: "zxfer Known Issues"
-  short_description: "Track new zxfer known issues"
-  default_prompt: "Use $zxfer-known-issues to audit this zxfer change for new KNOWN_ISSUES entries and architecture themes."
+  short_description: "Check and deduplicate zxfer issues"
+  default_prompt: "Use $zxfer-known-issues to check this report against the current inventory and explain whether it needs an entry."

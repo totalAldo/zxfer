@@ -10,9 +10,8 @@ belong here.
 - Contract suites (`tests/test_contract_*.sh`) run the real `./zxfer`
   launcher against the canned zfs of `tests/mock_toolchain_helper.sh` and pin
   what an operator sees: argv, output, exit codes and failure reports.
-- Module suites (`tests/test_zxfer_*.sh`) unit-test `src/` functions. The
-  send/receive entry includes the job-supervision fragment with its own
-  spawn/status-file fixture, alongside pipeline preparation tests.
+- Module suites (`tests/test_zxfer_*.sh`) unit-test `src/` functions directly
+  with one self-contained suite per owning module.
 - Tool self-tests (`tests/test_run_*.sh`, `tests/test_validate.sh`,
   `tests/test_ci_*.sh`, `tests/test_generate_solaris_manpage.sh`) test the
   runners, `validate.sh`, the CI workflow contracts and the man-page
@@ -73,8 +72,7 @@ neither it nor `tests/validation_map.tsv` is evaluated as shell.
   runs the offline budget check and the selected unit suites, and prints but
   never runs integration, performance and documentation follow-ups. A change
   to `src/zxfer_NAME.sh` selects `tests/test_zxfer_NAME.sh` and every
-  contract suite by name; a `tests/suites/*` fragment selects the entry suite
-  whose literal source statement names it. Every path must also match
+  contract suite by name. Every path must also match
   a row of `tests/validation_map.tsv` (first match wins; an unmatched path
   stops `quick`), which adds exception suites (`@contract` means every
   contract suite, `@self` the changed suite), integration groups, perf cases
@@ -91,10 +89,12 @@ neither it nor `tests/validation_map.tsv` is evaluated as shell.
 - `bootstrap` installs the pinned lint tools; `doctor` reports shells, QEMU,
   ZFS commands and cached tools without downloading or running them.
 
-`quick` and the unit step of `full` run four suites at a time;
-`ZXFER_VALIDATE_JOBS` changes that. The coverage step of `full` reruns every
-suite at the unit runner's default (the CPU count, at most 4), which
-`ZXFER_VALIDATE_JOBS` does not change. No profile runs
+`quick` and the unit step of `full` run four suites at a time by default.
+Set `ZXFER_VALIDATE_JOBS` to a positive integer to change that limit.
+The shared test helper clears this setting inside each suite so nested
+validation uses the default unless a test supplies its own value.
+The coverage step of `full` reruns every suite at the unit runner's default
+(the CPU count, at most 4). No profile runs
 `tests/run_integration_zxfer.sh` on the host.
 
 ## Unit Runner
@@ -105,19 +105,20 @@ suite at the unit runner's default (the CPU count, at most 4), which
 - `--jobs N` bounds concurrent suites (default: the CPU count, at most 4,
   never more than the runnable suites; a larger explicit value is announced
   and clamped). With more than one job each suite's output is buffered and
-  replayed in suite order, and the known-slow suites (`RUNNER_SLOW_SUITES`
-  in the runner, longest first) start before the rest, so a long suite never
-  starts last and stretches the run; `--jobs 1` runs and streams in suite
-  order.
+  replayed in suite order, the known-slow suites (`RUNNER_SLOW_SUITES` in
+  the runner, longest first) start before the rest so a long suite never
+  starts last and stretches the run, and process-heavy suites
+  (`RUNNER_SERIAL_SUITES`) run one at a time after all parallel suites drain;
+  `--jobs 1` runs and streams in suite order.
 - `--suite-timeout SECONDS` (or `ZXFER_TEST_SUITE_TIMEOUT`; default 900,
   0 disables) stops a suite that runs longer: the runner prints the suite
   and its processes, sends TERM, then KILL, replays the partial output and
   reports `timed out after Ns`. A timeout makes the run exit 124.
 - `--skip-tool-suites` leaves out the tool self-tests. The portable-shell,
-  FreeBSD, OmniOS and xcode-27 CI lanes use it; the tool suites run on
-  ubuntu-26.04 and macos-26.
+  FreeBSD and OmniOS jobs use it. The tool suites run on `ubuntu-26.04`
+  and `xcode-27` (macOS 27).
 - `--list-suites` (alias `--list`) and `--list-tests SUITE` print without
-  running anything; `--list-tests` also reads the fragments an entry names.
+  running anything.
 - `--suite SUITE --test NAME ...` runs named tests. Names are validated
   before any suite starts, a repeated `--suite` merges into its first
   position, and `--test NAME SUITE` still works for one positional suite.
@@ -145,7 +146,13 @@ stops them with TERM.
 
 ## Unit-Test Layout
 
-Contract suites come first:
+Use the [behavior and test map](./developer-walkthrough.md#find-the-owner-and-its-tests)
+to locate a module and its contract suite. In suites using
+`tests/helpers/blackbox.sh`, pass a captured exit status to
+`blackbox_assert_status LABEL EXPECTED ACTUAL`. It reads the run's stderr only
+on failure. `planning_setup_socket_ssh` installs the socket-aware mock and
+initializes a case-local log. `planning_assert_no_changes` checks for both
+mutations and transfers. Keep separate assertions when one is expected.
 
 | Suite | Pins |
 | --- | --- |
@@ -158,22 +165,17 @@ Contract suites come first:
 | `test_contract_send_receive.sh` | Seeding, the re-plan after a `-d` destroy, `-n`/`-s`/`-m`/`-Y` passes, the post-seed property pass, `-j` scheduling and job failures, `-D` progress templates, probes and failures, and `-z` across every ssh hop. |
 | `test_contract_verbose.sh` | `-v`/`-V` output for hostile property values, and `-V` counters that start at zero whatever the environment holds. |
 
-Every `src/zxfer_NAME.sh` has one home: `tests/test_zxfer_NAME.sh` and the
-fragments it runs from `tests/suites/zxfer_NAME_TOPIC_tests.sh`.
-`test_zxfer_launcher.sh` also covers the `src/zxfer_modules.sh` loader, and
-`test_zxfer_cleanup_child_wrapper.sh` covers the standalone wrapper.
-`test_zxfer_mock_toolchain.sh` tests the canned zfs and
-`test_zxfer_microbench_budgets.sh` the spawn budgets.
+Start with `tests/test_zxfer_NAME.sh` for `src/zxfer_NAME.sh`. The
+[validation map](../tests/validation_map.tsv) records extra suites and
+exceptions. In particular, `test_zxfer_launcher.sh` covers both `./zxfer`
+and `src/zxfer_modules.sh`. SSH transport has two entry suites,
+`test_zxfer_ssh_transport.sh` and `test_zxfer_remote_hosts.sh`.
+`test_zxfer_cleanup_child_wrapper.sh` covers the standalone wrapper,
+`test_zxfer_mock_toolchain.sh` tests the canned zfs, and
+`test_zxfer_microbench_budgets.sh` checks the spawn budgets.
 
-A fragment's literal `. "$TESTS_DIR/suites/NAME.sh"` source statement is its
-single membership declaration. Quote the entire path and keep the ShellCheck
-source annotation above it. `tests/helpers/test_catalog.sh` reads the statements
-for registration, `--list-tests`, and `validate.sh quick` without evaluating the
-entry script.
-`suite() { zxfer_test_register_suite_tests "$0"; }` registers the entry's tests
-followed by each fragment's tests in source order. A fragment keeps the fixture its cases were
-written for: the entry's `setUp` asks `zxfer_test_running_test_is_in FILE`
-(`tests/helpers/loader.sh`) and applies it to that fragment's cases only.
+`tests/helpers/test_catalog.sh` discovers `test_*` functions directly from each
+suite file without evaluating it.
 
 `tests/test_helper.sh` loads every module in `src/zxfer_modules.sh` order, so
 every suite sees the whole function set, and provides the lifecycle and
@@ -186,7 +188,8 @@ A suite that needs clean module state calls
 resets without creating a run root or narrowing PATH. Stub `src/` functions
 inside a subshell. Domain fixtures are opt-in files in
 `tests/helpers/*_fixtures.sh` (`exec`, `remote_host`, `runtime`, `send_job`,
-`property`, `replication`, `snapshot_discovery`, `fake_tool`, `backup`);
+`property`, `replication`, `fake_tool`), and
+validation/runner scripts share `tests/helpers/runner_common.sh`;
 contract suites share `tests/helpers/blackbox.sh` (the fixture tree, canned
 zfs wrappers, and mock ssh, parallel, zstd and `svcadm`). Use
 `planning_run_recursive STATE_DIR [OPTION...]` to replicate between the
@@ -199,12 +202,14 @@ programs; shared helpers contain no `eval`. An intentional reload after stubbing
 uses `zxfer_source_modules_for_tests "$ZXFER_ROOT"`; partial-load test aliases
 have been removed.
 
-The vendored `tests/shunit2/shunit2` (2.1.8) carries two local changes:
-`_shunit_escapeCharInStr` escapes with `awk` (BSD `sed` rejects upstream's
-expression), and `assertContains`/`assertNotContains` match the expected text
-as one literal substring (`_shunit_containsLiteral`), which
-`test_vendored_shunit2_contains_matches_literal_text` pins. Keep both when
-updating shunit2.
+The vendored `tests/shunit2/shunit2` (2.1.8) carries local changes to keep when
+updating shunit2: `_shunit_escapeCharInStr` escapes with `awk` (BSD `sed`
+rejects upstream's expression), `assertContains`/`assertNotContains` match the
+expected text as one literal substring (`_shunit_containsLiteral`, pinned by
+`test_vendored_shunit2_contains_matches_literal_text`), hot counter arithmetic
+uses POSIX `$((...))` instead of `expr`, `assertTrue`/`assertFalse` use POSIX
+`case` integer checks, and `assertNull`/`assertNotNull` use direct `[ -z ]` /
+`[ -n ]` checks (while keeping `_shunit_escapeCharactersInString` defined).
 
 The FreeBSD and OmniOS unit guests run the suites as root, so owner and
 permission tests must fake the other identity rather than assume a non-root
@@ -243,17 +248,27 @@ must not change its backup files. The default run is about 160 zxfer runs;
 
 ## Argv Fuzz
 
-`tests/run_argv_fuzz.sh [--seed N] [--iterations N] [--case K] [--keep]`
+`tests/run_argv_fuzz.sh [--seed N] [--iterations N] [--case K] [--jobs N] [--keep]`
 generates small trees (a root and one to four children, prefix-sharing
 sibling names, some volumes) with names of alnum, space, `-`, `_`, `.` and
 `:`, and user property values that mix bytes 0x01-0x7f with tabs, newlines,
 CR, `\001`, quotes, backslashes, `$(`, backticks, `%`, commas and `=`,
 including values shaped like another `zfs get -H` record. It runs the real
-launcher against a model-backed fake zfs (`tests/helpers/argv_fuzz.awk`) in
+launcher against a model-backed fake zfs (`tests/helpers/argv_fuzz_zfs.awk`,
+shared with the generator/checker in `tests/helpers/argv_fuzz.awk`) in
 seven modes (`-R`, `-P -R`, `-P -R` with recursive gets refused, `-j 2 -P -R`,
 `-O localhost`, `-T localhost`, and a control-byte operand that must fail
 closed), and requires every value to arrive as one byte-identical argument
-and the destination to converge. The generator has its own Park-Miller
+and the destination to converge. `--jobs N` bounds parallel workers (default:
+the CPU count, at most 4) while replaying output and exit status in
+deterministic case and mode order. A worker that exits without reporting,
+a missing or malformed status, or an incomplete run count stops the runner
+with exit status 2. On cancellation the runner prevents workers from
+starting another mode. It uses a fresh process listing for TERM and KILL,
+checks that each worker still belongs to the runner and rechecks process
+start times before signalling. Cleanup is best effort when a worker exits
+and its children are reparented or process information is unavailable.
+The generator has its own Park-Miller
 stream, so a seed reproduces with any awk; a failure prints
 `./tests/run_argv_fuzz.sh --seed N --case K --iterations 1 --keep`.
 `tests/test_run_argv_fuzz.sh` runs one fixed seed, proves that injected
@@ -334,8 +349,11 @@ sequenceDiagram
     Matrix-->>Host: summary and cleanup
 ```
 
-- Profiles: `smoke` (Ubuntu 26.04), `local` (plus FreeBSD 15.1), `full` and
-  `ci` (plus OmniOS r151058). Automated runs use `smoke` or `local` only.
+- The `smoke` profile runs Ubuntu 26.10. The `local` profile adds FreeBSD
+  15.2, and `full` and `ci` also include OmniOS r151060. The
+  [platform table](./platforms.md#integration-test-hosts) compares these
+  QEMU guests with GitHub Actions. Automated local runs use `smoke` or
+  `local` only.
   `--list-profiles` and `--list-guests` print the choices;
   `tests/vm/guest_manifest.tsv` holds the guest metadata, validated before
   use and pinned by `tests/test_run_vm_matrix.sh`. Each profile named in a
@@ -459,15 +477,15 @@ need root.
 
 | Workflow | Jobs |
 | --- | --- |
-| `tests.yml` | shunit2 on ubuntu-26.04 (`--jobs 4`), macos-26 and xcode-27 (macOS 27 preview, `--jobs 1`); dash, `bash --posix` and busybox ash (`--jobs 4`); FreeBSD 15.1 (ZFS root) and OmniOS r151060 `vmactions` guests (`--jobs 2`, OmniOS through `bash --posix`); and the gating `argv-fuzz` job. Only ubuntu-26.04 and macos-26 run the tool self-tests. |
+| `tests.yml` | Full shunit2 suite including tool self-tests on `ubuntu-26.04` (`--jobs 4`) and `xcode-27` (macOS 27, `--jobs 3`). The portable shell jobs run dash, `bash --posix` and busybox ash (`--jobs 4`). The `vmactions` guests run FreeBSD 15.2 (ZFS root) and OmniOS r151060 (`--jobs 2`, OmniOS through `bash --posix`). The seeded `argv-fuzz` job gates CI. |
 | `lint.yml` | Every `tests/run_lint.sh` target as a matrix; `tests/test_ci_workflow_contracts.sh` keeps the matrix equal to `run_lint.sh --list`. |
 | `coverage.yml` | Report-only bash-xtrace coverage (summary in the job summary, report as an artifact) and a non-blocking kcov pass over the contract and module suites in the digest-pinned `kcov/kcov` image with `procps` and `openssh-client` added (zxfer requires `ps`; the remote backup cases resolve `ssh`). |
 | `perf.yml` | The advisory `perf-advisory` job: `run_perf_ab.sh` against `origin/upstream-compat-final`, then against the code the push replaces (the merge base with `origin/main`, or the pre-push tip on `main`) with `props`, plus the micro-bench TOTAL and ssh rows; never gates. |
 | `integration.yml` | The direct-host harness on ubuntu-26.04 (`sudo`, preserved workdir), and FreeBSD and OmniOS `vmactions` guests that run the harness in-guest (OmniOS under `/usr/xpg4/bin/sh`), copy failure artifacts back and restore the guest status in a host-side step. |
 | `packaging.yml` | The `rpm` job on ubuntu-26.04: `rpmbuild -bb` of `packaging/zxfer.spec` from a `git archive` tarball named as the spec's `Source0`, a check that the package holds the wrapper, the launcher, every `src/` module and the man page, and a run of the packaged launcher from its libexec tree (`-h`, then a failure report that must name the spec's version). Nothing is installed on the runner. |
 
-Every workflow cancels superseded runs for the same ref. The macOS lanes do
-not install ZFS: they are `/bin/sh` and BSD-userland portability gates. The
+Every workflow cancels superseded runs for the same ref. The macOS job
+checks `/bin/sh` and BSD userland portability without installing ZFS. The
 OmniOS unit job uses `bash --posix` because `/usr/xpg4/bin/sh` follows
 ksh-style subshell function binding and ignores the suites' subshell stubs;
 the integration job keeps `/usr/xpg4/bin/sh` for live illumos coverage.

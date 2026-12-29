@@ -2,7 +2,7 @@
 # BSD HEADER START
 # This file is part of zxfer project.
 
-# Copyright (c) 2024-2026 Aldo Gonzalez
+# Copyright (c) 2024-2027 Aldo Gonzalez
 # Copyright (c) 2013-2019 Allan Jude <allanjude@freebsd.org>
 # Copyright (c) 2010,2011 Ivan Nash Dreckman
 # Copyright (c) 2007,2008 Constantin Gonzalez
@@ -47,14 +47,11 @@ zxfer_exec.sh
 zxfer_dependencies.sh
 zxfer_runtime.sh
 zxfer_ssh_transport.sh
-zxfer_remote_hosts.sh
-zxfer_cli.sh
 zxfer_destination_state.sh
 zxfer_backup_metadata.sh
 zxfer_property_state.sh
 zxfer_property_transfer.sh
 zxfer_snapshot_discovery.sh
-zxfer_migration_services.sh
 zxfer_send_receive.sh
 zxfer_snapshot_plan.sh
 zxfer_replication.sh
@@ -75,14 +72,14 @@ zxfer_source_module() {
 # the current shell by sourcing an unintended prefix.
 zxfer_is_source_module_name() {
 	l_zxfer_source_module_candidate=${1:-}
-	[ -n "$l_zxfer_source_module_candidate" ] || return 1
-
-	while IFS= read -r l_zxfer_source_module_manifest_name; do
-		[ "$l_zxfer_source_module_manifest_name" = \
-			"$l_zxfer_source_module_candidate" ] && return 0
-	done <<EOF
-$ZXFER_SOURCE_MODULE_MANIFEST
-EOF
+	l_zxfer_module_nl='
+'
+	case $l_zxfer_source_module_candidate in
+	'' | *"$l_zxfer_module_nl"*) return 1 ;;
+	esac
+	case "$l_zxfer_module_nl$ZXFER_SOURCE_MODULE_MANIFEST$l_zxfer_module_nl" in
+	*"$l_zxfer_module_nl$l_zxfer_source_module_candidate$l_zxfer_module_nl"*) return 0 ;;
+	esac
 
 	return 1
 }

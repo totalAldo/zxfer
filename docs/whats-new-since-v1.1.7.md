@@ -148,28 +148,23 @@ Common examples:
 If an old script relied on zxfer "doing its best" through those states, expect
 current zxfer to stop earlier and emit a structured error instead.
 
-### 7. Snapshot identity is stricter
+### 7. Snapshot identity requires a matching name and GUID
 
-`v1.1.7` was much more trusting about snapshot names. Current zxfer matches
-snapshots by identity more carefully and uses GUID-aware logic in the modern
-replication path.
+Snapshots with the same name and different GUIDs represent divergent
+histories. zxfer reports the affected dataset and up to three examples.
+Proceeding with both `-d` and `-F` can destroy the conflicting destination
+snapshots and roll back the destination. Preserve independent copies first.
 
-Practical effect:
+### 8. Review deletion and receive options separately
 
-- same-named but unrelated snapshots are less likely to be treated as a valid
-  incremental base
-- delete and rollback planning is more conservative and more accurate
+`-d` authorizes deleting destination snapshots absent from the source.
+With `-R`, zxfer checks the source dataset inventory first and skips datasets
+that exist only at the destination. With `-N -d`, extra snapshots can still
+bring descendants into the work queue. Avoid this combination if the work
+must stay on one dataset.
 
-### 8. `-d` is safer around rollback than older workflows expected
-
-Current zxfer no longer uses the more aggressive destructive rollback path
-unless the caller explicitly opts into forced receive behavior with `-F`.
-
-Practical effect:
-
-- if you had older cleanup or resend workflows that assumed `-d` would roll
-  back the destination by itself, review them carefully
-- current zxfer expects destructive receive behavior to be explicit
+`-F` allows forced receives. There is also an automatic first-receive case
+for existing targets with no snapshots, described below.
 
 ## Important New Capabilities Since v1.1.7
 
@@ -247,12 +242,14 @@ surfaces more context on non-zero exits. Each structured report names a
 rollback or seed decision before its send, reports `replication` (a diverged
 destination that zxfer refuses reports `divergence reconciliation`).
 
-### `-o` is checked before any zfs command runs
+### Override syntax and source properties are checked at different times
 
 A property named twice in `-o` (even with the same value) or an item without
 `NAME=` is a usage error (exit 2) found during CLI validation, so it also
-stops a `-n` run. A `-o` property the source root lacks stops the run before
-the destination is read or changed.
+stops a `-n` run. Checking that the source root has each named property
+requires a live property pass. The check precedes the destination property
+read for that dataset. Discovery and any `-d` deletion for that dataset may
+already have run.
 
 ### Runtime shared state under TMPDIR is narrower
 
@@ -285,12 +282,13 @@ Current zxfer has significantly different logic for:
 The goal is higher safety and better scaling, not behavioral compatibility
 with the 2019 internal implementation.
 
-### Empty-destination and pre-created-destination flows are better supported
+### Seeding an existing dataset can overwrite files
 
-A large amount of post-`v1.1.7` work went into first-run replication, seeded
-destinations, and property transfer to pre-created targets. If you carried
-local wrapper logic to compensate for older first-run edge cases, re-test
-whether you still need it.
+Check the [destination mapping](../README.md#check-the-destination-first)
+in older scripts. When the mapped dataset exists and has no snapshots,
+zxfer supplies `-F` for the first receive even if the script omits it.
+Check the contents before using a pre-created target. A missing target
+gets a normal full receive.
 
 ## Release-Train Overview
 

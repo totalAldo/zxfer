@@ -1,11 +1,11 @@
 # Keep Linux and portable-shell shunit2 runs at the documented four-worker
-# validation bound. macOS runs serially because several suites intentionally
-# exercise process groups, signals, FIFOs, and nested runners, and nesting them
-# under a parallel worker can strand shell-level waits. VM-backed platform jobs
-# use two workers to match their smaller guest CPU allocation. The tool
-# self-tests (tests/test_run_*.sh, test_validate.sh, test_ci_*.sh and
-# test_generate_solaris_manpage.sh) run on ubuntu-26.04 and macos-26 only;
-# every other lane passes --skip-tool-suites.
+# validation bound. macOS runs with three workers to match hosted Apple Silicon
+# runners while tests/run_shunit_tests.sh isolates process-heavy suites
+# (RUNNER_SERIAL_SUITES) behind a serial barrier. VM-backed platform jobs use
+# two workers to match their smaller guest CPU allocation. The tool self-tests
+# (tests/test_run_*.sh, test_validate.sh, test_ci_*.sh and
+# test_generate_solaris_manpage.sh) run on ubuntu-26.04 and xcode-27.
+# The portable-shell and VM jobs pass --skip-tool-suites.
 name: Unit Tests
 
 on:
@@ -29,15 +29,9 @@ jobs:
         include:
           - os: ubuntu-26.04
             unit_jobs: 4
-            unit_flags: ""
-          - os: macos-26
-            unit_jobs: 1
-            unit_flags: ""
-          # GitHub has no macos-27 label yet; the xcode-27 preview image is
-          # the hosted macOS 27 runner (macOS 27.0 base, bash 3.2 /bin/sh).
+          # GitHub hosts macOS 27 on Apple Silicon under the xcode-27 label.
           - os: xcode-27
-            unit_jobs: 1
-            unit_flags: --skip-tool-suites
+            unit_jobs: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run shunit2 tests
@@ -47,7 +41,7 @@ jobs:
           # This unit matrix intentionally does not install ZFS on macOS.
           # The shunit2 suites are used here as a /bin/sh and BSD-userland
           # portability gate without requiring a live ZFS stack.
-          ./tests/run_shunit_tests.sh --jobs "${{ matrix.unit_jobs }}" ${{ matrix.unit_flags }}
+          ./tests/run_shunit_tests.sh --jobs "${{ matrix.unit_jobs }}"
 
   portable-shells:
     name: shunit2 (${{ matrix.shell_name }})
@@ -68,6 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install portable shells
+        if: matrix.shell_kind == 'busybox-ash'
         shell: bash
         run: |
           set -euo pipefail
@@ -122,9 +117,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run shunit2 tests on FreeBSD
-        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         with:
-          release: "15.1-zfs"
+          release: "15.2-zfs"
           usesh: true
           prepare: |
             pkg install -y bash git

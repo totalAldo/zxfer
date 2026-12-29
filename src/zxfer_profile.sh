@@ -2,7 +2,7 @@
 # BSD HEADER START
 # This file is part of zxfer project.
 
-# Copyright (c) 2024-2026 Aldo Gonzalez
+# Copyright (c) 2024-2027 Aldo Gonzalez
 # Copyright (c) 2013-2019 Allan Jude <allanjude@freebsd.org>
 # Copyright (c) 2010,2011 Ivan Nash Dreckman
 # Copyright (c) 2007,2008 Constantin Gonzalez
@@ -51,8 +51,8 @@
 # returns via stdout: none.
 #
 # Every "zxfer profile: key=value" line of the -V summary is a stable key, in
-# a fixed order. Keys whose producers were removed print a literal 0, and
-# ssh_shell_invocations is the sum of the three per-side ssh counters.
+# a fixed order; ssh_shell_invocations is the sum of the three per-side ssh
+# counters.
 
 # Purpose: Read the clock with one date fork into g_zxfer_profile_clock_ms as
 # epoch milliseconds; where date lacks %N (BSD, illumos) the value is
@@ -225,11 +225,13 @@ zxfer_profile_record_ssh_invocation() {
 }
 
 # Purpose: Print the -V profile summary to stderr once per run.
-# Usage: Called by the EXIT trap; silent without -V, and when -V neither
-# timed a stage nor counted anything.
+# Usage: zxfer_profile_emit_summary [END_MS]; called by the EXIT trap. Silent
+# without -V, and when -V neither timed a stage nor counted anything. A valid
+# numeric END_MS reuses a shutdown clock reading instead of running date again.
 zxfer_profile_emit_summary() {
 	[ "${g_option_V_very_verbose:-0}" -eq 1 ] || return 0
 	[ "${g_zxfer_profile_summary_emitted:-0}" -eq 0 ] || return 0
+	l_profile_end_ms=${1:-}
 
 	set -- \
 		"startup_latency_ms=${g_zxfer_profile_startup_latency_ms:-0}" \
@@ -238,12 +240,7 @@ zxfer_profile_emit_summary() {
 		"source_snapshot_listing_ms=${g_zxfer_profile_source_snapshot_listing_ms:-0}" \
 		"destination_snapshot_listing_ms=${g_zxfer_profile_destination_snapshot_listing_ms:-0}" \
 		"snapshot_diff_sort_ms=${g_zxfer_profile_snapshot_diff_sort_ms:-0}" \
-		"ssh_control_socket_lock_wait_count=0" \
-		"ssh_control_socket_lock_wait_ms=0" \
-		"remote_capability_cache_wait_count=0" \
-		"remote_capability_cache_wait_ms=0" \
 		"remote_capability_bootstrap_live=${g_zxfer_profile_remote_capability_bootstrap_live:-0}" \
-		"remote_capability_bootstrap_cache=0" \
 		"remote_capability_bootstrap_memory=${g_zxfer_profile_remote_capability_bootstrap_memory:-0}" \
 		"remote_cli_tool_direct_probes=${g_zxfer_profile_remote_cli_tool_direct_probes:-0}" \
 		"source_zfs_calls=${g_zxfer_profile_source_zfs_calls:-0}" \
@@ -264,7 +261,6 @@ zxfer_profile_emit_summary() {
 		"exists_destination_calls=${g_zxfer_profile_exists_destination_calls:-0}" \
 		"normalized_property_reads_source=${g_zxfer_profile_normalized_property_reads_source:-0}" \
 		"normalized_property_reads_destination=${g_zxfer_profile_normalized_property_reads_destination:-0}" \
-		"normalized_property_reads_other=0" \
 		"required_property_backfill_gets=${g_zxfer_profile_required_property_backfill_gets:-0}" \
 		"parent_destination_property_reads=${g_zxfer_profile_parent_destination_property_reads:-0}" \
 		"bucket_source_inspection=${g_zxfer_profile_bucket_source_inspection:-0}" \
@@ -274,24 +270,31 @@ zxfer_profile_emit_summary() {
 		"runtime_artifact_files_created=${g_zxfer_profile_runtime_artifact_files_created:-0}" \
 		"runtime_artifact_dirs_created=${g_zxfer_profile_runtime_artifact_dirs_created:-0}" \
 		"runtime_artifact_paths_cleaned=${g_zxfer_profile_runtime_artifact_paths_cleaned:-0}" \
-		"runtime_cache_object_writes=0" \
-		"runtime_cache_object_readbacks=0" \
 		"command_render_calls=${g_zxfer_profile_command_render_calls:-0}" \
 		"live_destination_snapshot_rechecks=${g_zxfer_profile_live_destination_snapshot_rechecks:-0}" \
 		"diverged_snapshot_warnings=${g_zxfer_profile_diverged_snapshot_warnings:-0}"
 	# Counts are plain decimals, so a count above 0 starts with 1-9.
 	case ${g_zxfer_profile_has_data:-0}$* in
-	1* | *=[1-9]*) ;;
+	1* | *=[123456789]*) ;;
 	*) return 0 ;;
 	esac
 	g_zxfer_profile_summary_emitted=1
 
 	# Whole seconds between the two clock readings, as with date +%s.
 	l_profile_elapsed=unknown
-	if zxfer_is_uint "${g_zxfer_profile_start_ms:-}" && zxfer_profile_read_clock_ms; then
-		l_profile_elapsed=$((g_zxfer_profile_clock_ms / 1000 - g_zxfer_profile_start_ms / 1000))
-		# A clock that went backwards reports 0, never a negative count.
-		[ "$l_profile_elapsed" -ge 0 ] || l_profile_elapsed=0
+	if zxfer_is_uint "${g_zxfer_profile_start_ms:-}"; then
+		if ! zxfer_is_uint "$l_profile_end_ms"; then
+			if zxfer_profile_read_clock_ms; then
+				l_profile_end_ms=$g_zxfer_profile_clock_ms
+			else
+				l_profile_end_ms=""
+			fi
+		fi
+		if [ -n "$l_profile_end_ms" ]; then
+			l_profile_elapsed=$((l_profile_end_ms / 1000 - g_zxfer_profile_start_ms / 1000))
+			# A clock that went backwards reports 0, never a negative count.
+			[ "$l_profile_elapsed" -ge 0 ] || l_profile_elapsed=0
+		fi
 	fi
 	printf 'zxfer profile: %s\n' "elapsed_seconds=$l_profile_elapsed" "$@" >&2
 }

@@ -1,30 +1,39 @@
 ---
 name: zxfer-platform-portability
-description: Review zxfer changes for POSIX /bin/sh portability and ZFS/OpenZFS platform compatibility across FreeBSD, Linux/OpenZFS, illumos/Solaris, and OpenZFS-on-macOS. Use when code touches shell syntax, external tool flags, zfs/zpool behavior, ssh or remote wrappers, secure PATH, temp/runtime helpers, or optional dependencies.
+description: Check shell, utility, SSH or ZFS behavior that may differ across zxfer's supported platforms.
 ---
 
-# zxfer Platform Portability
+# zxfer platform portability
 
-## Context to Load
+Identify the exact assumption, which side executes the command and the
+affected shell or userland. Check the matching sections of
+`docs/coding-style.md`, `docs/platforms.md` and `docs/external-tools.md`.
+Use the owning module, its entry suite and relevant contract cases to verify
+the observable behavior.
 
-- Read `AGENTS.md`, `docs/coding-style.md`, `docs/platforms.md`, and `docs/external-tools.md`.
-- Inspect the relevant source module and its tests (`tests/test_zxfer_NAME.sh`, its `tests/suites/` fragments, and the `tests/test_contract_*.sh` suites) before proposing a portability fix.
-- For runtime artifacts, also inspect `src/zxfer_runtime.sh`; for owner, mode and path checks, `src/zxfer_path_security.sh`.
-- For remote execution, also inspect `src/zxfer_ssh_transport.sh`, `src/zxfer_remote_hosts.sh`, `src/zxfer_dependencies.sh`, and `src/zxfer_quoting.sh`; for background jobs and process groups, `src/zxfer_exec.sh`.
+## Choose checks for the affected boundary
 
-## Checks
+- **Shell** — Use POSIX `/bin/sh`. Check current-shell state, function scratch
+  variables and status propagation. A failed command's status can be lost
+  after `fi` or a pipeline. Exercise the failure path as well as syntax.
+  On macOS Bash 3.2, locale ranges can include non-ASCII characters. On
+  FreeBSD `sh` and ksh93, a variable prefix on a function call may fail to
+  reach its child commands.
+- **Utilities and ZFS** — Check flags, option parsing of dash-leading data,
+  headers, locale and empty or partial output. Feature-test optional tools
+  and varying flags. Require successful, complete evidence before acting
+  on a listing. Trace any fallback through its exit status and diagnostics.
+- **Remote execution** — Check `src/zxfer_ssh_transport.sh`, dependency
+  resolution and quoting on the relevant side. Preserve literal argv,
+  `user@host pfexec` and `user@host doas`, trusted PATH overrides and socket
+  reuse. Test the remote login shell separately from the POSIX payload.
+- **Files and processes** — Use the runtime and path-security helpers for
+  private artifacts, ownership and modes. For process groups or cancellation
+  check `src/zxfer_exec.sh` and `src/zxfer_cleanup_child_wrapper.sh` for
+  verified identities, fallback behavior and cleanup on failure.
 
-- Keep shell code POSIX `/bin/sh`; reject Bash-only constructs such as arrays, `[[ ]]`, `local`, process substitution, here-strings, and `$'...'`.
-- Gate GNU-only or platform-specific command flags behind feature checks.
-- Preserve wrapper-style remote host specs and argument boundaries.
-- Preserve secure helper lookup through `ZXFER_SECURE_PATH` and `ZXFER_SECURE_PATH_APPEND`.
-- Use runtime helpers for temporary files, FIFOs, queues, cache files, and cleanup.
-- Check the portability traps listed in `docs/coding-style.md`: bracket ranges in `case` patterns and globs (bash 3.2 matches them by locale collation), dash-leading test operands (GNU and uutils utilities permute arguments), and `VAR=value` prefixes on function calls (FreeBSD `sh` and ksh93 do not export them).
-- Keep structured failure reporting and `ZXFER_ERROR_LOG` behavior compatible.
-- Document FreeBSD, Linux/OpenZFS, illumos/Solaris, and macOS differences when behavior diverges.
-
-## Output
-
-- Identify the affected platform or shell family for each portability concern.
-- Prefer small helpers and early returns over broad rewrites.
-- Pair portability fixes with targeted tests and docs updates when behavior or expectations change.
+Report the trigger and platform evidence. Identify when a local shell used
+the host's tools or a mock. A shell-only run cannot establish native ZFS or
+userland compatibility. For requested fixes, preserve failure reports and
+`ZXFER_ERROR_LOG`, cover the difference with a focused regression and update
+affected platform guidance. Use `zxfer-validation-plan` for guest boundaries.

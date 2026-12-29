@@ -58,9 +58,9 @@ The project priority order still applies:
 - Reserve `*_state` for modules that own mutable caches or shared session
   state.
 - Reserve `*_runtime` for temp resources and process cleanup.
-- Give each `src/zxfer_NAME.sh` one test entry, `tests/test_zxfer_NAME.sh`,
-  whose fragments live in `tests/suites/zxfer_NAME_TOPIC_tests.sh`; behavior
-  an operator sees belongs in the `tests/test_contract_*.sh` suites.
+- Give each `src/zxfer_NAME.sh` one self-contained unit suite,
+  `tests/test_zxfer_NAME.sh`; behavior an operator sees belongs in the
+  `tests/test_contract_*.sh` suites.
 
 ## Naming
 
@@ -133,7 +133,7 @@ The project priority order still applies:
 - Preserve the secure-PATH model and do not bypass it with unvalidated bare
   `PATH` lookups in feature code.
 - Keep remote helper resolution inside
-  [../src/zxfer_remote_hosts.sh](../src/zxfer_remote_hosts.sh).
+  [../src/zxfer_ssh_transport.sh](../src/zxfer_ssh_transport.sh).
 - Reject tab, carriage-return, and line-feed bytes in
   `ZXFER_SECURE_PATH`, `ZXFER_SECURE_PATH_APPEND`, and resolved helper paths
   before splitting, caching, exporting, or remote rendering. Apply the same
@@ -168,7 +168,7 @@ The project priority order still applies:
   stages.
 - Prefer existing output helpers such as `zxfer_echov`, `zxfer_echoV`, and `zxfer_throw_error*`
   instead of printing new ad hoc messages. Print a value that may hold
-  untrusted bytes, such as a property value, through `zxfer_escape_report_value`
+  untrusted bytes, such as a property value, through `zxfer_escape_or_quote_report_value`
   or `zxfer_echoV_escaped`, and print variable text with `printf '%s\n'`, not
   `echo`, whose backslash expansion differs between shells.
 - Keep stdout/stderr behavior stable unless a compatibility change is
@@ -186,6 +186,7 @@ The project priority order still applies:
   `zxfer_ensure_runtime_artifact_file`,
   `zxfer_create_private_temp_dir`,
   `zxfer_write_runtime_artifact_file`,
+  `zxfer_write_runtime_artifact_lines`,
   `zxfer_read_runtime_artifact_file`,
   `zxfer_cleanup_runtime_artifact_path`.
   They allocate under the one per-run 0700 temp root that trap exit removes
@@ -194,8 +195,9 @@ The project priority order still applies:
   shell under `umask 077` and noclobber, then restores the run umask recorded
   when the temp root was created, so callers must not hold a temporary umask
   across it. Helpers that overwrite a file the allocator just created use
-  `>|`. `zxfer_trap_exit` restores noclobber, noglob, `IFS`, and the run umask
-  before any cleanup, because a signal can land inside the allocator or a
+  `>|`. `zxfer_trap_exit` restores noclobber, noglob, `IFS`, `LC_ALL`
+  (`zxfer_lc_all_c_end`), and the run umask before any cleanup, because a
+  signal can land inside the allocator, report escaping, or a
   `zxfer_split_begin`/`zxfer_split_end` pair.
 - Do not add new ad hoc runtime-temp-root `mktemp` calls, hard-coded `/tmp`
   scratch paths, raw `: >"$file"` truncation, unchecked `cat "$file"`
@@ -230,8 +232,14 @@ The project priority order still applies:
 
 ```sh
 # Purpose: Allocate one scratch file under the run root, or stop the run.
-# Usage: zxfer_get_temp_file; publishes g_zxfer_runtime_artifact_path_result.
+# Usage: zxfer_get_temp_file [PREFIX]; same allocation contract as
+# zxfer_create_runtime_artifact_file, but reports allocation failure centrally.
 zxfer_get_temp_file() {
+	zxfer_create_runtime_artifact_file "${1:-zxfer-temp}" ||
+		zxfer_throw_error "Error creating temporary file." "$?"
+	zxfer_echoV "New temporary file: $g_zxfer_runtime_artifact_path_result"
+	return 0
+}
 ```
 
 - Use `Purpose:` and `Usage:` on every function comment block.

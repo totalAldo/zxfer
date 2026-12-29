@@ -1,7 +1,7 @@
 Name:           zxfer
 # MAJOR.MINOR.YYYYMMDD, the same string as g_zxfer_version and the v<version>
 # tag. RPM rejects a "-" in Version, which the older 2.0.0-YYYYMMDD form used.
-Version:        2.0.20261119
+Version:        2.0.20261228
 Release:        0.1%{?dist}
 Summary:        Optimized ZFS snapshot replication script
 
@@ -79,6 +79,15 @@ install -Dm0644 man/zxfer.8 %{buildroot}%{_mandir}/man8/zxfer.8
 %{_mandir}/man8/zxfer.8*
 
 %changelog
+* Mon Dec 28 2026 Aldo Gonzalez - 2.0.20261228-0.1
+- Check snapshot ages immediately before deletion and probe properties before migration.
+
+* Sat Dec 26 2026 Aldo Gonzalez - 2.0.20261226-0.1
+- Verify snapshot plan provenance and simplify property transfer, SSH and backup handling.
+
+* Fri Dec 04 2026 Aldo Gonzalez - 2.0.20261204-0.1
+- Consolidate runtime modules, preserve OpenZFS fast-stat discovery, and speed up the test suite.
+
 * Thu Nov 19 2026 Aldo Gonzalez - 2.0.20261119-0.1
 - Simplify replication planning, property handling, and the test harness.
 

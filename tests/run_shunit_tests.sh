@@ -7,10 +7,12 @@
 # FIFO the runner reads, so a finished suite is noticed at once. Parallel
 # output is buffered per suite and replayed in suite order; --jobs 1 streams
 # it live. With more than one job the known-slow suites (RUNNER_SLOW_SUITES)
-# start first. A ticker writes "tick" to the same FIFO once a second: the
-# watchdog counts ticks to stop a suite that runs longer than --suite-timeout,
-# and signal teardown counts them to bound its grace period. Signal traps
-# only record the signal; the main loop tears down after the next event.
+# start first, and process-heavy suites (RUNNER_SERIAL_SUITES) run serially
+# after the parallel suites drain. A ticker writes "tick" to the same FIFO
+# once a second: the watchdog counts ticks to stop a suite that runs longer
+# than --suite-timeout, and signal teardown counts them to bound its grace
+# period. Signal traps only record the signal; the main loop tears down after
+# the next event.
 #
 # Stopping a suite is best effort: TERM, then KILL, to the suite and every
 # descendant of its worker found in one process-table snapshot. A process that
@@ -42,14 +44,12 @@ RUNNER_NAMED_TEST_SELECTIONS=
 RUNNER_POSITIONAL_TEST_NAMES=
 RUNNER_HAS_NAMED_TESTS=0
 
-# The suites that take far longer than the rest, longest first (each took 10
-# to 80 s alone under macOS /bin/sh in 2026-09; the other suites take 9 s or
-# less). With more than one job these start before the others, so that no
-# long suite starts last and sets the length of the whole run
-# (longest-processing-time-first scheduling); output is still replayed in
-# suite order. A name that is not selected is ignored. Refresh the list when
-# suite times shift: time each suite alone with
-# ./tests/run_shunit_tests.sh SUITE.
+# The parallel-safe suites that take longest, longest first. With more than
+# one job these start before the others, so that no long suite starts last
+# and sets the length of the whole run (longest-processing-time-first
+# scheduling); output is still replayed in suite order. A name that is not
+# selected is ignored. Refresh the list when suite times shift: time each
+# suite alone with ./tests/run_shunit_tests.sh SUITE.
 RUNNER_SLOW_SUITES="
 test_contract_failures.sh
 test_contract_planning.sh
@@ -57,9 +57,26 @@ test_run_argv_fuzz.sh
 test_contract_properties.sh
 test_contract_send_receive.sh
 test_contract_backup.sh
-test_run_shunit_tests.sh
-test_contract_remote.sh
 test_run_perf_ab.sh
+test_contract_remote.sh
+test_zxfer_backup_metadata.sh
+test_zxfer_snapshot_discovery.sh
+test_zxfer_property_transfer.sh
+test_zxfer_ssh_transport.sh
+test_zxfer_snapshot_plan.sh
+"
+
+# Suites that exercise process groups, signals, FIFOs, ps snapshots, or
+# nested runners. With more than one job these run after the parallel suites
+# and one at a time (draining inflight workers before and after each) so
+# they do not contend with sibling workers or bash 3.2 signal/process-group
+# handling.
+RUNNER_SERIAL_SUITES="
+test_run_shunit_tests.sh
+test_run_coverage.sh
+test_zxfer_cleanup_child_wrapper.sh
+test_zxfer_exec.sh
+test_zxfer_send_receive.sh
 "
 
 # Run state. RUNNER_WORKERS holds one ID:PID:START_TICK:PHASE:PHASE_TICK word
@@ -593,18 +610,32 @@ runner_worker() {
 	printf 'done %s %s\n' "$l_worker_id" "$?" >&3
 }
 
+# Purpose: Succeed when SUITE_PATH must run without concurrent sibling suites.
+# Usage: runner_serial_suite_p SUITE_PATH
+runner_serial_suite_p() {
+	l_serial_name=${1##*/}
+	for l_serial_entry in $RUNNER_SERIAL_SUITES; do
+		[ "$l_serial_name" = "$l_serial_entry" ] && return 0
+	done
+	return 1
+}
+
 # Purpose: Print the IDs of the given suites (their positions, 1 to N) in the
 # order to start them: with more than one job, the RUNNER_SLOW_SUITES entries
-# first, in that list's order, then the rest in suite order.
+# first (in that list's order), then the remaining parallel-safe suites in
+# suite order, and finally any RUNNER_SERIAL_SUITES entries in suite order so
+# the serial barrier drains parallel workers only once.
 # Usage: runner_launch_order SUITE...
 runner_launch_order() {
 	l_order_first=" "
+	l_order_serial=" "
 	if [ "$RUNNER_PARALLEL_JOBS" -gt 1 ]; then
 		for l_order_slow in $RUNNER_SLOW_SUITES; do
 			l_order_id=0
 			for l_order_suite in "$@"; do
 				l_order_id=$((l_order_id + 1))
-				if [ "${l_order_suite##*/}" = "$l_order_slow" ]; then
+				if [ "${l_order_suite##*/}" = "$l_order_slow" ] &&
+					! runner_serial_suite_p "$l_order_suite"; then
 					case "$l_order_first" in
 					*" $l_order_id "*) ;;
 					*) l_order_first="$l_order_first$l_order_id " ;;
@@ -612,14 +643,25 @@ runner_launch_order() {
 				fi
 			done
 		done
+		l_order_id=0
+		for l_order_suite in "$@"; do
+			l_order_id=$((l_order_id + 1))
+			if runner_serial_suite_p "$l_order_suite"; then
+				l_order_serial="$l_order_serial$l_order_id "
+			else
+				case "$l_order_first" in
+				*" $l_order_id "*) ;;
+				*) l_order_first="$l_order_first$l_order_id " ;;
+				esac
+			fi
+		done
+		printf '%s\n' "$l_order_first$l_order_serial"
+		return 0
 	fi
 	l_order_id=0
 	for l_order_suite in "$@"; do
 		l_order_id=$((l_order_id + 1))
-		case "$l_order_first" in
-		*" $l_order_id "*) ;;
-		*) l_order_first="$l_order_first$l_order_id " ;;
-		esac
+		l_order_first="$l_order_first$l_order_id "
 	done
 	printf '%s\n' "$l_order_first"
 }
@@ -911,6 +953,17 @@ runner_stop_workers() {
 	RUNNER_WORKERS=
 }
 
+# Purpose: Wait until fewer than MAX_INFLIGHT workers remain, acting on
+# signals and replaying finished suites in suite order as events arrive.
+# Usage: runner_drain_workers MAX_INFLIGHT
+runner_drain_workers() {
+	while [ "$RUNNER_INFLIGHT" -ge "$1" ]; do
+		runner_wait_event
+		runner_check_signal
+		runner_replay_ready
+	done
+}
+
 # Purpose: Remember the first HUP, INT or TERM; the main loop acts on it after
 # the current event, outside the trap.
 # Usage: installed by the trap command only.
@@ -1113,20 +1166,20 @@ for suite_id in $(runner_launch_order "$@"); do
 		zxfer_test_resolve_suite_path "$ZXFER_ROOT" "$1"
 	)
 	suite_test_names=$(selected_test_names_for_suite "$suite_path")
-	while [ "$RUNNER_INFLIGHT" -ge "$RUNNER_PARALLEL_JOBS" ]; do
-		runner_wait_event
+	if [ "$RUNNER_PARALLEL_JOBS" -gt 1 ] && runner_serial_suite_p "$suite_path"; then
+		runner_drain_workers 1
+		runner_launch_suite "$suite_id" "$suite_path" "$suite_test_names"
 		runner_check_signal
 		runner_replay_ready
-	done
-	runner_launch_suite "$suite_id" "$suite_path" "$suite_test_names"
-	runner_check_signal
-	runner_replay_ready
+		runner_drain_workers 1
+	else
+		runner_drain_workers "$RUNNER_PARALLEL_JOBS"
+		runner_launch_suite "$suite_id" "$suite_path" "$suite_test_names"
+		runner_check_signal
+		runner_replay_ready
+	fi
 done
-while [ "$RUNNER_INFLIGHT" -gt 0 ]; do
-	runner_wait_event
-	runner_check_signal
-	runner_replay_ready
-done
+runner_drain_workers 1
 runner_replay_ready
 
 trap - HUP INT TERM

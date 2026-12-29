@@ -1,135 +1,97 @@
 # AGENTS
 
-## Mission and Completion Bar
+`zxfer` replicates ZFS snapshots with POSIX `/bin/sh`. Its commands can change
+real pools, datasets and remote hosts. Never risk data loss or host instability.
+Protect credentials, transports, paths and trust boundaries. Optimize only
+when safety, security and maintainability hold and the trade-off is measured.
+Check [platform support](docs/platforms.md) before promising compatibility.
+CI exercises the Solaris/illumos paths on OmniOS.
 
-`zxfer` is a collection of POSIX shell scripts for high-reliability ZFS
-snapshot replication across FreeBSD, Linux/OpenZFS, Solaris/illumos, and
-current OpenZFS-on-macOS workflows. It manipulates real pools, datasets, and
-remote hosts. Treat data integrity, operator trust, and compatibility as
-release requirements.
+## Scope and completion
 
-A change is complete only when it:
+- For questions, reviews, diagnosis and plans, inspect and report. Edit only
+  when the user asks for a change. A tracking request covers inventory edits.
+  Fix source code when the request also covers implementation.
+- For implementation, inspect `git status` and the focused diff first, including
+  staged work. Never discard or rewrite user work to simplify the task.
+  Preserve overlapping edits. Carry the smallest coherent change through
+  tests, docs and self-review. Safe local reads, in-scope edits and host-safe
+  unit, lint and coverage runs are authorized. Diagnose failures, fix in-scope
+  regressions and rerun affected checks without stopping for routine approval.
+- Require confirmation before touching live pools or datasets, writing to an
+  external service, adding a production dependency or materially expanding
+  scope. The integration restrictions below always apply.
+- Before risky or behavior-changing work, establish the affected platforms,
+  operator expectations, pool permissions, packaging and CI impact, and
+  resource limits from the request and repository.
+  Ask only when unresolved choices materially affect behavior, risk or scope.
+  If one step is blocked, finish the independent authorized work.
+- For multi-step work, keep a short visible checklist and report meaningful
+  changes in direction. Verify the final diff against the request, including
+  failure behavior, data loss, command injection, cleanup, portability and
+  documentation drift.
+  Report the outcome, validation, compatibility impact and remaining risk.
+  For a requested commit, check its contents and the remaining working tree.
 
-- satisfies the requested behavior without unrelated scope expansion;
-- preserves safety, security, POSIX portability, and public interfaces unless
-  an intentional compatibility change is documented;
-- includes focused regression coverage and operator-facing documentation when
-  behavior changes;
-- passes the relevant host-safe validation, or clearly records what was not
-  run and why; and
-- has been self-reviewed for data-loss risk, command-injection risk, failure
-  propagation, cleanup, cross-platform behavior, and documentation drift.
+## Finding the right context
 
-## Priority Order
+Start with `rg`, the relevant diff and the smallest useful source and test
+paths. Check a second source if results are incomplete. For behavior changes,
+trace the entry point through its owning modules, their
+`tests/test_zxfer_NAME.sh` suites and the relevant `tests/test_contract_*.sh`
+cases. Check the affected operator contract in `README.md`, `CHANGELOG.txt`,
+the manual, inline help and examples. Use `docs/architecture.md` for state or
+module ownership, `docs/testing.md` for validation changes and `SECURITY.md`
+for trust boundaries.
 
-1. **Safety** — never risk data loss or host instability.
-2. **Security** — protect credentials, transports, paths, and trust boundaries.
-3. **Maintainability** — keep behavior understandable, testable, and explicit.
-4. **Performance** — optimize only after the first three are preserved and the
-   trade-off is measured.
+Use the matching repository skills for the decisions the task requires.
 
-## Scope, Authority, and Communication
+- `zxfer-pr-review` for a diff, commit, branch, PR or merge decision.
+- `zxfer-platform-portability` for differences in shell, utility, SSH or ZFS
+  behavior across platforms.
+- `zxfer-validation-plan` for selecting checks or diagnosing validation failures.
+- `zxfer-release-docs` for mapping a behavior or release change to its docs.
+- `zxfer-known-issues` for confirming, deduplicating or resolving a risk in
+  `KNOWN_ISSUES.md`.
 
-- For requests to answer, explain, review, diagnose, or plan, inspect the
-  relevant repository state and report the result. Do not edit unless the
-  request also asks for a change.
-- For requests to change, build, fix, or update, make the smallest coherent
-  in-scope edits and run relevant non-destructive validation without asking
-  first.
-- Safe local reads, in-scope edits, and host-safe unit/lint/coverage commands
-  are authorized by an implementation request. Require confirmation before
-  touching live pools or datasets, writing to an external service, adding a
-  production dependency, or materially expanding the requested scope. The
-  stricter integration-test prohibition below still applies.
-- Inspect `git status` and the focused diff before editing. Preserve user-owned
-  changes, including overlapping work, and never discard or rewrite them merely
-  to simplify the task.
-- Gather targeted repository context before asking questions. Infer from the
-  task, code, tests, and docs when safe; ask only when a missing choice would
-  materially change behavior, compatibility, or risk.
-- For multi-step work, keep a short visible checklist. Send concise updates at
-  phase changes or when evidence changes the plan; do not narrate routine tool
-  calls.
-- Lead the final handoff with the outcome, then validation performed, checks not
-  run, compatibility impact, and residual risk.
+Parallelize independent reads and checks when useful. Delegate only substantial,
+independent workstreams, each with a bounded deliverable and distinct file
+ownership. Keep dependent steps sequential and tightly coupled changes with
+one owner. The main agent integrates and verifies the combined result.
 
-## Codex Agent Guidance
+## Maintaining agent guidance
 
-- Keep this file focused on durable repository facts. Put richer repeatable
-  workflows in `.agents/skills/`, temporary task constraints in the prompt,
-  and intentional project-wide Codex settings in `.codex/config.toml`.
-- Write instructions for coding agents in terms of the outcome, relevant
-  context, hard constraints, success criteria, and stop conditions. State each
-  invariant once, avoid contradictory or ceremonial process rules, and leave
-  implementation-path choices to the agent when safety does not prescribe one.
-- Do not pin a model or reasoning effort in `AGENTS.md`. If the project adopts a
-  shared model or effort default, configure it in Codex configuration and
-  compare it on representative zxfer tasks. Higher reasoning effort is not a
-  substitute for precise constraints, source evidence, or validation; reserve
-  maximum effort for unusually difficult quality-first work where it shows a
-  measured benefit.
-- When Codex behavior, OpenAI model behavior, or configuration semantics matter,
-  consult current official OpenAI/Codex documentation instead of relying on
-  remembered release details.
-- When evaluating skill or model changes, use the representative prompts and
-  observable expectations in `docs/agent-skill-evaluations.md`.
+Keep durable project constraints here, repeatable workflows under
+`.agents/skills/` and temporary requirements in the task prompt. Describe the
+outcome, evidence of success and conditions that require a stop. Leave safe
+implementation choices open. Keep skill descriptions short and specific to
+their trigger. Load extra references only for the relevant decision.
 
-## Context and Tool Routing
+Keep instructions portable across models. Put intentional shared settings in
+`.codex/config.toml` if needed. Do not pin a model or reasoning effort here.
+Consult current official OpenAI documentation when Codex settings or model
+behavior matter. Compare changes using the
+[behavioral evaluations](docs/agent-skill-evaluations.md) before adopting a
+new default. Reserve maximum effort for demonstrated benefits on difficult
+tasks.
 
-- Start with `rg`, the focused diff, and the smallest set of relevant source,
-  test, and documentation files. Read `README.md`, `CHANGELOG.txt`, the relevant
-  man page or example, the changed modules, their `tests/test_zxfer_<module>.sh`
-  entry suites, and the `tests/test_contract_*.sh` suites before changing
-  shipped behavior.
-- Read `docs/testing.md` for validation changes, `docs/platforms.md` for
-  compatibility work, `docs/architecture.md` for module/state ownership,
-  `SECURITY.md` for trust-boundary changes, and `KNOWN_ISSUES.md` when resolving
-  or discovering an open risk.
-- Use the matching repository skill when applicable:
-  - `zxfer-pr-review` for branch, PR, commit, or working-tree reviews;
-  - `zxfer-platform-portability` for shell, command, ZFS, or platform-sensitive
-    changes;
-  - `zxfer-validation-plan` to select safe, proportionate checks;
-  - `zxfer-release-docs` to audit behavior-facing docs and release surfaces; and
-  - `zxfer-known-issues` to confirm and deduplicate newly discovered risks.
-- Parallelize independent reads or checks when useful. Use subagents only for a
-  substantial task with clearly independent workstreams, especially read-heavy
-  exploration, portability review, test-gap analysis, or documentation audit.
-  Give each subagent a bounded deliverable; keep overlapping edits under one
-  owner; and have the main agent synthesize findings and validate the combined
-  result. Do not delegate small, serial, or tightly coupled work.
-- When one result determines the next action, work sequentially. If a read or
-  search returns empty, partial, or suspiciously narrow results, try a small
-  number of meaningful fallbacks before concluding that evidence is absent.
+## Repository and shell conventions
 
-## Repository and Shell Conventions
-
-- The primary shell is `/bin/sh`. Use POSIX features only. Gate Bash-specific,
-  GNU-only, or platform-specific behavior with explicit capability checks.
-- Treat [`docs/coding-style.md`](docs/coding-style.md) as the style authority and
-  respect `.editorconfig`: shell sources use tabs; documentation and workflow
-  files retain their established space indentation and line endings.
-- Keep `src/` flat and grouped by stable concern. Extend the appropriate module
-  instead of adding generic `common`, `globals`, `utils`, or `lib` files.
-  [`src/zxfer_modules.sh`](src/zxfer_modules.sh) is the single source-order
-  authority for the launcher, partial-load validation, and direct-sourcing
-  tests.
-- Before reimplementing a guardrail, inspect the concern-specific modules in
-  `src/`, especially reporting (which owns the `ZXFER_ERROR_LOG` append),
-  quoting, execution, dependency resolution, path security, runtime
-  lifecycle, ssh transport, remote hosts, destination state, property
-  state/transfer, and backup metadata.
-- Major source modules need a short `Module contract` header covering owned and
-  read globals, cache mutation, and stdout returns. Top-level functions use the
-  structured `Purpose:` and `Usage:` comments plus `Returns:` or `Side effects:`
-  when the contract is not obvious. Update comments when contracts change.
-- Shared helpers use `zxfer_`; global state uses `g_`; parsed options use
-  `g_option_*`; function-scoped temporaries use `l_`; operator-facing
-  environment variables use `ZXFER_*`.
-- Prefer small functions, early guards, short pipelines, and comments that
-  explain non-obvious `awk`, `sed`, `comm`, GNU parallel, SSH, or quoting logic.
-  Keep source-time side effects minimal; runtime setup belongs in explicit
-  initialization flows.
+- Target POSIX `/bin/sh`. Gate shell extensions, GNU-only flags and optional
+  tools with capability checks. Follow the [coding style](docs/coding-style.md)
+  and `.editorconfig`. Use tabs for shell code and preserve documentation and
+  workflow indentation and line endings.
+- Keep `src/` flat. Extend the owning module and reuse its guardrails. Avoid
+  generic `common`, `globals`, `utils` or `lib` modules.
+  [src/zxfer_modules.sh](src/zxfer_modules.sh) owns source order for the
+  launcher, partial-load checks and direct-sourcing tests.
+- Keep major modules' `Module contract` headers current with owned and read
+  globals, cache mutations and stdout results. Document top-level functions
+  with `Purpose:` and `Usage:`, plus `Returns:` or `Side effects:` when needed.
+- Use `zxfer_` for helpers, `g_` for globals, `g_option_*` for parsed options,
+  `l_` for function-specific temporaries and `ZXFER_*` for operator settings.
+  Keep initialization explicit, use early guards and short pipelines, and
+  explain subtle shell, awk, SSH and quoting decisions.
 
 ## Safety and Security Invariants
 
@@ -162,39 +124,31 @@ A change is complete only when it:
 - Never add telemetry, network endpoints, raw-device integration paths, or new
   `sudo`/privilege requirements without an explicit design and user approval.
 
-## Documentation and Test Alignment
+## Tests and documentation
 
-- Add or update focused shunit2 coverage whenever shell behavior or a public
-  helper changes. Reuse `tests/test_helper.sh` before adding suite-local
-  scaffolding, and keep expectations aligned with shipped behavior.
-- For behavior or public-interface changes, review the relevant `README.md`,
-  `CHANGELOG.txt`, man pages, `docs/`, examples, and inline help. Review
-  `CONTRIBUTING.md`, `SECURITY.md`, `KNOWN_ISSUES.md`, packaging metadata,
-  workflow files, and the PR template when their concerns are affected.
-- Update the Mermaid control-flow diagrams in `docs/architecture.md` when
-  replication flow, lifecycle/state ownership, or module boundaries change.
-- Document platform-specific differences explicitly and gate or annotate tests
-  so FreeBSD, Linux/OpenZFS, illumos/Solaris, and OpenZFS-on-macOS expectations
-  remain visible.
-- Coverage is report-only: there is no committed coverage policy or
-  baseline. When changing coverage behavior, review the generated
-  `coverage/bash-xtrace/summary.tsv` and `missing.txt` reports.
+- For shell behavior and public helpers, add or update focused shunit2
+  coverage using `tests/test_helper.sh`. Exercise operator-visible changes
+  through the launcher. For a regression, demonstrate the failure and its
+  correction with the same inputs when host-safe.
+- Update affected operator docs and release surfaces with the change.
+  Update the Mermaid diagrams in `docs/architecture.md` when replication
+  flow, lifecycle, state ownership or module boundaries change. Explain and
+  test platform differences for FreeBSD, Linux/OpenZFS, illumos/Solaris and
+  OpenZFS on macOS. Gate or annotate platform-specific cases.
 
 ## Validation
 
-- Use `./tests/validate.sh quick [PATH...]` for the first host-safe feedback
-  loop. It runs only offline budget and mapped unit checks while printing wider
-  integration, performance, and documentation recommendations.
-- During shell iteration, run the changed module's entry suite and the
-  contract suites with
-  `./tests/run_shunit_tests.sh tests/test_zxfer_<module>.sh tests/test_contract_*.sh`.
-  Before handoff for shell logic, tests, or validation tooling, run
-  `./tests/validate.sh full`; it is the discoverable front door for the pinned
-  lint stack, full shunit2 suite, and report-only bash-xtrace coverage.
-- For documentation-only changes, prefer `git diff --check`, link/command
-  inspection, and rendered-structure review. Use `./tests/validate.sh docs` when
-  spelling, workflow, or budget checks are relevant; it may populate the pinned
-  lint-tool cache.
+- For shell logic, tests and validation tooling, start with
+  `./tests/validate.sh quick [PATH...]`. This runs offline budget and mapped
+  unit checks. During iteration cover the affected entry and contract suites.
+  Before handoff run `./tests/validate.sh full` for pinned lint, all shunit2
+  suites and report-only bash-xtrace coverage. Inspect `summary.tsv` and
+  `missing.txt` under `coverage/bash-xtrace/` when coverage behavior changes.
+  There is no committed coverage policy or baseline.
+- For docs or agent guidance alone, check `git diff --check`, links, command
+  accuracy and rendered structure. Run `./tests/validate.sh docs` for spelling,
+  workflow, budget and man-page checks when relevant. It may populate the
+  pinned lint-tool cache.
 - Automated agents must never invoke `tests/run_integration_zxfer.sh` directly
   on the host, including with `--yes`. When end-to-end ZFS coverage is warranted,
   use `tests/run_vm_matrix.sh` or `./tests/validate.sh vm` only with disposable
@@ -212,23 +166,11 @@ A change is complete only when it:
   time is unavailable, state it as not run, explain why, and give the safest
   exact follow-up command.
 
-## Review Mode
+## Review mode
 
-- Lead with actionable findings ordered by severity and grounded in file and
-  line references.
-- Prioritize data safety, security, replication correctness, failure handling,
-  POSIX/platform portability, missing tests, public-interface drift, and docs
-  drift over cosmetic style.
-- Avoid low-signal findings unless they materially affect maintainability,
-  operator clarity, or one of the priorities above.
-- If no issues are found, say so directly, then list unverified areas and
-  residual risk.
-
-## Material Context to Resolve
-
-Before risky or behavior-changing work, determine the target platforms, whether
-any validation may create disposable pools, the expected user-visible behavior
-and compatibility constraints, packaging/CI/release impact, and any performance
-limits. Look for these answers in the task and repository first. Ask the user
-only when the information is unavailable and a reasonable assumption could
-change the result or blast radius.
+Lead with actionable findings in severity order, with file and line, trigger,
+operator impact and supporting evidence. Prioritize data safety, security,
+replication correctness, failure handling, portability, missing tests and
+public-interface or documentation drift. If there are no findings, say so.
+Name unreviewed areas and residual risk. Ground a requested merge decision in
+the demonstrated behavior and the checks run on the reviewed revision.

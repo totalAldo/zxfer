@@ -34,7 +34,6 @@ zxfer_reset_runtime_artifact_state() {
 	g_zxfer_run_tmp_counter=0
 	g_zxfer_runtime_artifact_path_result=""
 	g_zxfer_runtime_artifact_read_result=""
-	g_zxfer_temp_file_group_result=""
 	return "$l_cleanup_status"
 }
 
@@ -105,26 +104,84 @@ zxfer_test_allocate_runtime_root() {
 
 # Purpose: Replace zxfer_throw_error with a stub that prints the message to
 # stdout and exits, so a subshell capture sees what would have been thrown.
-# Usage: zxfer_test_stub_throw_error_to_stdout [status]; the stub exits 1, or
-# with "status" it exits with the thrown status (default 1). Call it inside
-# the subshell under test.
+# Usage: zxfer_test_stub_throw_error_to_stdout [MODE [ARGS...]]
+# Modes (call inside the subshell under test):
+#   (none)                  print "$1", exit 1
+#   status [PREFIX]         print "[PREFIX]$1", exit "${2:-1}"
+#   pipe-status             print "$1|${2:-}", exit "${2:-1}"
+#   status-prefix PREFIX    print "PREFIX${2:-1}:$1", exit "${2:-1}"
+#   exit CODE [PREFIX]      print "[PREFIX]$1", exit CODE
 zxfer_test_stub_throw_error_to_stdout() {
-	if [ "${1:-}" = status ]; then
-		zxfer_throw_error() {
-			printf '%s\n' "$1"
+	zxfer_test_throw_mode=${1:-default}
+	zxfer_test_throw_exit=1
+	zxfer_test_throw_prefix=""
+	case "$zxfer_test_throw_mode" in
+	default) ;;
+	status | status-prefix)
+		zxfer_test_throw_prefix=${2:-}
+		;;
+	pipe-status) ;;
+	exit)
+		zxfer_test_throw_exit=${2:-1}
+		zxfer_test_throw_prefix=${3:-}
+		;;
+	*)
+		printf '%s\n' "Unknown zxfer_test_stub_throw_error_to_stdout mode: $zxfer_test_throw_mode" >&2
+		return 1
+		;;
+	esac
+	zxfer_throw_error() {
+		case "$zxfer_test_throw_mode" in
+		pipe-status)
+			printf '%s|%s\n' "${1:-}" "${2:-}"
 			exit "${2:-1}"
-		}
+			;;
+		status-prefix)
+			printf '%s%s:%s\n' "$zxfer_test_throw_prefix" "${2:-1}" "${1:-}"
+			exit "${2:-1}"
+			;;
+		status)
+			printf '%s%s\n' "$zxfer_test_throw_prefix" "${1:-}"
+			exit "${2:-1}"
+			;;
+		*)
+			printf '%s%s\n' "$zxfer_test_throw_prefix" "${1:-}"
+			exit "$zxfer_test_throw_exit"
+			;;
+		esac
+	}
+}
+
+# Purpose: Write a POSIX /bin/sh script to PATH and mark it executable.
+# Usage: zxfer_test_write_script PATH [LINE...]
+# When LINE arguments are given, writes #!/bin/sh followed by each LINE;
+# otherwise reads the script body from stdin. Returns non-zero before chmod
+# if writing fails.
+zxfer_test_write_script() {
+	[ "$#" -ge 1 ] || return 1
+	l_write_script_path=$1
+	shift
+	if [ "$#" -gt 0 ]; then
+		printf '%s\n' '#!/bin/sh' "$@" >"$l_write_script_path" || return "$?"
 	else
-		zxfer_throw_error() {
-			printf '%s\n' "$1"
-			exit 1
-		}
+		{
+			printf '%s\n' '#!/bin/sh' && cat
+		} >"$l_write_script_path" || return "$?"
 	fi
+	chmod +x "$l_write_script_path"
 }
 
 # Most suites only need zxfer_usage() to exist so zxfer_throw_usage_error() has a target.
 zxfer_usage() {
 	:
+}
+
+# Test-only permission helper moved from src/zxfer_path_security.sh (no production callers).
+zxfer_get_path_mode_octal() {
+	[ -e "$1" ] || return 1
+	zxfer_read_path_metadata "$1" || return 1
+	# shellcheck disable=SC2154 # Assigned by zxfer_read_path_metadata.
+	printf '%s\n' "$g_zxfer_path_mode_result"
 }
 
 oneTimeSetUp() {

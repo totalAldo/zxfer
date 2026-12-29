@@ -2,11 +2,11 @@
 
 ## Start Here
 
-Read the [developer walkthrough](./docs/developer-walkthrough.md) to follow one
-replication operation, then the [data formats guide](./docs/data-formats.md) to
-understand the records passed between modules. Keep
-[architecture.md](./docs/architecture.md) nearby as the ownership reference;
-you do not need to read every module before making a focused contribution.
+Start with the [behavior and test map](./docs/developer-walkthrough.md#find-the-owner-and-its-tests)
+to find the responsible module, focused suite and operator contract. Follow
+the walkthrough from session to pass to dataset. Consult the [data formats
+guide](./docs/data-formats.md) for records and [architecture](./docs/architecture.md)
+for state ownership and control flow.
 
 ## Principles
 
@@ -111,9 +111,8 @@ shunit2, and coverage work on its Ubuntu 24.04 base, but it does not replace
 a ZFS-capable host, disposable VM, or QEMU-capable host for the integration
 runners.
 
-Run targeted suites when editing a specific area. The tests of
-`src/zxfer_NAME.sh` live in `tests/test_zxfer_NAME.sh` and the
-`tests/suites/zxfer_NAME_*_tests.sh` fragments it runs; the black-box contract
+Run targeted suites when editing a specific area. The unit tests of
+`src/zxfer_NAME.sh` live in `tests/test_zxfer_NAME.sh`; the black-box contract
 suites that drive the real launcher are `tests/test_contract_*.sh`. A new
 behavior gets a contract case first; unit tests cover what the canned zfs
 cannot express (`docs/testing.md`, "Where a new test goes"):
@@ -129,8 +128,8 @@ List suites or the named tests in one suite, then run only the needed tests:
 ./tests/run_shunit_tests.sh --list-suites
 ./tests/run_shunit_tests.sh --list-tests tests/test_zxfer_replication.sh
 ./tests/run_shunit_tests.sh \
-  --suite tests/test_zxfer_replication.sh --test test_name \
-  --suite tests/test_zxfer_exec.sh --test another_test_name
+  --suite tests/test_zxfer_replication.sh --test test_newsnap_names_the_snapshot_lazily_once_per_run \
+  --suite tests/test_zxfer_exec.sh --test test_execute_command_respects_dry_run_mode
 ```
 
 Named tests are validated as a batch before any selected suite starts. A
@@ -285,6 +284,6 @@ Good pull requests explain:
 GitHub Actions also runs an Ubuntu portable-shell matrix for `dash`,
 `bash --posix`, and `busybox ash` on every push, and a separate non-blocking
 Docker-backed `kcov` coverage artifact job. The tool self-tests run only on
-the ubuntu-26.04 and macos-26 lanes. Local development does not require
-`kcov`, but shell-portability-sensitive changes should mention whether those
-CI lanes were considered.
+the `ubuntu-26.04` and `xcode-27` (macOS 27) runners. Local development does
+not require `kcov`, but shell-portability-sensitive changes should mention
+whether those CI lanes were considered.

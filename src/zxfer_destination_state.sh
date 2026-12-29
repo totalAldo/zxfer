@@ -2,7 +2,7 @@
 # BSD HEADER START
 # This file is part of zxfer project.
 
-# Copyright (c) 2024-2026 Aldo Gonzalez
+# Copyright (c) 2024-2027 Aldo Gonzalez
 # Copyright (c) 2013-2019 Allan Jude <allanjude@freebsd.org>
 # Copyright (c) 2010,2011 Ivan Nash Dreckman
 # Copyright (c) 2007,2008 Constantin Gonzalez
@@ -45,7 +45,8 @@
 #   the immediately consumed existence result), g_zxfer_destination_dataset_result,
 #   and g_zxfer_live_destination_record_file_error.
 # reads globals: g_initial_source, g_initial_source_had_trailing_slash,
-#   g_destination and g_destination_operating_system.
+#   g_destination, g_destination_operating_system, g_option_R_recursive,
+#   g_option_n_dryrun and discovery's g_zxfer_destination_listing_root_missing.
 # mutates caches: destination existence and the reusable live listing file.
 # returns via stdout: none.
 
@@ -59,10 +60,11 @@ zxfer_reset_destination_existence_cache() {
 	g_recursive_dest_list=""
 }
 
-# Purpose: Forget the reusable live listing file.
-# Usage: zxfer_reset_live_destination_listing_state; called by the session
-# reset, so the next live listing allocates a file under the new run root.
-zxfer_reset_live_destination_listing_state() {
+# Purpose: Reset destination session state, forgetting both the observation
+# cache and the reusable live listing file.
+# Usage: zxfer_reset_destination_session_state, from session initialization.
+zxfer_reset_destination_session_state() {
+	zxfer_reset_destination_existence_cache
 	g_zxfer_live_destination_listing_file=""
 }
 
@@ -102,8 +104,9 @@ zxfer_get_live_destination_record_file() {
 	g_zxfer_live_destination_listing_file=$g_zxfer_runtime_artifact_path_result
 
 	l_live_record_status=0
-	zxfer_run_destination_zfs_cmd list -H -d 1 -o name,guid -t snapshot "$l_live_record_dest" \
-		>"$g_zxfer_live_destination_listing_file" 2>&1 || l_live_record_status=$?
+	zxfer_run_zfs_cmd_capturing_stderr destination merge \
+		list -H -d 1 -o name,guid -t snapshot "$l_live_record_dest" \
+		>|"$g_zxfer_live_destination_listing_file" || l_live_record_status=$?
 	if [ "$l_live_record_status" -ne 0 ]; then
 		zxfer_read_runtime_artifact_file_trimmed "$g_zxfer_live_destination_listing_file" || :
 		g_zxfer_live_destination_record_file_error=${g_zxfer_runtime_artifact_read_result:-}
@@ -197,12 +200,8 @@ zxfer_seed_destination_existence_cache_from_recursive_list() {
 # Usage: zxfer_mark_destination_root_missing_in_cache ROOT, after discovery
 # proved the root absent; the destination dataset inventory is left empty.
 zxfer_mark_destination_root_missing_in_cache() {
-	l_root_dataset=$1
-
-	zxfer_reset_destination_existence_cache
-	g_destination_existence_cache_root=$l_root_dataset
-	g_destination_existence_cache_root_complete=1
-	[ -n "$l_root_dataset" ] && zxfer_set_destination_existence_cache_entry "$l_root_dataset" 0
+	zxfer_seed_destination_existence_cache_from_recursive_list "$1" ""
+	[ -z "$1" ] || zxfer_set_destination_existence_cache_entry "$1" 0
 }
 
 # Purpose: Mark a destination dataset and its ancestors as existing.
@@ -225,22 +224,31 @@ zxfer_mark_destination_hierarchy_exists() {
 	done
 }
 
+# Purpose: Stop before using a newly found dataset in a tree whose snapshot
+# listing failed because its mapped root was absent. After the inventory
+# check, only datasets this pass created or received are known in that tree.
+# Usage: zxfer_check_destination_appearance DATASET, after finding an existing
+# target for property changes or a full receive.
+zxfer_check_destination_appearance() {
+	[ "${g_zxfer_destination_listing_root_missing:-0}" -eq 1 ] || return 0
+	case "$ZXFER_LF${g_recursive_dest_list:-}$ZXFER_LF" in
+	*"$ZXFER_LF$1$ZXFER_LF"*) return 0 ;;
+	esac
+	zxfer_throw_error "Destination dataset [$1] appeared after snapshot discovery reported it missing."
+}
+
 # Purpose: Record that a destination dataset now exists.
 # Usage: zxfer_note_destination_dataset_exists DATASET; marks its hierarchy in
 # the existence cache and appends it to g_recursive_dest_list once.
 zxfer_note_destination_dataset_exists() {
 	l_note_destination_dataset_exists_dataset=$1
 
-	[ -n "$l_note_destination_dataset_exists_dataset" ] || return
+	[ -n "$l_note_destination_dataset_exists_dataset" ] || return 0
 
 	zxfer_mark_destination_hierarchy_exists "$l_note_destination_dataset_exists_dataset"
 
-	case "
-${g_recursive_dest_list:-}
-" in
-	*"
-$l_note_destination_dataset_exists_dataset
-"*) ;;
+	case "$ZXFER_LF${g_recursive_dest_list:-}$ZXFER_LF" in
+	*"$ZXFER_LF$l_note_destination_dataset_exists_dataset$ZXFER_LF"*) ;;
 	*)
 		g_recursive_dest_list=${g_recursive_dest_list:+$g_recursive_dest_list$ZXFER_LF}$l_note_destination_dataset_exists_dataset
 		;;
@@ -286,10 +294,8 @@ zxfer_destination_probe_reports_missing() {
 # Usage: Called after failed destination ZFS probes when an empty diagnostic
 # may require the SunOS ancestor-listing fallback.
 zxfer_destination_probe_is_ambiguous() {
-	l_probe_err=$1
-
-	case "$l_probe_err" in
-	*[![:space:]]*)
+	case $1 in
+	*[!" $ZXFER_TAB$ZXFER_CR$ZXFER_LF"]*)
 		return 1
 		;;
 	esac
@@ -322,14 +328,11 @@ zxfer_exists_destination_via_parent_recursive_listing() {
 	while :; do
 		l_parent_probe_parent=${l_parent_probe_child%/*}
 		[ "$l_parent_probe_parent" != "$l_parent_probe_child" ] || break
-		if zxfer_command_trace_enabled; then
-			zxfer_trace_rendered_command "$l_parent_probe_trace" \
-				"$(zxfer_render_destination_zfs_command list -H -r -o name "$l_parent_probe_parent")"
-		else
-			zxfer_record_last_command_opaque
-		fi
+		zxfer_trace_zfs_command_for_role "$l_parent_probe_trace" \
+			destination list -H -r -o name "$l_parent_probe_parent"
 		l_parent_probe_missing=$l_parent_probe_child
-		if l_parent_probe_listing=$(zxfer_run_destination_zfs_cmd list -H -r -o name "$l_parent_probe_parent" 2>&1); then
+		if l_parent_probe_listing=$(zxfer_run_zfs_cmd_capturing_stderr \
+			destination merge list -H -r -o name "$l_parent_probe_parent"); then
 			# Literal whole-line membership, without grep processes. Finding
 			# an ancestor's child cannot prove the original destination absent.
 			case "$ZXFER_LF$l_parent_probe_listing$ZXFER_LF" in
@@ -397,15 +400,11 @@ zxfer_probe_destination_existence() {
 	fi
 
 	g_zxfer_profile_exists_destination_calls=$((g_zxfer_profile_exists_destination_calls + 1))
+	zxfer_trace_zfs_command_for_role "Checking if destination exists" \
+		destination list -H "$l_probe_exists_dest"
 
-	if zxfer_command_trace_enabled; then
-		zxfer_trace_rendered_command "Checking if destination exists" \
-			"$(zxfer_render_destination_zfs_command list -H "$l_probe_exists_dest")"
-	else
-		zxfer_record_last_command_opaque
-	fi
-
-	if l_probe_exists_output=$(zxfer_run_destination_zfs_cmd list -H "$l_probe_exists_dest" 2>&1); then
+	if l_probe_exists_output=$(zxfer_run_zfs_cmd_capturing_stderr \
+		destination merge list -H "$l_probe_exists_dest"); then
 		zxfer_set_destination_existence_cache_entry "$l_probe_exists_dest" 1
 		g_zxfer_destination_exists_result=1
 		return 0
@@ -432,4 +431,23 @@ zxfer_probe_destination_existence() {
 		g_zxfer_destination_exists_error="Failed to determine whether destination dataset [$l_probe_exists_dest] exists."
 	fi
 	return 1
+}
+
+# Purpose: Probe whether a destination dataset exists, throwing on probe error.
+# Usage: if zxfer_destination_exists DATASET [live]; then ...; throws with
+# zxfer_probe_destination_existence's failure status (1 on operational probe
+# failure) and returns 0 when present, 1 when missing.
+zxfer_destination_exists() {
+	zxfer_probe_destination_existence "$@" ||
+		zxfer_throw_error "$g_zxfer_destination_exists_error" "$?"
+	[ "$g_zxfer_destination_exists_result" -eq 1 ]
+}
+
+# Purpose: Emit the operator stderr notice before creating or seeding a missing
+# destination dataset during a live recursive run.
+# Usage: zxfer_warn_missing_recursive_destination DATASET.
+zxfer_warn_missing_recursive_destination() {
+	[ -n "${g_option_R_recursive:-}" ] && [ "${g_option_n_dryrun:-0}" -eq 0 ] ||
+		return 0
+	zxfer_warn_stderr "zxfer: destination dataset [$1] is missing; attempting creation before continuing recursive replication."
 }

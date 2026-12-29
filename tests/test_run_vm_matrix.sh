@@ -40,33 +40,37 @@ test_vm_profile_full_includes_omnios() {
 }
 
 test_vm_guest_catalog_uses_current_guest_releases() {
-	zxfer_vm_load_guest ubuntu amd64 || return 1
-	assertEquals "The Linux VM guest label should track the current Ubuntu release." \
-		"Ubuntu 26.04" "$g_vm_guest_label"
-	assertEquals "The Ubuntu amd64 VM image should use the current cloud image name." \
-		"ubuntu-26.04-server-cloudimg-amd64.img" "$g_vm_guest_image_filename"
-	assertContains "The Ubuntu image URL should use the current released cloud-image directory." \
-		"$g_vm_guest_image_url" "/releases/26.04/release/"
+	# Canonical publishes 26.10 under its codename. FreeBSD uses aarch64
+	# in the directory and arm64-aarch64 in the corresponding filename.
+	for arch in amd64 arm64; do
+		zxfer_vm_load_guest ubuntu "$arch" || return 1
+		image_dir=https://cloud-images.ubuntu.com/releases/stonking/release
+		image_name=ubuntu-26.10-server-cloudimg-$arch.img
+		assertEquals "Ubuntu $arch release" "Ubuntu 26.10" "$g_vm_guest_label"
+		assertEquals "Ubuntu $arch filename" "$image_name" "$g_vm_guest_image_filename"
+		assertEquals "Ubuntu $arch image" "$image_dir/$image_name" "$g_vm_guest_image_url"
+		assertEquals "Ubuntu $arch checksums" "$image_dir/SHA256SUMS" "$g_vm_guest_checksum_url"
 
-	zxfer_vm_load_guest freebsd arm64 || return 1
-	assertEquals "The FreeBSD VM guest label should track the current FreeBSD release." \
-		"FreeBSD 15.1" "$g_vm_guest_label"
-	assertEquals "The FreeBSD arm64 VM image should use the current cloud image name." \
-		"FreeBSD-15.1-RELEASE-arm64-aarch64-BASIC-CLOUDINIT-zfs.qcow2.xz" "$g_vm_guest_image_filename"
+		zxfer_vm_load_guest freebsd "$arch" || return 1
+		case $arch in
+		amd64) dir_arch=amd64 image_arch=amd64 ;;
+		arm64) dir_arch=aarch64 image_arch=arm64-aarch64 ;;
+		esac
+		image_dir=https://download.freebsd.org/releases/VM-IMAGES/15.2-RELEASE/$dir_arch/Latest
+		image_name=FreeBSD-15.2-RELEASE-$image_arch-BASIC-CLOUDINIT-zfs.qcow2.xz
+		assertEquals "FreeBSD $arch release" "FreeBSD 15.2" "$g_vm_guest_label"
+		assertEquals "FreeBSD $arch filename" "$image_name" "$g_vm_guest_image_filename"
+		assertEquals "FreeBSD $arch image" "$image_dir/$image_name" "$g_vm_guest_image_url"
+		assertEquals "FreeBSD $arch checksums" "$image_dir/CHECKSUM.SHA256" "$g_vm_guest_checksum_url"
+	done
 
 	zxfer_vm_load_guest omnios amd64 || return 1
-	assertEquals "The OmniOS VM guest label should track the current stable release." \
-		"OmniOS r151058" "$g_vm_guest_label"
-	assertEquals "The OmniOS amd64 VM image should use the current stable cloud image name." \
-		"omnios-r151058.cloud.qcow2" "$g_vm_guest_image_filename"
-	assertContains "The OmniOS image URL should use the current stable cloud image." \
-		"$g_vm_guest_image_url" "/stable/omnios-r151058.cloud.qcow2"
-	assertContains "The OmniOS checksum URL should use the matching current stable checksum." \
-		"$g_vm_guest_checksum_url" "/stable/omnios-r151058.cloud.qcow2.sha256"
-
-	zxfer_vm_load_guest freebsd amd64 || return 1
-	assertContains "The FreeBSD image URL should use the current release directory." \
-		"$g_vm_guest_image_url" "/15.1-RELEASE/"
+	image_dir=https://downloads.omnios.org/media/stable
+	image_name=omnios-r151060.cloud.qcow2
+	assertEquals "OmniOS stable release" "OmniOS r151060" "$g_vm_guest_label"
+	assertEquals "OmniOS filename" "$image_name" "$g_vm_guest_image_filename"
+	assertEquals "OmniOS image" "$image_dir/$image_name" "$g_vm_guest_image_url"
+	assertEquals "OmniOS checksum" "$image_dir/$image_name.sha256" "$g_vm_guest_checksum_url"
 }
 
 test_vm_guest_catalog_keeps_omnios_amd64_only() {
@@ -81,60 +85,48 @@ test_vm_guest_manifest_resolves_all_existing_guest_contract_fields() {
 	zxfer_vm_require_guest_manifest ||
 		fail "The checked-in VM guest manifest should validate."
 
-	resolved=$(
-		printf 'guests=%s\n' "$(zxfer_vm_guest_names | awk 'BEGIN { separator = "" } { printf "%s%s", separator, $0; separator = "," } END { print "" }')"
-		printf 'profiles=%s\n' "$(zxfer_vm_profile_names | awk 'BEGIN { separator = "" } { printf "%s%s", separator, $0; separator = "," } END { print "" }')"
-		for profile in smoke local full ci; do
-			printf 'profile|%s|%s\n' "$profile" "$(zxfer_vm_profile_guests "$profile")"
-		done
-		for guest in ubuntu freebsd omnios; do
-			zxfer_vm_load_guest "$guest" any || exit 1
-			printf 'guest|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-				"$guest" \
-				"$g_vm_guest_label" \
-				"$g_vm_guest_profiles" \
-				"$g_vm_guest_shell" \
-				"$g_vm_guest_ssh_ready_timeout_seconds" \
-				"$g_vm_guest_ssh_ready_probe_count" \
-				"$g_vm_guest_shunit_jobs" \
-				"$g_vm_guest_shunit_mode" \
-				"$g_vm_guest_provisioner" \
-				"$g_vm_guest_cloud_init_style" \
-				"$g_vm_guest_strict_qemu_profiles"
+	assertEquals "The guest catalog should list Ubuntu, FreeBSD, and OmniOS in manifest order." \
+		"ubuntu,freebsd,omnios" \
+		"$(zxfer_vm_guest_names | awk 'BEGIN { s = "" } { printf "%s%s", s, $0; s = "," } END { print "" }')"
+	assertEquals "The profile catalog should list smoke, local, full, and ci in manifest order." \
+		"smoke,local,full,ci" \
+		"$(zxfer_vm_profile_names | awk 'BEGIN { s = "" } { printf "%s%s", s, $0; s = "," } END { print "" }')"
+	assertEquals "ubuntu" "$(zxfer_vm_profile_guests smoke)"
+	assertEquals "ubuntu freebsd" "$(zxfer_vm_profile_guests local)"
+	assertEquals "ubuntu freebsd omnios" "$(zxfer_vm_profile_guests full)"
+	assertEquals "ubuntu freebsd omnios" "$(zxfer_vm_profile_guests ci)"
+
+	manifest_path=$(zxfer_vm_guest_manifest_path)
+	expected_rows=$(awk -F '\t' '
+		NR > 1 {
+			label = ($2 == "-" ? "" : $2)
+			min_disk = ($10 == "-" ? "" : $10)
+			strict = ($19 == "-" ? "" : $19)
+			base_img = $5
+			if ($8 == "xz") sub(/\.xz$/, "", base_img)
+			printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n",
+				$1, label, $3, $4, $5, $6, $7, $8, base_img, $9, min_disk,
+				$11, $12, $13, $14, $15, $16, $17, $18, strict
+		}
+	' "$manifest_path")
+	actual_rows=$(
+		for guest in $(zxfer_vm_guest_names); do
 			for arch in amd64 arm64; do
-				if ! zxfer_vm_load_guest "$guest" "$arch"; then
-					continue
-				fi
-				printf 'arch|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-					"$guest" "$arch" \
-					"$g_vm_guest_image_filename" \
-					"$g_vm_guest_image_url" \
-					"$g_vm_guest_checksum_url" \
-					"$g_vm_guest_archive_compression" \
-					"$g_vm_guest_base_image_name" \
-					"$g_vm_guest_base_format" \
-					"$g_vm_guest_min_disk_size" \
-					"$g_vm_guest_seed_transport"
+				zxfer_vm_load_guest "$guest" "$arch" || continue
+				printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+					"$g_vm_guest_name" "$g_vm_guest_label" "$g_vm_guest_profiles" "$g_vm_guest_arch" \
+					"$g_vm_guest_image_filename" "$g_vm_guest_image_url" "$g_vm_guest_checksum_url" \
+					"$g_vm_guest_archive_compression" "$g_vm_guest_base_image_name" "$g_vm_guest_base_format" \
+					"$g_vm_guest_min_disk_size" "$g_vm_guest_shell" "$g_vm_guest_seed_transport" \
+					"$g_vm_guest_ssh_ready_timeout_seconds" "$g_vm_guest_ssh_ready_probe_count" \
+					"$g_vm_guest_shunit_jobs" "$g_vm_guest_shunit_mode" "$g_vm_guest_provisioner" \
+					"$g_vm_guest_cloud_init_style" "$g_vm_guest_strict_qemu_profiles"
 			done
 		done
 	)
-	expected='guests=ubuntu,freebsd,omnios
-profiles=smoke,local,full,ci
-profile|smoke|ubuntu
-profile|local|ubuntu freebsd
-profile|full|ubuntu freebsd omnios
-profile|ci|ubuntu freebsd omnios
-guest|ubuntu|Ubuntu 26.04|smoke,local,full,ci|/bin/sh|1800|1|4|native|apt-zfs|default|ci
-arch|ubuntu|amd64|ubuntu-26.04-server-cloudimg-amd64.img|https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-amd64.img|https://cloud-images.ubuntu.com/releases/26.04/release/SHA256SUMS|none|ubuntu-26.04-server-cloudimg-amd64.img|qcow2|16G|smbios-nocloud-net
-arch|ubuntu|arm64|ubuntu-26.04-server-cloudimg-arm64.img|https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-arm64.img|https://cloud-images.ubuntu.com/releases/26.04/release/SHA256SUMS|none|ubuntu-26.04-server-cloudimg-arm64.img|qcow2|16G|smbios-nocloud-net
-guest|freebsd|FreeBSD 15.1|local,full,ci|/bin/sh|1800|3|2|native|freebsd-pkg|root-login|
-arch|freebsd|amd64|FreeBSD-15.1-RELEASE-amd64-BASIC-CLOUDINIT-zfs.qcow2.xz|https://download.freebsd.org/releases/VM-IMAGES/15.1-RELEASE/amd64/Latest/FreeBSD-15.1-RELEASE-amd64-BASIC-CLOUDINIT-zfs.qcow2.xz|https://download.freebsd.org/releases/VM-IMAGES/15.1-RELEASE/amd64/Latest/CHECKSUM.SHA256|xz|FreeBSD-15.1-RELEASE-amd64-BASIC-CLOUDINIT-zfs.qcow2|qcow2||disk-cidata
-arch|freebsd|arm64|FreeBSD-15.1-RELEASE-arm64-aarch64-BASIC-CLOUDINIT-zfs.qcow2.xz|https://download.freebsd.org/releases/VM-IMAGES/15.1-RELEASE/aarch64/Latest/FreeBSD-15.1-RELEASE-arm64-aarch64-BASIC-CLOUDINIT-zfs.qcow2.xz|https://download.freebsd.org/releases/VM-IMAGES/15.1-RELEASE/aarch64/Latest/CHECKSUM.SHA256|xz|FreeBSD-15.1-RELEASE-arm64-aarch64-BASIC-CLOUDINIT-zfs.qcow2|qcow2||disk-cidata
-guest|omnios|OmniOS r151058|full,ci|/usr/xpg4/bin/sh|1800|3|2|bash-posix|omnios-pkg|default|
-arch|omnios|amd64|omnios-r151058.cloud.qcow2|https://downloads.omnios.org/media/stable/omnios-r151058.cloud.qcow2|https://downloads.omnios.org/media/stable/omnios-r151058.cloud.qcow2.sha256|none|omnios-r151058.cloud.qcow2|qcow2||smbios-nocloud-net'
 
-	assertEquals "The validated manifest should preserve every existing guest, profile, architecture, and resolved runtime field." \
-		"$expected" "$resolved"
+	assertEquals "zxfer_vm_load_guest should round-trip every row and field of guest_manifest.tsv." \
+		"$expected_rows" "$actual_rows"
 }
 
 test_vm_guest_manifest_validation_rejects_schema_duplicates_and_inconsistent_guest_rows() {
@@ -146,7 +138,7 @@ test_vm_guest_manifest_validation_rejects_schema_duplicates_and_inconsistent_gue
 	printf '%s\n' "# invalid header" >"$bad_header"
 	cp "$default_manifest" "$duplicate_row"
 	sed -n '2p' "$default_manifest" >>"$duplicate_row"
-	sed '3s/Ubuntu 26.04/Ubuntu drift/' "$default_manifest" >"$inconsistent_guest"
+	awk -F '\t' 'BEGIN { OFS = FS } NR == 3 { $2 = "Ubuntu drift" } { print }' "$default_manifest" >"$inconsistent_guest"
 
 	header_status=0
 	header_output=$(zxfer_vm_validate_guest_manifest "$bad_header" 2>&1) || header_status=$?
@@ -202,34 +194,32 @@ test_vm_main_validates_guest_manifest_before_listing_guests() {
 		"$output" "ubuntu"
 }
 
-test_vm_parse_args_accepts_jobs_and_stream_guest_output() {
+test_vm_parse_args_accepts_supported_cli_options() {
 	zxfer_vm_parse_args --jobs 2 --stream-guest-output
-
 	assertEquals "The VM runner should accept an explicit guest concurrency." \
 		"2" "$ZXFER_VM_JOBS"
 	assertEquals "The VM runner should enable live guest output streaming when requested." \
 		"1" "$ZXFER_VM_STREAM_GUEST_OUTPUT"
-}
 
-test_vm_parse_args_accepts_shunit2_test_layer() {
-	zxfer_vm_parse_args --test-layer shunit2
+	for l_layer in shunit2 perf perf-compare; do
+		zxfer_vm_reset_state
+		zxfer_vm_parse_args --test-layer "$l_layer"
+		assertEquals "The VM runner should accept --test-layer $l_layer." \
+			"$l_layer" "$ZXFER_VM_TEST_LAYER"
+	done
 
-	assertEquals "The VM runner should accept an opt-in shunit2 guest test layer." \
-		"shunit2" "$ZXFER_VM_TEST_LAYER"
-}
+	zxfer_vm_reset_state
+	zxfer_vm_parse_args --failed-tests-only
+	assertEquals "The VM runner should accept failure-only guest harness output mode." \
+		"1" "$ZXFER_VM_FAILED_TESTS_ONLY"
+	zxfer_vm_normalize_output_modes
+	assertEquals "Failure-only VM runs should force live guest output so progress markers stay visible." \
+		"1" "$ZXFER_VM_STREAM_GUEST_OUTPUT"
 
-test_vm_parse_args_accepts_perf_test_layer() {
-	zxfer_vm_parse_args --test-layer perf
-
-	assertEquals "The VM runner should accept an opt-in performance test layer." \
-		"perf" "$ZXFER_VM_TEST_LAYER"
-}
-
-test_vm_parse_args_accepts_perf_compare_test_layer() {
-	zxfer_vm_parse_args --test-layer perf-compare
-
-	assertEquals "The VM runner should accept the performance comparison test layer." \
-		"perf-compare" "$ZXFER_VM_TEST_LAYER"
+	zxfer_vm_reset_state
+	zxfer_vm_parse_args --only-test basic_replication_test,force_rollback_test --only-test usage_error_tests
+	assertEquals "The VM runner should accept comma-delimited and repeated in-guest --only-test selectors." \
+		"basic_replication_test force_rollback_test usage_error_tests" "$ZXFER_VM_ONLY_TESTS"
 }
 
 test_vm_shell_quote_preserves_single_shell_argument() {
@@ -239,139 +229,63 @@ test_vm_shell_quote_preserves_single_shell_argument() {
 		"'feature/has'\\''quote'" "$quoted"
 }
 
-test_vm_parse_args_accepts_failed_tests_only() {
-	zxfer_vm_parse_args --failed-tests-only
+test_vm_validate_options_rejects_invalid_option_combinations() {
+	while IFS='|' read -r l_jobs l_layer l_perf_profile l_only_tests l_failed_only l_expected_err l_reason; do
+		capture_case() {
+			zxfer_vm_reset_state
+			[ -z "$l_jobs" ] || ZXFER_VM_JOBS=$l_jobs
+			[ -z "$l_layer" ] || ZXFER_VM_TEST_LAYER=$l_layer
+			[ -z "$l_perf_profile" ] || ZXFER_VM_PERF_PROFILE=$l_perf_profile
+			[ -z "$l_only_tests" ] || ZXFER_VM_ONLY_TESTS=$l_only_tests
+			[ -z "$l_failed_only" ] || ZXFER_VM_FAILED_TESTS_ONLY=$l_failed_only
+			zxfer_vm_validate_options
+		}
+		zxfer_test_capture_subshell capture_case
 
-	assertEquals "The VM runner should accept failure-only guest harness output mode." \
-		"1" "$ZXFER_VM_FAILED_TESTS_ONLY"
+		assertEquals "$l_reason" 1 "$ZXFER_TEST_CAPTURE_STATUS"
+		assertContains "$l_reason" "$ZXFER_TEST_CAPTURE_OUTPUT" "$l_expected_err"
+	done <<'EOF'
+0|||||--jobs must be a positive integer|The VM runner should reject zero guest jobs.
+|nosuchlayer||||Unsupported test layer: nosuchlayer|Unknown VM test layers should fail closed.
+|perf|fast|||Unsupported VM performance profile: fast|Unknown VM perf profiles should fail before rendering guest shell.
+|shunit2||basic_replication_test||--only-test is only supported with --test-layer integration|Shunit2 guest runs should reject integration-only test selectors.
+|shunit2|||1|--failed-tests-only is only supported with --test-layer integration|Shunit2 guest runs should reject integration-only failure filtering.
+EOF
 }
 
-test_vm_parse_args_accepts_only_test_lists() {
-	zxfer_vm_parse_args --only-test basic_replication_test,force_rollback_test --only-test usage_error_tests
+test_vm_backend_validate_selection_rejects_invalid_ci_managed_configs() {
+	while IFS='|' read -r l_layer l_guests l_expected_err l_reason; do
+		capture_case() {
+			zxfer_vm_reset_state
+			ZXFER_VM_BACKEND=ci-managed
+			[ -z "$l_layer" ] || ZXFER_VM_TEST_LAYER=$l_layer
+			ZXFER_VM_SELECTED_GUESTS=$l_guests
+			zxfer_vm_backend_validate_selection
+		}
+		zxfer_test_capture_subshell capture_case
 
-	assertEquals "The VM runner should accept comma-delimited and repeated in-guest --only-test selectors." \
-		"basic_replication_test force_rollback_test usage_error_tests" "$ZXFER_VM_ONLY_TESTS"
+		assertEquals "$l_reason" 1 "$ZXFER_TEST_CAPTURE_STATUS"
+		assertContains "$l_reason" "$ZXFER_TEST_CAPTURE_OUTPUT" "$l_expected_err"
+	done <<'EOF'
+perf-compare|ubuntu|perf-compare test layer currently requires the qemu backend|perf-compare should require the qemu backend because qemu exports the baseline ref.
+|ubuntu freebsd|The ci-managed backend can only run one guest at a time|The ci-managed backend should reject multi-guest runs.
+EOF
 }
 
-test_vm_failed_tests_only_auto_enables_stream_guest_output() {
-	zxfer_vm_parse_args --failed-tests-only
-	zxfer_vm_normalize_output_modes
+test_vm_qemu_ref_archive_rejects_invalid_perf_baseline_refs() {
+	while IFS='|' read -r l_ref l_expected_err l_reason; do
+		capture_case() {
+			zxfer_vm_reset_state
+			zxfer_vm_qemu_write_ref_archive "$l_ref" >/dev/null
+		}
+		zxfer_test_capture_subshell capture_case
 
-	assertEquals "Failure-only VM runs should force live guest output so progress markers stay visible." \
-		"1" "$ZXFER_VM_STREAM_GUEST_OUTPUT"
-}
-
-test_vm_validate_options_rejects_invalid_jobs() {
-	capture_case() {
-		zxfer_vm_reset_state
-		ZXFER_VM_JOBS=0
-		zxfer_vm_validate_options
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertEquals "The VM runner should reject zero guest jobs." 1 "$ZXFER_TEST_CAPTURE_STATUS"
-	assertContains "The jobs validation should explain the constraint." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "--jobs must be a positive integer"
-}
-
-test_vm_validate_options_rejects_unknown_test_layer() {
-	capture_case() {
-		zxfer_vm_reset_state
-		ZXFER_VM_TEST_LAYER=nosuchlayer
-		zxfer_vm_validate_options
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertEquals "Unknown VM test layers should fail closed." 1 "$ZXFER_TEST_CAPTURE_STATUS"
-	assertContains "Unknown test-layer validation should identify the bad value." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "Unsupported test layer: nosuchlayer"
-}
-
-test_vm_validate_options_rejects_unknown_perf_profile() {
-	capture_case() {
-		zxfer_vm_reset_state
-		ZXFER_VM_TEST_LAYER=perf
-		ZXFER_VM_PERF_PROFILE=fast
-		zxfer_vm_validate_options
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertEquals "Unknown VM perf profiles should fail before rendering guest shell." \
-		1 "$ZXFER_TEST_CAPTURE_STATUS"
-	assertContains "The validation error should identify the unsupported perf profile." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "Unsupported VM performance profile: fast"
-}
-
-test_vm_backend_validate_selection_rejects_ci_managed_perf_compare() {
-	capture_case() {
-		zxfer_vm_reset_state
-		ZXFER_VM_BACKEND=ci-managed
-		ZXFER_VM_TEST_LAYER=perf-compare
-		ZXFER_VM_SELECTED_GUESTS=ubuntu
-		zxfer_vm_backend_validate_selection
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertEquals "perf-compare should require the qemu backend because qemu exports the baseline ref." \
-		1 "$ZXFER_TEST_CAPTURE_STATUS"
-	assertContains "The validation error should explain the backend requirement." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "perf-compare test layer currently requires the qemu backend"
-}
-
-test_vm_qemu_ref_archive_rejects_unknown_perf_baseline_ref() {
-	capture_case() {
-		zxfer_vm_reset_state
-		zxfer_vm_qemu_write_ref_archive refs/heads/zxfer-nosuch-perf-baseline-ref >/dev/null
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertEquals "The qemu backend should validate the baseline ref on the host before guest copy." \
-		1 "$ZXFER_TEST_CAPTURE_STATUS"
-	assertContains "The validation error should name ZXFER_VM_PERF_BASELINE_REF." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "ZXFER_VM_PERF_BASELINE_REF does not name a tree"
-}
-
-test_vm_qemu_ref_archive_rejects_option_like_perf_baseline_ref() {
-	capture_case() {
-		zxfer_vm_reset_state
-		zxfer_vm_qemu_write_ref_archive --output=/tmp/zxfer-perf-baseline.tar >/dev/null
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertEquals "The qemu backend should reject option-like baseline refs before invoking git." \
-		1 "$ZXFER_TEST_CAPTURE_STATUS"
-	assertContains "The validation error should reject option-like ZXFER_VM_PERF_BASELINE_REF values." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "must not begin with '-'"
-}
-
-test_vm_validate_options_rejects_only_test_outside_integration_layer() {
-	capture_case() {
-		zxfer_vm_reset_state
-		ZXFER_VM_TEST_LAYER=shunit2
-		ZXFER_VM_ONLY_TESTS=basic_replication_test
-		zxfer_vm_validate_options
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertEquals "Shunit2 guest runs should reject integration-only test selectors." \
-		1 "$ZXFER_TEST_CAPTURE_STATUS"
-	assertContains "The validation error should point callers back to the integration layer." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "--only-test is only supported with --test-layer integration"
-}
-
-test_vm_validate_options_rejects_failed_tests_only_outside_integration_layer() {
-	capture_case() {
-		zxfer_vm_reset_state
-		ZXFER_VM_TEST_LAYER=shunit2
-		ZXFER_VM_FAILED_TESTS_ONLY=1
-		zxfer_vm_validate_options
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertEquals "Shunit2 guest runs should reject integration-only failure filtering." \
-		1 "$ZXFER_TEST_CAPTURE_STATUS"
-	assertContains "The validation error should identify the integration-only flag." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "--failed-tests-only is only supported with --test-layer integration"
+		assertEquals "$l_reason" 1 "$ZXFER_TEST_CAPTURE_STATUS"
+		assertContains "$l_reason" "$ZXFER_TEST_CAPTURE_OUTPUT" "$l_expected_err"
+	done <<'EOF'
+refs/heads/zxfer-nosuch-perf-baseline-ref|ZXFER_VM_PERF_BASELINE_REF does not name a tree|The qemu backend should validate the baseline ref on the host before guest copy.
+--output=/tmp/zxfer-perf-baseline.tar|must not begin with '-'|The qemu backend should reject option-like baseline refs before invoking git.
+EOF
 }
 
 test_vm_should_show_progress_bar_requires_serial_tty() {
@@ -405,22 +319,52 @@ test_vm_download_and_verify_file_marks_cached_state() {
 		"8" "$ZXFER_VM_LAST_DOWNLOAD_SIZE_BYTES"
 }
 
+test_vm_download_and_verify_file_fails_closed_under_if_and_preserves_cache_when_sha_tool_fails() {
+	cached_file="$TEST_TMPDIR/cached-preserve.img"
+	printf '%s\n' "cached-payload" >"$cached_file"
+	expected_sha=$(zxfer_vm_sha256_file "$cached_file")
+
+	l_empty_expected_status=0
+	(
+		set -eu
+		if zxfer_vm_download_and_verify_file "https://example.invalid/cached.img" "$cached_file" "" 2>/dev/null; then
+			exit 0
+		fi
+		exit 1
+	) || l_empty_expected_status=$?
+	assertEquals "Empty expected SHA-256 must fail closed even inside an if condition." \
+		1 "$l_empty_expected_status"
+	assertTrue "Empty expected SHA-256 must preserve the cached file." "[ -f '$cached_file' ]"
+
+	l_missing_tool_status=0
+	(
+		set -eu
+		zxfer_vm_sha256_file() {
+			zxfer_vm_die "A SHA-256 tool is required (sha256sum or shasum)."
+		}
+		if zxfer_vm_download_and_verify_file "https://example.invalid/cached.img" "$cached_file" "$expected_sha" 2>/dev/null; then
+			exit 0
+		fi
+		exit 1
+	) || l_missing_tool_status=$?
+	assertEquals "SHA-256 tool failure in command substitution must fail closed even under an if condition." \
+		1 "$l_missing_tool_status"
+	assertTrue "SHA-256 tool failure must not delete an existing cached guest image." \
+		"[ -f '$cached_file' ]"
+}
+
 test_vm_refresh_cached_download_uses_cached_copy_when_refresh_fails() {
 	mock_bin="$TEST_TMPDIR/mock-bin-refresh-cached"
 	checksum_file="$TEST_TMPDIR/SHA256SUMS"
 	mkdir -p "$mock_bin"
-	printf '%s\n' "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 ubuntu-26.04-server-cloudimg-arm64.img" >"$checksum_file"
+	printf '%s\n' "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 ubuntu-26.10-server-cloudimg-arm64.img" >"$checksum_file"
 
-	cat <<'EOF' >"$mock_bin/curl"
-#!/bin/sh
-exit 6
-EOF
-	chmod 700 "$mock_bin/curl"
+	zxfer_test_write_script "$mock_bin/curl" 'exit 6'
 
 	capture_case() {
 		PATH="$mock_bin:$PATH"
 		zxfer_vm_reset_state
-		zxfer_vm_refresh_cached_download 'https://example.invalid/SHA256SUMS' "$checksum_file" 'Ubuntu 26.04/arm64' 'checksum manifest SHA256SUMS'
+		zxfer_vm_refresh_cached_download 'https://example.invalid/SHA256SUMS' "$checksum_file" 'Ubuntu 26.10/arm64' 'checksum manifest SHA256SUMS'
 		cat "$checksum_file"
 	}
 	zxfer_test_capture_subshell capture_case
@@ -430,7 +374,7 @@ EOF
 	assertContains "The refresh helper should warn when it reuses a cached manifest after a download failure." \
 		"$ZXFER_TEST_CAPTURE_OUTPUT" "reusing cached copy"
 	assertContains "The refresh helper should preserve the existing manifest contents when it falls back to cache." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "ubuntu-26.04-server-cloudimg-arm64.img"
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "ubuntu-26.10-server-cloudimg-arm64.img"
 }
 
 test_vm_refresh_cached_download_fails_without_cached_copy() {
@@ -438,16 +382,12 @@ test_vm_refresh_cached_download_fails_without_cached_copy() {
 	checksum_file="$TEST_TMPDIR/missing.SHA256SUMS"
 	mkdir -p "$mock_bin"
 
-	cat <<'EOF' >"$mock_bin/curl"
-#!/bin/sh
-exit 6
-EOF
-	chmod 700 "$mock_bin/curl"
+	zxfer_test_write_script "$mock_bin/curl" 'exit 6'
 
 	capture_case() {
 		PATH="$mock_bin:$PATH"
 		zxfer_vm_reset_state
-		zxfer_vm_refresh_cached_download 'https://example.invalid/SHA256SUMS' "$checksum_file" 'Ubuntu 26.04/arm64' 'checksum manifest SHA256SUMS'
+		zxfer_vm_refresh_cached_download 'https://example.invalid/SHA256SUMS' "$checksum_file" 'Ubuntu 26.10/arm64' 'checksum manifest SHA256SUMS'
 	}
 	zxfer_test_capture_subshell capture_case
 
@@ -528,8 +468,7 @@ test_vm_guest_qemu_ssh_ready_probe_count_uses_single_probe_for_supported_guests(
 vm_test_write_mock_guest() {
 	l_mock_state=$1
 	mkdir -p "$l_mock_state/bin"
-	cat <<EOF >"$l_mock_state/bin/ssh-keyscan"
-#!/bin/sh
+	zxfer_test_write_script "$l_mock_state/bin/ssh-keyscan" <<EOF
 state='$l_mock_state'
 count=\$((\$(cat "\$state/keyscan-count" 2>/dev/null || echo 0) + 1))
 printf '%s\n' "\$count" >"\$state/keyscan-count"
@@ -542,8 +481,7 @@ else
 	exit 1
 fi
 EOF
-	cat <<EOF >"$l_mock_state/bin/ssh"
-#!/bin/sh
+	zxfer_test_write_script "$l_mock_state/bin/ssh" <<EOF
 state='$l_mock_state'
 count=\$((\$(cat "\$state/ssh-count" 2>/dev/null || echo 0) + 1))
 printf '%s\n' "\$count" >"\$state/ssh-count"
@@ -560,11 +498,8 @@ grep -q -x -F "[127.0.0.1]:2222 ssh-ed25519 \$(cat "\$state/key")" "\$known_host
 [ ! -f "\$state/rotate.\$count" ] || cp "\$state/rotate.\$count" "\$state/key"
 exit 0
 EOF
-	cat <<EOF >"$l_mock_state/bin/sleep"
-#!/bin/sh
-printf '%s\n' "\$1" >>'$l_mock_state/sleeps'
-EOF
-	chmod 700 "$l_mock_state/bin/ssh-keyscan" "$l_mock_state/bin/ssh" "$l_mock_state/bin/sleep"
+	zxfer_test_write_script "$l_mock_state/bin/sleep" \
+		"printf '%s\\n' \"\$1\" >>'$l_mock_state/sleeps'"
 }
 
 # Purpose: Run CMD with the mock guest's tools first on PATH.
@@ -589,7 +524,7 @@ test_vm_qemu_wait_for_ssh_pins_one_normalized_ed25519_key() {
 	: >"$state/ssh-fail.1"
 
 	output=$(vm_test_with_mock_guest "$state" zxfer_vm_qemu_wait_for_ssh 127.0.0.1 2222 \
-		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" 60 "FreeBSD 15.1/arm64" 2 2>&1)
+		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" 60 "FreeBSD 15.2/arm64" 2 2>&1)
 
 	assertEquals "SSH readiness should succeed on the stable key: $output" 0 "$?"
 	assertEquals "The pinned known_hosts holds exactly one normalized ed25519 line." \
@@ -613,7 +548,7 @@ test_vm_qemu_wait_for_ssh_ignores_empty_and_partial_scans() {
 	: >"$state/scan.3"
 
 	output=$(vm_test_with_mock_guest "$state" zxfer_vm_qemu_wait_for_ssh 127.0.0.1 2222 \
-		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" 120 "FreeBSD 15.1/arm64" 3 2>&1)
+		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" 120 "FreeBSD 15.2/arm64" 3 2>&1)
 
 	assertEquals "Readiness should survive scans that print no key: $output" 0 "$?"
 	assertNotContains "An empty or partial scan is not a key change." "$output" "changed"
@@ -633,7 +568,7 @@ test_vm_qemu_wait_for_ssh_backs_off_while_the_guest_is_down() {
 	output=$(
 		PATH="$state/bin:$PATH"
 		zxfer_vm_qemu_wait_for_ssh 127.0.0.1 2222 \
-			"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" 60 "FreeBSD 15.1/arm64" 3 2>&1
+			"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" 60 "FreeBSD 15.2/arm64" 3 2>&1
 		status=$?
 		printf 'reason=%s\n' "$ZXFER_VM_QEMU_WAIT_FAILURE_REASON"
 		exit "$status"
@@ -656,7 +591,7 @@ test_vm_qemu_wait_for_ssh_repins_a_first_boot_key_change_and_restarts_the_count(
 	printf '%s\n' KEY_B >"$state/rotate.1"
 
 	output=$(vm_test_with_mock_guest "$state" zxfer_vm_qemu_wait_for_ssh 127.0.0.1 2222 \
-		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" 60 "OmniOS r151058/amd64" 2 2>&1)
+		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" 60 "OmniOS r151060/amd64" 2 2>&1)
 
 	assertEquals "Readiness should succeed once the new key is stable: $output" 0 "$?"
 	assertContains "A key change during readiness is logged, not accepted silently." \
@@ -677,7 +612,7 @@ test_vm_qemu_wait_for_ssh_fails_fast_when_qemu_exits_before_readiness() {
 		PATH="$state/bin:$PATH"
 		ZXFER_VM_QEMU_PID_FILE="$state/qemu.pid"
 		zxfer_vm_qemu_wait_for_ssh 127.0.0.1 2222 \
-			"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" 30 "OmniOS r151058/amd64" 1 2>&1
+			"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" 30 "OmniOS r151060/amd64" 1 2>&1
 		status=$?
 		printf 'reason=%s\n' "$ZXFER_VM_QEMU_WAIT_FAILURE_REASON"
 		exit "$status"
@@ -699,7 +634,7 @@ test_vm_qemu_prepare_remote_ssh_step_uses_the_pinned_key_without_rescanning() {
 	printf '%s\n' "[127.0.0.1]:2222 ssh-ed25519 KEY_A" >"$state/known_hosts"
 
 	output=$(vm_test_with_mock_guest "$state" zxfer_vm_qemu_prepare_remote_ssh_step 127.0.0.1 2222 \
-		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" "FreeBSD 15.1/arm64" "guest preparation" 15 2>&1)
+		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" "FreeBSD 15.2/arm64" "guest preparation" 15 2>&1)
 
 	assertEquals "A working pinned key is enough: $output" 0 "$?"
 	assertEquals "One probe, no scan." "ssh" "$(cat "$state/calls")"
@@ -715,7 +650,7 @@ test_vm_qemu_prepare_remote_ssh_step_waits_for_sshd_on_the_pinned_key() {
 	: >"$state/scan.1"
 
 	output=$(vm_test_with_mock_guest "$state" zxfer_vm_qemu_prepare_remote_ssh_step 127.0.0.1 2222 \
-		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" "FreeBSD 15.1/arm64" "guest preparation" 15 2>&1)
+		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" "FreeBSD 15.2/arm64" "guest preparation" 15 2>&1)
 
 	assertEquals "The step should wait until SSH works again: $output" 0 "$?"
 	assertContains "$output" "SSH readiness recovered for guest preparation"
@@ -735,7 +670,7 @@ test_vm_qemu_prepare_remote_ssh_step_accepts_a_pinned_file_with_appended_keys() 
 	: >"$state/ssh-fail.1"
 
 	output=$(vm_test_with_mock_guest "$state" zxfer_vm_qemu_prepare_remote_ssh_step 127.0.0.1 2222 \
-		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" "FreeBSD 15.1/arm64" "guest preparation" 15 2>&1)
+		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" "FreeBSD 15.2/arm64" "guest preparation" 15 2>&1)
 
 	assertEquals "A scan of the pinned key is not a key change: $output" 0 "$?"
 	assertNotContains "$output" "changed after readiness"
@@ -749,7 +684,7 @@ test_vm_qemu_prepare_remote_ssh_step_refuses_a_changed_host_key() {
 	printf '%s\n' "[127.0.0.1]:2222 ssh-ed25519 KEY_A" >"$state/known_hosts"
 
 	output=$(vm_test_with_mock_guest "$state" zxfer_vm_qemu_prepare_remote_ssh_step 127.0.0.1 2222 \
-		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" "FreeBSD 15.1/arm64" "guest preparation" 15 2>&1)
+		"$state/known_hosts" "$TEST_TMPDIR/id_ed25519" "FreeBSD 15.2/arm64" "guest preparation" 15 2>&1)
 
 	assertEquals "A host key change after readiness must stop the step." 1 "$?"
 	assertContains "$output" "the guest SSH host key changed after readiness; refusing to trust the new key before guest preparation"
@@ -772,7 +707,7 @@ EOF
 
 	capture_case() {
 		zxfer_vm_reset_state
-		zxfer_vm_report_guest_command_failure 'FreeBSD 15.1/arm64' 'shunit2 runner' 1 "$stdout_file" "$stderr_file"
+		zxfer_vm_report_guest_command_failure 'FreeBSD 15.2/arm64' 'shunit2 runner' 1 "$stdout_file" "$stderr_file"
 	}
 	zxfer_test_capture_subshell capture_case
 
@@ -796,7 +731,7 @@ EOF
 
 	capture_case() {
 		zxfer_vm_reset_state
-		zxfer_vm_report_guest_command_failure 'FreeBSD 15.1/arm64' 'shunit2 runner' 1 "$stdout_file" "$stderr_file"
+		zxfer_vm_report_guest_command_failure 'FreeBSD 15.2/arm64' 'shunit2 runner' 1 "$stdout_file" "$stderr_file"
 	}
 	zxfer_test_capture_subshell capture_case
 
@@ -851,20 +786,6 @@ test_vm_resolve_backend_uses_ci_managed_guest_override() {
 		"freebsd" "$ZXFER_VM_GUEST_FILTERS"
 }
 
-test_vm_backend_validation_rejects_multiple_ci_managed_guests() {
-	capture_case() {
-		zxfer_vm_reset_state
-		ZXFER_VM_BACKEND=ci-managed
-		ZXFER_VM_SELECTED_GUESTS='ubuntu freebsd'
-		zxfer_vm_backend_validate_selection
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertEquals "The ci-managed backend should reject multi-guest runs." 1 "$ZXFER_TEST_CAPTURE_STATUS"
-	assertContains "The ci-managed backend should explain why the selection is invalid." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "The ci-managed backend can only run one guest at a time"
-}
-
 test_vm_detect_host_platform_marks_wsl2() {
 	printf '%s\n' "6.6.87.2-microsoft-standard-WSL2" >"$TEST_TMPDIR/osrelease"
 
@@ -884,52 +805,19 @@ test_vm_detect_host_platform_marks_wsl2() {
 		"wsl2/amd64" "$ZXFER_TEST_CAPTURE_OUTPUT"
 }
 
-test_vm_checksum_parser_supports_bsd_format() {
-	checksum_file="$TEST_TMPDIR/freebsd.CHECKSUM.SHA256"
-	cat <<'EOF' >"$checksum_file"
-SHA256 (FreeBSD-15.1-RELEASE-amd64-BASIC-CLOUDINIT-zfs.qcow2.xz) = abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+test_vm_checksum_parser_supports_all_manifest_formats() {
+	l_expected_hash="abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	while IFS='|' read -r l_file l_line l_target l_reason; do
+		checksum_file="$TEST_TMPDIR/$l_file"
+		printf '%s\n' "$l_line" >"$checksum_file"
+		result=$(zxfer_vm_resolve_expected_checksum "$checksum_file" "$l_target")
+		assertEquals "$l_reason" "$l_expected_hash" "$result"
+	done <<EOF
+freebsd.CHECKSUM.SHA256|SHA256 (FreeBSD-15.2-RELEASE-amd64-BASIC-CLOUDINIT-zfs.qcow2.xz) = $l_expected_hash|FreeBSD-15.2-RELEASE-amd64-BASIC-CLOUDINIT-zfs.qcow2.xz|The checksum parser should support FreeBSD-style SHA256 manifests.
+ubuntu.SHA256SUMS|$l_expected_hash ubuntu-26.10-server-cloudimg-amd64.img|ubuntu-26.10-server-cloudimg-amd64.img|The checksum parser should support GNU-style checksum manifests.
+ubuntu-binary.SHA256SUMS|$l_expected_hash *ubuntu-26.10-server-cloudimg-arm64.img|ubuntu-26.10-server-cloudimg-arm64.img|The checksum parser should support GNU binary-mode checksum manifests.
+omnios.sha256|$l_expected_hash|omnios-r151060.cloud.qcow2|The checksum parser should support one-line sha256 files.
 EOF
-
-	result=$(zxfer_vm_resolve_expected_checksum "$checksum_file" "FreeBSD-15.1-RELEASE-amd64-BASIC-CLOUDINIT-zfs.qcow2.xz")
-
-	assertEquals "The checksum parser should support FreeBSD-style SHA256 manifests." \
-		"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" "$result"
-}
-
-test_vm_checksum_parser_supports_gnu_format() {
-	checksum_file="$TEST_TMPDIR/ubuntu.SHA256SUMS"
-	cat <<'EOF' >"$checksum_file"
-abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 ubuntu-26.04-server-cloudimg-amd64.img
-EOF
-
-	result=$(zxfer_vm_resolve_expected_checksum "$checksum_file" "ubuntu-26.04-server-cloudimg-amd64.img")
-
-	assertEquals "The checksum parser should support GNU-style checksum manifests." \
-		"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" "$result"
-}
-
-test_vm_checksum_parser_supports_gnu_binary_format() {
-	checksum_file="$TEST_TMPDIR/ubuntu-binary.SHA256SUMS"
-	cat <<'EOF' >"$checksum_file"
-abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 *ubuntu-26.04-server-cloudimg-arm64.img
-EOF
-
-	result=$(zxfer_vm_resolve_expected_checksum "$checksum_file" "ubuntu-26.04-server-cloudimg-arm64.img")
-
-	assertEquals "The checksum parser should support GNU binary-mode checksum manifests." \
-		"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" "$result"
-}
-
-test_vm_checksum_parser_supports_single_hash_files() {
-	checksum_file="$TEST_TMPDIR/omnios.sha256"
-	cat <<'EOF' >"$checksum_file"
-abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
-EOF
-
-	result=$(zxfer_vm_resolve_expected_checksum "$checksum_file" "omnios-r151058.cloud.qcow2")
-
-	assertEquals "The checksum parser should support one-line sha256 files." \
-		"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" "$result"
 }
 
 test_vm_qemu_guest_rejects_strict_isolation_without_acceleration() {
@@ -1153,58 +1041,25 @@ test_vm_render_guest_test_script_wraps_omnios_shunit2_with_bash_posix() {
 		"$script_body" "\"\$bash_bin\" ./tests/run_shunit_tests.sh --jobs 2"
 }
 
-test_vm_guest_prepare_script_skips_integration_packages_for_ubuntu_shunit2() {
+test_vm_guest_prepare_script_installs_expected_packages_per_guest_and_layer() {
 	zxfer_vm_load_guest ubuntu || return 1
-	script_body=$(zxfer_vm_guest_prepare_script qemu shunit2)
-
 	assertEquals "Ubuntu shunit2 guest preparation should stay minimal." \
-		":" "$script_body"
-}
+		":" "$(zxfer_vm_guest_prepare_script qemu shunit2)"
 
-test_vm_guest_prepare_script_installs_zfs_tools_for_ubuntu_perf() {
-	zxfer_vm_load_guest ubuntu || return 1
-	script_body=$(zxfer_vm_guest_prepare_script qemu perf)
-
-	assertContains "Ubuntu perf guest preparation should install OpenZFS tooling." \
-		"$script_body" "apt-get install -y csh zfsutils-linux parallel zstd"
-	assertContains "Ubuntu perf guest preparation should load the ZFS module before running sparse-pool fixtures." \
-		"$script_body" "modprobe zfs"
-}
-
-test_vm_guest_prepare_script_installs_zfs_tools_for_ubuntu_perf_compare() {
-	zxfer_vm_load_guest ubuntu || return 1
-	script_body=$(zxfer_vm_guest_prepare_script qemu perf-compare)
-
-	assertContains "Ubuntu perf-compare guest preparation should install OpenZFS tooling." \
-		"$script_body" "apt-get install -y csh zfsutils-linux parallel zstd"
-	assertContains "Ubuntu perf-compare guest preparation should load the ZFS module before running sparse-pool fixtures." \
-		"$script_body" "modprobe zfs"
-}
-
-test_vm_guest_prepare_script_installs_bash_and_git_for_freebsd_shunit2() {
-	zxfer_vm_load_guest freebsd || return 1
-	script_body=$(zxfer_vm_guest_prepare_script qemu shunit2)
-
-	assertContains "FreeBSD shunit2 guest preparation should install bash for coverage and Git for validation-runner fixtures." \
-		"$script_body" "pkg install -y bash git"
-}
-
-test_vm_guest_prepare_script_installs_perf_tools_for_freebsd_perf() {
-	zxfer_vm_load_guest freebsd || return 1
-	script_body=$(zxfer_vm_guest_prepare_script qemu perf)
-
-	assertContains "FreeBSD perf guest preparation should install parallel and zstd for perf fixtures." \
-		"$script_body" "pkg install -y parallel zstd"
-	assertContains "FreeBSD perf guest preparation should load the ZFS module when needed." \
-		"$script_body" "kldload zfs || true"
-}
-
-test_vm_guest_prepare_script_installs_bash_for_omnios_shunit2() {
-	zxfer_vm_load_guest omnios || return 1
-	script_body=$(zxfer_vm_guest_prepare_script qemu shunit2)
-
-	assertContains "OmniOS shunit2 guest preparation should install bash for the POSIX wrapper and Git for validation-runner fixtures." \
-		"$script_body" "pkg install bash git"
+	while IFS='|' read -r l_guest l_layer l_expected_one l_expected_two l_reason; do
+		zxfer_vm_load_guest "$l_guest" || return 1
+		script_body=$(zxfer_vm_guest_prepare_script qemu "$l_layer")
+		assertContains "$l_reason" "$script_body" "$l_expected_one"
+		if [ -n "$l_expected_two" ]; then
+			assertContains "$l_reason" "$script_body" "$l_expected_two"
+		fi
+	done <<'EOF'
+ubuntu|perf|apt-get install -y csh zfsutils-linux parallel zstd|modprobe zfs|Ubuntu perf guest preparation should install OpenZFS tooling and load the ZFS module.
+ubuntu|perf-compare|apt-get install -y csh zfsutils-linux parallel zstd|modprobe zfs|Ubuntu perf-compare guest preparation should install OpenZFS tooling and load the ZFS module.
+freebsd|shunit2|pkg install -y bash git||FreeBSD shunit2 guest preparation should install bash for coverage and Git for validation-runner fixtures.
+freebsd|perf|pkg install -y parallel zstd|kldload zfs || true|FreeBSD perf guest preparation should install parallel and zstd and load the ZFS module.
+omnios|shunit2|pkg install bash git||OmniOS shunit2 guest preparation should install bash for the POSIX wrapper and Git for validation-runner fixtures.
+EOF
 }
 
 test_vm_run_selected_guests_parallel_propagates_failures() {
@@ -1220,11 +1075,11 @@ test_vm_run_selected_guests_parallel_propagates_failures() {
 			mkdir -p "$l_artifact_dir"
 			case "$l_guest" in
 			ubuntu)
-				sleep 1
+				sleep 0.1 2>/dev/null || sleep 1
 				return 0
 				;;
 			freebsd)
-				sleep 1
+				sleep 0.1 2>/dev/null || sleep 1
 				return 3
 				;;
 			esac
@@ -1304,25 +1159,26 @@ test_vm_run_command_with_captured_output_streams_when_enabled() {
 		"$(cat "$stdout_capture")$(cat "$stderr_capture")" "stderr-file=stderr-line"
 }
 
-test_vm_main_does_not_fall_back_to_direct_host_harness_when_qemu_is_missing() {
-	FAKE_BIN_DIR="$TEST_TMPDIR/fake-bin"
-	mkdir -p "$FAKE_BIN_DIR"
-	cat <<'EOF' >"$FAKE_BIN_DIR/uname"
-#!/bin/sh
-case "$1" in
--s) printf '%s\n' "Linux" ;;
--m) printf '%s\n' "x86_64" ;;
-*) printf '%s\n' "Linux" ;;
+vm_test_write_fake_host_bins() {
+	l_fake_dir=$1
+	l_fake_os=$2
+	l_fake_arch=$3
+	mkdir -p "$l_fake_dir"
+	zxfer_test_write_script "$l_fake_dir/uname" <<EOF
+case "\$1" in
+-s) printf '%s\n' "$l_fake_os" ;;
+-m) printf '%s\n' "$l_fake_arch" ;;
+*) printf '%s\n' "$l_fake_os" ;;
 esac
 EOF
-	chmod +x "$FAKE_BIN_DIR/uname"
-	for cmd in curl python3 qemu-img ssh ssh-keygen ssh-keyscan tar; do
-		cat <<'EOF' >"$FAKE_BIN_DIR/$cmd"
-#!/bin/sh
-exit 0
-EOF
-		chmod +x "$FAKE_BIN_DIR/$cmd"
+	for l_fake_cmd in curl python3 qemu-img ssh ssh-keygen ssh-keyscan tar; do
+		zxfer_test_write_script "$l_fake_dir/$l_fake_cmd" 'exit 0'
 	done
+}
+
+test_vm_main_does_not_fall_back_to_direct_host_harness_when_qemu_is_missing() {
+	FAKE_BIN_DIR="$TEST_TMPDIR/fake-bin"
+	vm_test_write_fake_host_bins "$FAKE_BIN_DIR" Linux x86_64
 
 	capture_case() {
 		PATH="$FAKE_BIN_DIR:/usr/bin:/bin"
@@ -1341,23 +1197,7 @@ EOF
 
 test_vm_main_requires_qemu_system_aarch64_for_arm64_guests() {
 	FAKE_BIN_DIR="$TEST_TMPDIR/fake-bin-arm64"
-	mkdir -p "$FAKE_BIN_DIR"
-	cat <<'EOF' >"$FAKE_BIN_DIR/uname"
-#!/bin/sh
-case "$1" in
--s) printf '%s\n' "Darwin" ;;
--m) printf '%s\n' "arm64" ;;
-*) printf '%s\n' "Darwin" ;;
-esac
-EOF
-	chmod +x "$FAKE_BIN_DIR/uname"
-	for cmd in curl python3 qemu-img ssh ssh-keygen ssh-keyscan tar; do
-		cat <<'EOF' >"$FAKE_BIN_DIR/$cmd"
-#!/bin/sh
-exit 0
-EOF
-		chmod +x "$FAKE_BIN_DIR/$cmd"
-	done
+	vm_test_write_fake_host_bins "$FAKE_BIN_DIR" Darwin arm64
 
 	zxfer_test_capture_subshell env PATH="$FAKE_BIN_DIR:/usr/bin:/bin" "$VM_MATRIX_BIN" --profile smoke --backend qemu
 
@@ -1399,8 +1239,7 @@ test_vm_qemu_resize_overlay_if_needed_invokes_qemu_img_resize() {
 	fake_bin_dir="$TEST_TMPDIR/fake-bin-qemu-resize"
 	recorded_args="$TEST_TMPDIR/qemu-img-resize-args.txt"
 	mkdir -p "$fake_bin_dir"
-	cat <<EOF >"$fake_bin_dir/qemu-img"
-#!/bin/sh
+	zxfer_test_write_script "$fake_bin_dir/qemu-img" <<EOF
 printf 'argc=%s\n' "\$#" >"$recorded_args"
 while [ "\$#" -gt 0 ]; do
 	printf '<%s>\n' "\$1" >>"$recorded_args"
@@ -1408,12 +1247,11 @@ while [ "\$#" -gt 0 ]; do
 done
 exit 0
 EOF
-	chmod +x "$fake_bin_dir/qemu-img"
 
 	capture_case() {
 		zxfer_vm_reset_state
 		PATH="$fake_bin_dir:/usr/bin:/bin"
-		zxfer_vm_qemu_resize_overlay_if_needed 'Ubuntu 26.04/arm64' "$TEST_TMPDIR/overlay.qcow2" 16G
+		zxfer_vm_qemu_resize_overlay_if_needed 'Ubuntu 26.10/arm64' "$TEST_TMPDIR/overlay.qcow2" 16G
 	}
 	zxfer_test_capture_subshell capture_case
 
@@ -1433,17 +1271,14 @@ test_vm_qemu_resize_overlay_if_needed_skips_blank_size() {
 	fake_bin_dir="$TEST_TMPDIR/fake-bin-qemu-resize-skip"
 	recorded_args="$TEST_TMPDIR/qemu-img-resize-skip-args.txt"
 	mkdir -p "$fake_bin_dir"
-	cat <<EOF >"$fake_bin_dir/qemu-img"
-#!/bin/sh
-printf '%s\n' "unexpected qemu-img invocation" >"$recorded_args"
-exit 99
-EOF
-	chmod +x "$fake_bin_dir/qemu-img"
+	zxfer_test_write_script "$fake_bin_dir/qemu-img" \
+		"printf '%s\\n' 'unexpected qemu-img invocation' >\"$recorded_args\"" \
+		'exit 99'
 
 	capture_case() {
 		zxfer_vm_reset_state
 		PATH="$fake_bin_dir:/usr/bin:/bin"
-		zxfer_vm_qemu_resize_overlay_if_needed 'FreeBSD 15.1/arm64' "$TEST_TMPDIR/overlay.qcow2" ''
+		zxfer_vm_qemu_resize_overlay_if_needed 'FreeBSD 15.2/arm64' "$TEST_TMPDIR/overlay.qcow2" ''
 	}
 	zxfer_test_capture_subshell capture_case
 
@@ -1457,12 +1292,9 @@ test_vm_qemu_write_repo_archive_disables_macos_metadata_flags() {
 	fake_bin_dir="$TEST_TMPDIR/fake-bin-tar"
 	recorded_args="$TEST_TMPDIR/tar-args.txt"
 	mkdir -p "$fake_bin_dir"
-	cat <<EOF >"$fake_bin_dir/tar"
-#!/bin/sh
-printf '%s\n' "\$*" >"$recorded_args"
-exit 0
-EOF
-	chmod +x "$fake_bin_dir/tar"
+	zxfer_test_write_script "$fake_bin_dir/tar" \
+		"printf '%s\\n' \"\$*\" >\"$recorded_args\"" \
+		'exit 0'
 
 	capture_case() {
 		zxfer_vm_reset_state

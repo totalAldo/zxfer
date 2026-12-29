@@ -22,6 +22,7 @@ reset_validate_fixture_root() {
 	: >"$VALIDATION_LOG"
 	ln -s "$VALIDATE_BIN" "$FAKE_ROOT/tests/validate.sh"
 	ln -s "$ZXFER_ROOT/tests/helpers/test_catalog.sh" "$FAKE_ROOT/tests/helpers/test_catalog.sh"
+	ln -s "$ZXFER_ROOT/tests/helpers/runner_common.sh" "$FAKE_ROOT/tests/helpers/runner_common.sh"
 	ln -s "$ZXFER_ROOT/tests/validation_map.tsv" "$FAKE_ROOT/tests/validation_map.tsv"
 	ln -s "$ZXFER_ROOT/tests/validation_profiles.tsv" "$FAKE_ROOT/tests/validation_profiles.tsv"
 }
@@ -122,48 +123,6 @@ test_validate_quick_expands_the_contract_token_of_a_map_row() {
 shunit:--jobs 4 tests/test_contract_alpha.sh tests/test_run_argv_fuzz.sh" "$(cat "$VALIDATION_LOG")"
 }
 
-test_validate_quick_maps_every_fragment_to_the_entry_suite_that_sources_it() {
-	set --
-	fragment_owners=
-	expected_suites=
-	for l_fragment_path in "$ZXFER_ROOT"/tests/suites/*.sh; do
-		l_fragment=tests/suites/${l_fragment_path##*/}
-		# The file inventory and its ShellCheck annotation give us an
-		# expected owner independent of the catalog's source-line parser.
-		l_entry=$(cd "$ZXFER_ROOT" && grep -Flx "# shellcheck source=$l_fragment" tests/test_*.sh)
-		if [ ! -f "$ZXFER_ROOT/$l_entry" ]; then
-			fail "Expected one suite entry for $l_fragment, found [$l_entry]."
-			return 1
-		fi
-		if [ ! -f "$FAKE_ROOT/$l_entry" ]; then
-			ln -s "$ZXFER_ROOT/$l_entry" "$FAKE_ROOT/$l_entry"
-			expected_suites="$expected_suites${expected_suites:+ }$l_entry"
-		fi
-		set -- "$@" "$l_fragment"
-		fragment_owners="$fragment_owners$l_fragment $l_entry
-"
-	done
-	unmarked_path=tests/suites/zxfer_unmarked_example_tests.sh
-
-	output=$(
-		VALIDATION_LOG="$VALIDATION_LOG" \
-			"$FAKE_ROOT/tests/validate.sh" quick "$@" "$unmarked_path"
-	)
-
-	while read -r l_fragment l_entry; do
-		[ -n "$l_fragment" ] || continue
-		assertContains "$l_fragment should map to $l_entry." \
-			"$(validation_mapping_block "$output" "$l_fragment")" "fragment of: $l_entry"
-	done <<EOF
-$fragment_owners
-EOF
-	assertNotContains "A path that no entry suite sources should map through the validation map itself." \
-		"$(validation_mapping_block "$output" "$unmarked_path")" "fragment of:"
-	assertEquals "Fragments should deduplicate to the entry suites that source them." \
-		"lint:budget
-shunit:--jobs 4 $expected_suites" "$(cat "$VALIDATION_LOG")"
-}
-
 # Purpose: Print integration/NAME_tests.sh for each integration fragment, the
 # set tests/run_integration_zxfer.sh loads.
 # Usage: integration_fragment_paths
@@ -225,8 +184,8 @@ test_validate_quick_maps_shared_unit_helpers_to_representative_suites() {
 			"$FAKE_ROOT/tests/validate.sh" quick \
 			tests/helpers/lifecycle.sh \
 			tests/helpers/process_capture.sh \
-			tests/helpers/loader.sh \
-			tests/helpers/backup_fixtures.sh
+			tests/test_helper.sh \
+			tests/helpers/property_fixtures.sh
 	)
 
 	l_mapping_block=$(validation_mapping_block "$output" tests/helpers/lifecycle.sh)
@@ -243,21 +202,25 @@ test_validate_quick_maps_shared_unit_helpers_to_representative_suites() {
 	assertContains "Process-capture mappings should explain their supervision concern." \
 		"$l_mapping_block" "Shared process-capture changes"
 
-	l_mapping_block=$(validation_mapping_block "$output" tests/helpers/loader.sh)
-	assertContains "Loader helpers should select launcher and fragment-registration coverage." \
-		"$l_mapping_block" "tests/test_zxfer_launcher.sh,tests/test_zxfer_runtime.sh"
-	assertContains "Loader mappings should explain full module loading." \
-		"$l_mapping_block" "Shared loader changes"
-
-	l_mapping_block=$(validation_mapping_block "$output" tests/helpers/backup_fixtures.sh)
-	assertContains "Backup fixtures should select the stable backup-metadata suite." \
+	l_mapping_block=$(validation_mapping_block "$output" tests/test_helper.sh)
+	assertContains "The shared test helper should select launcher module-loading coverage." \
+		"$l_mapping_block" "tests/test_zxfer_launcher.sh"
+	assertContains "The shared test helper should select the backup-metadata suite." \
 		"$l_mapping_block" "tests/test_zxfer_backup_metadata.sh"
-	assertContains "Backup-fixture mappings should explain their stable parent." \
-		"$l_mapping_block" "Shared backup-fixture changes"
+	assertContains "The shared test-helper mapping should explain loading and composition." \
+		"$l_mapping_block" "The minimal shared unit helper"
+
+	l_mapping_block=$(validation_mapping_block "$output" tests/helpers/property_fixtures.sh)
+	assertContains "Property fixtures should select the property-state suite." \
+		"$l_mapping_block" "tests/test_zxfer_property_state.sh"
+	assertContains "Property fixtures should select the property-transfer suite." \
+		"$l_mapping_block" "tests/test_zxfer_property_transfer.sh"
+	assertContains "Property-fixture mappings should explain their owning suites." \
+		"$l_mapping_block" "The property fixture serves"
 
 	assertEquals "Shared helper mappings should deduplicate conservative representative suites." \
 		"lint:budget
-shunit:--jobs 4 tests/test_run_shunit_tests.sh tests/test_zxfer_launcher.sh tests/test_zxfer_runtime.sh tests/test_zxfer_backup_metadata.sh" \
+shunit:--jobs 4 tests/test_run_shunit_tests.sh tests/test_zxfer_launcher.sh tests/test_zxfer_backup_metadata.sh tests/test_zxfer_property_state.sh tests/test_zxfer_property_transfer.sh" \
 		"$(cat "$VALIDATION_LOG")"
 }
 
@@ -307,6 +270,17 @@ test_validate_uses_configurable_bounded_unit_concurrency() {
 shunit:--jobs 2 tests/test_run_coverage.sh" "$(cat "$VALIDATION_LOG")"
 }
 
+test_validate_full_forwards_explicit_unit_concurrency() {
+	VALIDATION_LOG="$VALIDATION_LOG" \
+		ZXFER_VALIDATE_JOBS=3 \
+		"$FAKE_ROOT/tests/validate.sh" full >/dev/null
+
+	assertEquals "Full validation should pass three workers to the unit runner and keep the coverage command unchanged." \
+		"lint:
+shunit:--jobs 3
+coverage:mode=bash-xtrace args=" "$(cat "$VALIDATION_LOG")"
+}
+
 test_validate_rejects_invalid_unit_concurrency_before_dispatch() {
 	capture_case() {
 		VALIDATION_LOG="$VALIDATION_LOG" \
@@ -346,8 +320,8 @@ vm:--profile local --guest freebsd" "$(cat "$VALIDATION_LOG")"
 
 test_validate_quick_without_paths_inspects_git_changes() {
 	mkdir -p "$FAKE_ROOT/src"
-	printf '%s\n' "baseline" >"$FAKE_ROOT/src/zxfer_cli.sh"
-	: >"$FAKE_ROOT/tests/test_zxfer_cli.sh"
+	printf '%s\n' "baseline" >"$FAKE_ROOT/src/zxfer_session.sh"
+	: >"$FAKE_ROOT/tests/test_zxfer_session.sh"
 	: >"$FAKE_ROOT/tests/test_zxfer_runtime.sh"
 	: >"$FAKE_ROOT/tests/test_contract_example.sh"
 	(
@@ -358,7 +332,7 @@ test_validate_quick_without_paths_inspects_git_changes() {
 		git add .
 		git commit -qm baseline
 	)
-	printf '%s\n' "changed" >>"$FAKE_ROOT/src/zxfer_cli.sh"
+	printf '%s\n' "changed" >>"$FAKE_ROOT/src/zxfer_session.sh"
 	printf '%s\n' "staged" >"$FAKE_ROOT/src/zxfer_runtime.sh"
 	(
 		cd "$FAKE_ROOT"
@@ -373,7 +347,7 @@ test_validate_quick_without_paths_inspects_git_changes() {
 
 	assertContains "Quick validation without paths should report Git as its staged/unstaged/untracked source." \
 		"$output" "staged, unstaged, and untracked Git paths"
-	assertContains "The changed CLI path should explain the public-interface reason for its mapping." \
+	assertContains "The changed session/CLI path should explain the public-interface reason for its mapping." \
 		"$output" "CLI parsing changes are public interfaces"
 	assertContains "Git-derived quick validation should include a staged path." \
 		"$output" "quick map: src/zxfer_runtime.sh"
@@ -381,7 +355,7 @@ test_validate_quick_without_paths_inspects_git_changes() {
 		"$output" "quick map: tests/test_untracked.sh"
 	assertEquals "Git-derived quick validation should deduplicate suites from unstaged, staged, and untracked paths." \
 		"lint:budget
-shunit:--jobs 4 tests/test_zxfer_cli.sh tests/test_contract_example.sh tests/test_zxfer_runtime.sh tests/test_untracked.sh" \
+shunit:--jobs 4 tests/test_zxfer_session.sh tests/test_contract_example.sh tests/test_zxfer_runtime.sh tests/test_untracked.sh" \
 		"$(cat "$VALIDATION_LOG")"
 }
 

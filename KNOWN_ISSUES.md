@@ -10,23 +10,72 @@ describe a concrete failure mode or exploit path.
 
 File references below use the current flat `src/` layout and the shared
 `src/zxfer_modules.sh` loader. The unit tests of `src/zxfer_NAME.sh` live in
-`tests/test_zxfer_NAME.sh` and the `tests/suites/zxfer_NAME_*_tests.sh`
-fragments it runs; black-box pins live in the `tests/test_contract_*.sh`
+`tests/test_zxfer_NAME.sh`; black-box pins live in the `tests/test_contract_*.sh`
 suites.
 
-Latest review: 2026-10-03, against source revision `78e6c83`. Existing entries
-were checked against the current implementations and focused offline tests;
-new helper reproductions used only temporary files and mocked operations.
-This review did not run live ZFS or a platform VM matrix.
+The 2026-12-28 review of `631d3f7` confirmed all nine entries open at the
+start of the review and added six more. The wrapper process listing and
+child-volume probe fixes leave 13 open issues (5 High, 2 Medium and 6 Low).
+Evidence comes from source, tests, documentation, Git
+history and offline helper checks with simulated commands. The full test
+suite, live replication and VM matrix were outside this review.
 
 ## Security, Correctness And Portability
 
+### High: `-N -d` can delete snapshots on descendants of the named dataset
+
+When a child has an extra destination snapshot, `zxfer_get_zfs_list` in
+`src/zxfer_snapshot_discovery.sh` limits the source transfer list to the
+named dataset but retains the child in the destination cleanup list.
+`zxfer_copy_filesystems` in `src/zxfer_replication.sh` adds that list to the
+queue under `-d`. Each child goes through `zxfer_process_source_dataset`,
+which can delete its extra snapshots, reconcile properties and send missing
+snapshots. A child that exists on the source can therefore lose destination
+snapshots even when the operator selected only its parent.
+
+With identical simulated discovery results, `-N` queued only the parent and
+`-N -d` scheduled deletion planning and property work for the child as well
+when `-P` was enabled. The `-n` preview skips discovery and cannot reveal this
+expansion. Omit `-d` when descendants must stay untouched.
+
+### High: seeding an existing dataset with no snapshots can overwrite its contents
+
+In `src/zxfer_replication.sh`, `zxfer_seed_destination_for_snapshot_transfer`
+adds `-F` to the first `zfs receive` when the mapped destination exists and
+has no snapshots, even if the operator omitted `-F`. The snapshot count
+says nothing about files already there. A successful full receive can
+discard those files.
+
+An offline check confirmed the implicit `-F` for an existing snapshotless
+target. For a missing target, zxfer omitted `-F`. For a target with snapshots
+but no common GUID, it refused the full receive. See
+`tests/test_contract_planning.sh`. Check how the source trailing slash
+affects the [destination mapping](README.md#check-the-destination-first).
+Use a new target or preserve its contents before starting. The `-n` preview
+does not inspect the target.
+
+### High: `-d` can destroy snapshots before an `-o` or `-e` usage error
+
+`zxfer_process_source_dataset` in `src/zxfer_replication.sh` calls
+`zxfer_inspect_delete_snap` before `zxfer_transfer_properties`. A syntactically
+valid `-o` can name a property missing from the source root. A valid `-e`
+file can lack a row for a selected child. By the time the property pass
+reports either error and exits 2, `-d` may already have destroyed that
+dataset's extra destination snapshots. The deletion is permanent.
+
+With a prepared deletion target and simulated ZFS commands, both cases
+issued `destroy` before the usage error. The missing-override test in
+`tests/test_contract_properties.sh` runs without `-d`. Before enabling
+deletion, verify the override names on the root and check that every
+dataset to restore has a matching metadata row. The `-n` preview skips
+both checks.
+
 ### High: a dataset recreated during a recursive property read can take forged property values
 
-With `-R` and `-P` or `-o`, each side's properties are read with two
-`zfs get -r` value views and then a name list (`src/zxfer_property_state.sh`,
-`zxfer_prefetch_recursive_normalized_properties` and
-`ZXFER_PROPERTY_NORMALIZE_AWK`). If a dataset in the tree is destroyed before
+With `-R` and `-P` or `-o`, `zxfer_prefetch_recursive_normalized_properties`
+uses `zxfer_capture_property_views` in `src/zxfer_property_state.sh` to read
+two `zfs get -r` value views and then a name list for each side.
+`ZXFER_PROPERTY_NORMALIZE_AWK` joins those views. If a dataset is destroyed before
 the value views and recreated (or renamed away and back) before the name list,
 the name list holds its properties while the views do not. The lines of the
 value printed just before it can then pass for its records, native ones
@@ -38,14 +87,14 @@ property the recreated dataset really has.
 The destroy and recreate does not have to be done by whoever wrote that value:
 a third party or a churn job can do it, while anyone allowed to set the user
 property (for example through `zfs allow userprop`) supplies the forged lines.
-With `-P` (which `-k` and `-m` also turn on), zxfer then applies any forged
+With live `-P` transfers (including `-k` and `-m`), zxfer applies any forged
 native property it does not treat as read-only to the destination copy of the
 recreated dataset, with zxfer's privileges. Examples are `sharenfs`, `setuid`,
 `exec`, `readonly`, `quota` and `canmount`, plus `mountpoint` under `-m`.
 Those privileges can exceed what the writer of the value may set on the
 source. With `-k` the forged values are also written to the backup metadata,
-and a later `-e` restore applies them again. Under `-o` without `-P`, `-k` or
-`-m`, zxfer takes only the dataset type, the volume size and the creation-time
+and a later `-e` restore can apply them again. With `-o` alone, zxfer takes
+only the dataset type, the volume size and the creation-time
 properties (`casesensitivity`, `normalization`, `utf8only`) from the source,
 so a forged value can change only how a missing destination dataset is
 created; on an existing destination, a forged creation-time value that differs
@@ -81,8 +130,8 @@ non-sticky group- or world-writable ancestor passes these checks, but another
 user can rename that directory entry and substitute a new path after
 validation, before `cat` opens the file.
 
-A controlled local helper reproduction replaced the checked directory at
-that boundary: the reader returned 0, and the format-v2 parser accepted the
+In the October review, a local helper reproduction replaced the checked
+directory at that boundary. The reader returned 0, and the parser accepted the
 substituted file with the expected roots and `readonly=on=local`. Thus `-e`
 or a chained backup restore can consume native-property metadata supplied
 by someone who cannot write the original 0700 directory or 0600 file. The
@@ -91,7 +140,7 @@ race was identified by inspection, not reproduced against an SSH host.
 
 `zxfer_validate_error_log_parent` and
 `zxfer_append_failure_report_to_log` (`src/zxfer_reporting.sh`) have the
-same ancestor gap. A second controlled reproduction redirected an append
+same ancestor gap. A second reproduction in that review redirected an append
 to a replacement path after validation, returning 0 and leaving the
 original log unchanged. This can bypass the log's owner, mode and symlink
 checks at the actual write.
@@ -146,101 +195,56 @@ provides it. Reading the name list, or the machine view, a second time costs
 one more `zfs get` per read but only narrows the window: a property created
 and removed again at the right moments still passes.
 
-### Low: report escaping passes C1 controls, and the `-U` warning prints values raw
+### Medium: interrupted `-k` publication can leave two versions of backup metadata
 
-`zxfer_escape_report_value` (`src/zxfer_reporting.sh`) escapes C0 control
-bytes and DEL, but its `LC_ALL=C` `awk` passes every byte from 0x80 up
-unchanged. A C1 control character, UTF-8 encoded (`C2 80` to `C2 9F`, such as
-`C2 9B`, the 8-bit CSI) or as a raw byte, therefore reaches structured failure
-reports, `ZXFER_ERROR_LOG` and the `-v`/`-V` property lines as is, and some
-terminals (xterm, for example) act on it. This predates the 2026.09.26
-verbose escaping. Separately, with `-U` and `-v`, the warning
-`Destination does not support property NAME=VALUE` (`ZXFER_PROPERTY_RULES_AWK`
-and `zxfer_plan_property_changes` in `src/zxfer_property_transfer.sh`) prints
-the decoded value raw, one warning line per line of the value, so a value can
-print C0 control bytes and forge output lines. User properties are never
-marked unsupported, so the permission to set user properties alone cannot
-reach that warning; it needs write access to a native property on the source,
-or a hostile `-O` host. A fix would escape the UTF-8 sequences `C2 80` to
-`C2 9F` in the report escaper, and keep the `-U` warning's value encoded in
-`awk` and print it through `zxfer_escape_report_value`.
+When the primary file and forwarded alias have distinct paths,
+`zxfer_build_backup_pair_write_cmd` in `src/zxfer_backup_metadata.sh` renames
+the primary first. A crash between renames leaves the new primary alongside
+an old or missing alias. An exact-pair `-e` restore can then see newer
+properties than a chained `-k` backup.
 
-### Low: `-U` checks only the types of the datasets this pass sends
+`tests/test_zxfer_backup_metadata.sh` covers rollback on detected failure,
+deferred signals and the single-path case. Those safeguards cannot roll
+back a crash between two renames. Before retrying, verify both files and
+keep any reported recovery copy private. See
+[Interrupted publication](docs/troubleshooting.md#interrupted-publication).
 
-`zxfer_calculate_unsupported_properties` in `src/zxfer_property_transfer.sh`
-reads the types of `g_recursive_source_list` (else the initial source): the
-datasets with snapshots to send. On a partial or no-op pass a volume child with
-nothing to send is never checked, so when no other volume is in that list, the
-property pass still sets a property the destination volume does not support
-(the canned-zfs harness shows `set dedup=on` on such a child); on real ZFS that
-set fails and the run stops.
+### Low: `-P` cannot set a user property whose name starts with `-`
 
-### Low: `-P` cannot set or inherit a user property whose name starts with `-`
+The inheritance case was fixed in `5bff5ada`. For a name such as `-x:y`,
+an offline argument check confirmed that `zxfer_execute_property_plan` in
+`src/zxfer_property_transfer.sh` uses `zfs inherit -- -x:y` and creates the
+property through `zfs create -o`. On an existing destination it still
+passes `-x:y=VALUE` as a bare `zfs set` operand. A host that parses this
+as an option stops the run with
+`Error when setting properties on destination filesystem.` Later datasets
+are left unreconciled.
 
-OpenZFS accepts user property names that start with `-` (for example `-x:y`;
-only a colon is required). zxfer reads such a name (a property read alone
-names it after `--`) and creates it through `zfs create -o`. However,
-`zxfer_apply_property_changes` in `src/zxfer_property_transfer.sh` passes it
-as a bare `zfs set` or `zfs inherit` operand (`-x:y=VALUE` or `-x:y`), which
-zfs parses as an option. A `-P` run
-that must change or inherit such a property on an existing destination
-therefore stops with
-`Error when setting properties on destination filesystem.` or
-`Error when inheriting properties on destination filesystem.` and zfs's exit
-status. That dataset's properties are not changed, and later datasets are not
-reconciled. This predates the name-list parser.
-
-`--` is not a safe blanket fix for `zfs set`: older `zfs set` builds, illumos
-included, reject any first argument that starts with `-`, `--` included.
-Current OpenZFS parses `zfs set` options with getopt, and without `--` the
-glibc getopt on Linux also takes a dash-named item later in the list as an
-option, so putting a plain assignment first does not help. `zfs inherit`
-parses its options with getopt everywhere, so `--` should work there, but that
-is unverified. A fix needs a per-host capability test or a documented refusal.
-`hostile_property_dash_name_test` stays off this path.
+Support for `--` with `zfs set` varies across hosts. A fix needs a per-host
+capability check or a documented refusal. The inheritance test in
+`tests/test_zxfer_property_transfer.sh` covers only the fixed operation.
 
 ### Low: wrapper spawn mode cannot safely stop reaped or reparented background work
 
-Without process-group isolation (no working `setsid` and no shell job control
-that isolates jobs started from a subshell; for example FreeBSD and illumos,
-Linux hosts whose `/bin/sh` is dash without `setsid`, and interactive macOS
-runs with a terminal), zxfer tracks background work by PID through
-`src/zxfer_cleanup_child_wrapper.sh`. FreeBSD sh and ksh93 isolate a job only
-when the root shell starts it, and zxfer cannot cheaply tell a subshell spawn
-apart, so without a `setsid` command FreeBSD and illumos use the wrapper for
-every spawn:
+When `zxfer_init_background_shell_spawn_mode` in `src/zxfer_exec.sh` cannot
+verify process-group isolation with `setsid` or shell job control, it uses
+`src/zxfer_cleanup_child_wrapper.sh`. The wrapper checks descendant start
+times and refreshes the process tree twice during teardown. A helper that
+forks and exits between observations can leave a child outside that tree.
 
-- `zxfer_abort_all_send_jobs` in `src/zxfer_send_receive.sh` sends no teardown
-  signal to a job that has written its status file, so an abort does not stop
-  a descendant that outlived the job shell. A job shell that died without
-  writing its status still gets a bare-PID TERM and a wrapper STOP/KILL; if the
-  shell already reaped it and the PID was reused in that window (milliseconds),
-  an unrelated process is signalled.
-- A failed source discovery producer in `src/zxfer_snapshot_discovery.sh` can
-  leave reparented pipeline stages (`zfs list`, `sort`, `tee`) running. zxfer
-  no longer signals them, because the reaped PID may be recycled; they may
-  outlive zxfer and write into the private temp root, which trap cleanup
-  removes without waiting for them.
+- In `src/zxfer_send_receive.sh`, `zxfer_signal_send_job` skips a wrapper
+  whose job already wrote its status file. Surviving descendants can
+  outlive the abort. Without a status file, teardown still addresses the
+  wrapper by PID. If the shell already reaped it and the PID was reused,
+  a signal can reach the new process.
+- In `src/zxfer_snapshot_discovery.sh`, `zxfer_kill_reaped_producer_group`
+  avoids signalling a reaped producer by PID. Without a group, reparented
+  pipeline stages can still be running when cleanup removes the run root.
 
-In process-group mode the group of a status-written job is still signalled;
-that reaches an unrelated group only if every member exited and a new group
-leader reused the PID. In both modes, the `kill -0` liveness check in
-`zxfer_wait_for_any_send_job` for a job with no status can be fooled by a
-recycled PID, so the wait keeps polling until the PID exits.
-
-### Low: an internal error in the startup capability probe can exit without a message
-
-Outside `-v`/`-V`, `zxfer_preload_remote_host_capabilities` in
-`src/zxfer_remote_hosts.sh` runs the `-O`/`-T` startup capability probe with
-stdout and stderr sent to `/dev/null`, so that an ordinary probe failure stays
-quiet until a later lookup reports it. If something inside the probe throws
-instead of returning, such as a failed scratch-file allocation, the run still
-stops with a non-zero status before any replication work, but its message is
-discarded, and under bash (macOS `/bin/sh`) so is the structured failure
-report. Rerun with `-v` to see the diagnostic. Found by review; it is the same
-pattern as the `-O -j` parallel lookup fixed on 2026-09-24. A helper
-reproduction injecting a throw with status 37 into the probe exits 37 with
-no output in quiet mode; `-v` prints the diagnostic.
+In group mode a job with a status file can still receive a group signal.
+In either mode, `zxfer_wait_for_any_send_job` refreshes the shell's job
+table but relies on `kill -0` for a job with no status. A reused PID can
+keep the wait polling until the unrelated process exits.
 
 ### Low: a FIFO raced into a missing failure-log path can block exit
 
@@ -267,80 +271,37 @@ each run's stderr report is unaffected. `SECURITY.md` already records this
 limitation. Serialize report publication when complete concurrent log
 records are required; `O_APPEND` alone does not guarantee that property.
 
-### Low: a failed `zfs send` is seen only through its receive
+### Low: a successful receive can mask a failed sender
 
-`zxfer_zfs_send_receive` in `src/zxfer_send_receive.sh` runs each transfer as
-one `zfs send | zfs receive` pipeline (with any ssh, compression and `-D`
-stages between them), and zxfer judges it by the pipeline's status, which is
-the receive's. A send that fails, locally or on the `-O` host, stops the run
-only because its receive then fails. Real `zfs receive` refuses an empty or
-truncated stream, so this does not fail open, and
-`tests/test_contract_failures.sh` fails every send of its scenarios against
-receives that refuse an empty stream as zfs does. The report does not say
-that the send failed, though. A pipeline run in the foreground (every
-transfer without `-j`, and the full send that seeds a new destination) ends
-with the generic `Error when executing command.` from
-`zxfer_execute_rendered_shell_command` in `src/zxfer_exec.sh`, with exit
-status 1, and only the report's `current_source` and `current_destination`
-fields name the dataset; a `-j` job reports
-`zfs send/receive job failed for [SNAPSHOT -> DEST] (PID N, exit S).` with
-the receive's status. The send's own stderr, printed before the report, is
-the only sign of which side failed. A fix would record the send side's
-status in the run root, as a `-j` job shell records the pipeline's, and name
-the failing side and the dataset in the message.
+`zxfer_zfs_send_receive` in `src/zxfer_send_receive.sh` checks the last
+stage of the transfer pipeline. It does not collect the sender's status
+independently. A sender or origin SSH command that fails after delivering
+the stream can go unreported if the receive succeeds.
 
-### Low: SJIS/Big5/GBK trail bytes can hide a backslash in report quoting
+In a foreground helper check, a simulated sender wrote its payload and
+exited 17. With a receiver returning 0, zxfer called the completion handler
+and returned 0. With a receiver returning 9, zxfer reported
+`Error when executing command.` and exited 1. The empty-stream cases in
+`tests/test_contract_failures.sh` exercise a receiver that rejects the
+stream. A `-j` job records the pipeline status too. Preserve the sender's
+stderr when diagnosing which stage failed.
 
-The failure-report and `-v` quoting fast path prints a printable token as-is
-when the shell sees no backslash or single quote in it. In a double-byte
-locale such as `ja_JP.SJIS` or `zh_TW.Big5`, a character whose trail byte is
-0x5C is one character to the shell, so that byte is printed raw instead of
-being doubled as the old `awk` path under `LC_ALL=C` did. No control byte or
-unbalanced quote gets through (fuzzed across bash, dash, ksh, and `/bin/sh`),
-so the risk is ambiguous log text, not terminal injection. See
-`zxfer_quote_token_for_report` in `src/zxfer_reporting.sh`.
+### Low: teardown can miss a live launcher when `ps -p` is unavailable
 
-### Low: a BusyBox userland is unvalidated
-
-BusyBox ash itself is supported, but a host whose whole userland is BusyBox
-(Alpine-like) is unvalidated: BusyBox `ps` rejects `-p`, which wrapper-mode
-teardown and the setsid launcher check in `zxfer_signal_background_shell`
-use. Those checks avoid direct signals to a PID whose identity cannot be
-verified, but do not guarantee teardown: wrapper cleanup can fail, and a
-live launcher that has not established its process group can remain
-unsignalled while `zxfer_signal_background_shell` returns 0. A safe helper
-reproduction with failed group signals, a live PID and a failing `ps`
-confirmed that result. This userland gap remains unvalidated on a real
-BusyBox-only host.
-
-### Low: under a UTF-8 locale, bash 3.2 and ksh93 digit checks accept some non-ASCII characters
-
-bash 3.2, which is `/bin/sh` on macOS, matches a bracket range in a `case`
-pattern by the locale's collation order, and so does ksh93u+ on macOS
-(illumos `/bin/sh` is ksh93; not checked there). zxfer does not set
-`LC_ALL` or `LC_COLLATE` for its own shell, so under a UTF-8 locale such as
-`en_US.UTF-8`, `[0-9]` also matches characters that collate between `0` and
-`9`, such as U+2185. `zxfer_is_uint` in `src/zxfer_quoting.sh`, which
-rejects `*[!0-9]*`, then accepts a value made of them, and so do the other
-range patterns in `src`, such as the `ls -ldin` field checks in
-`src/zxfer_path_security.sh`. The only operator input among them is `-j`
-and `-g`. `-j` with such a value passes CLI validation; every numeric test
-on it then fails with a shell error (`integer expression expected` under
-bash), which zxfer reads as false, and the run goes on as if the value were
-above 1 with no job limit: it needs `parallel` (GNU parallel accepts the
-value), and every ready send/receive job starts at once (a destination still
-waits for its parent's receive). `-g` with such a value also passes; `awk`
-reads it as 0, so a `-d` run that plans a delete stops with the
-grandfather-protection error.
-No byte but an ASCII digit matches, so no shell metacharacter gets through,
-and the other checks see values that zxfer, a local tool or the remote
-capability probe produces. dash, bash 5 and zsh compare code points and are
-not affected. A fix lists the characters in every such pattern
-(`[!0123456789]`), as the test tooling now does, with a test that runs under
-`LC_ALL=en_US.UTF-8`.
+The BusyBox ash CI lane in `.github/workflows/tests.yml` uses Ubuntu
+utilities. On a host whose `ps` lacks `-p`, the wrapper cannot recheck
+descendant start times. In group mode, `zxfer_signal_background_shell` in
+`src/zxfer_exec.sh` uses `ps -p` to verify a launcher before `setsid` has
+established its group. With simulated group lookups failing, a live PID
+and `ps` unavailable, the helper returned 0 without signalling the
+launcher. This case remains unverified on a BusyBox-only host.
 
 ## Architectural Remediation Themes
 
+- Use the same eligible datasets for cleanup, property probes and transfer.
+  Enforce `-N` scope before adding cleanup work, and verify required `-o`
+  names and `-e` rows before the first deletion. This prevents child work
+  outside the requested scope, gaps in `-U` and late usage errors after `-d`.
 - Bind property values to their dataset/property identities in one structured
   capture where supported, and reject ambiguous records before publishing a
   fallback capture. Both property-read races above arise from joining name
@@ -352,3 +313,37 @@ not affected. A fix lists the characters in every such pattern
   assumption that a trusted immediate parent cannot be replaced through a
   higher component. Exclusive log creation additionally needs to reject
   non-regular entries without first opening a potentially blocking FIFO.
+- Treat an unavailable or failed process listing as an incomplete teardown.
+  Both the wrapper and the launcher check need a verified process identity
+  before signalling and a way to report work they could not account for.
+
+## Resolved Since 2026-10-03
+
+`zxfer_calculate_unsupported_properties` now checks the named `-N` source
+and any additional datasets queued for property changes by `-d`.
+In `tests/test_contract_properties.sh`, a snapshotless child volume whose
+destination rejects `dedup` no longer receives that assignment under
+`-N -d -P -U`. The separate High issue about `-N -d` selecting descendants
+remains open.
+
+After the December review, `zxfer_cleanup_child_wrapper_list_descendants`
+was fixed to discard partial `ps` output when both probes fail. With
+`lstart` unavailable and `stime` printing just the wrapper before exiting
+23, the helper now returns 23 and cleanup reports failure. The separate
+limit on tracking reparented work remains open.
+
+Six issues from the October inventory were resolved before this review.
+
+- `e4515a1` moved large property lists out of the planner's environment.
+  `zxfer_stage_property_inputs` stages the values in a private file.
+- `356d0c0` fixed report quoting when a backslash is the trailing byte of
+  a multibyte character.
+- `356d0c0` restricted `-j` and `-g` numeric checks to ASCII digits.
+- `5bff5ada` escaped C1 control characters in reports and `-U` warnings.
+- `5bff5ada` extended recursive `-U` checks to dataset types with no pending
+  sends and to additional `-R -d` cleanup targets.
+- `5bff5ada` preserved fatal diagnostics during quiet remote capability
+  checks.
+
+One further fix was partial. `5bff5ada` corrected inheritance of dash-leading
+properties. Setting them on existing datasets remains open.

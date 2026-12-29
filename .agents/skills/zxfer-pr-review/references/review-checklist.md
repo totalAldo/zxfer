@@ -1,27 +1,41 @@
-# zxfer Review Checklist
+# zxfer review checklist
 
-Use this checklist as a focused review aid. Do not force every item into the final response; report only actionable findings.
+Use the sections touched by the diff. Report only material findings.
 
-## Safety and Data Integrity
+## Replication and recovery
 
-- Check snapshot selection, ordering, rollback, deletion, and retention behavior for unintended data loss.
-- Confirm uncertain ZFS state fails closed and routes operator-facing errors through reporting helpers.
-- Verify integration harness changes stay file-backed and do not introduce host device, raw disk, or host import/export paths.
+- Compare dataset selection, snapshot identity and order through discovery,
+  preflight, send, receive, rollback and verification. Check what invalidates
+  a cached decision across datasets, concurrent jobs and later passes.
+- With `-d -g`, advance a mock clock across the age boundary or replace a
+  snapshot under the same name. Inspect the last decision before destroy.
+- Fail a required probe before migration. Inspect the service, mount and
+  snapshot logs even when the exit status is correct. Check recovery after
+  a later failure.
+- For a recursive recheck, count source rows read per affected dataset as
+  the tree grows. Keep row counts, helper counts and elapsed time distinct.
 
-## Security and Trust Boundaries
+## Trust boundaries and portability
 
-- Check remote command construction for preserved argument boundaries and wrapper host specs such as `user@host pfexec`.
-- Verify helper lookup preserves `ZXFER_SECURE_PATH` and `ZXFER_SECURE_PATH_APPEND` locally and over `-O` / `-T`.
-- Look for new `eval`, unquoted expansions, secret persistence, unsafe temp files, or telemetry/network endpoints.
+- Check each occurrence of repeated host flags, literal argv, wrappers such
+  as `user@host pfexec`, `ZXFER_SECURE_PATH` and `ZXFER_SECURE_PATH_APPEND`
+  locally and over `-O` and `-T`. Inspect changed `eval` sites, secret handling,
+  temporary files, publication and cleanup.
+- Check POSIX shell behavior and platform-specific flags. Try a mock helper
+  that emits plausible partial output and exits nonzero. Trace the original
+  status, process identity checks, fallback and structured report.
+- Keep integration file-backed and confined to the approved disposable
+  guest profiles in `AGENTS.md`. Check for accidental host-device access,
+  new endpoints or privilege requirements.
 
-## Portability and Public Interfaces
+## Tests and interfaces
 
-- Check for POSIX `/bin/sh` compliance and gated platform-specific flags or output parsing.
-- Treat flags, env vars, exit codes, stdout/stderr formats, structured failure reports, docs, examples, and man pages as public interfaces.
-- Confirm platform differences are documented explicitly when FreeBSD, Linux/OpenZFS, illumos/Solaris, or macOS behavior diverges.
-
-## Tests and Documentation
-
-- Require focused shunit2 coverage for changed helpers, and a `tests/test_contract_*.sh` case for operator-visible behavior; `tests/test_contract_failures.sh` must stay green when call order or error handling changes.
-- Require the lint stack, and a look at the report-only coverage output, when shell logic or coverage tooling changes.
-- Require docs, examples, man pages, packaging, workflow, or diagram updates when behavior, commands, defaults, or release expectations move.
+- Check flags, defaults, environment, help, stdout, stderr, reports and exit
+  codes against the relevant manual, examples, packaging and workflows.
+- Require focused shunit2 coverage for changed helpers and launcher contracts
+  for operator-facing behavior. Check `tests/test_contract_failures.sh` for
+  command-order or failure changes, plus the relevant lint and coverage
+  results. Coverage is report-only.
+- When tests move or runners change, trace registration through completion
+  and reporting. Check that a lost worker, missing result or failed status
+  write cannot be counted as success or leave the runner waiting forever.

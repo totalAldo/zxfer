@@ -161,61 +161,60 @@ user:k,zz:tail" "$result"
 p/b	type=filesystem=-" "$result"
 }
 
-test_property_read_workspace_is_private_reused_and_forgotten_on_reset() {
-	l_workspace_created_before=$g_zxfer_profile_runtime_artifact_files_created
+test_property_read_files_are_private_reused_and_forgotten_on_reset() {
+	l_read_created_before=$g_zxfer_profile_runtime_artifact_files_created
 	zxfer_prepare_property_read_files
 	assertEquals "Property read allocation succeeds." 0 "$?"
-	l_read_workspace=$g_zxfer_property_read_workspace
-	assertEquals "The stem and four named siblings use five file allocations." \
-		5 "$((g_zxfer_profile_runtime_artifact_files_created - l_workspace_created_before))"
-	case $l_read_workspace in
-	"$g_zxfer_run_tmp_root"/property-read.*) ;;
-	*) fail "Property scratch must belong to the private run root." ;;
-	esac
-	for l_read_artifact in "$l_read_workspace" "$l_read_workspace.machine" \
-		"$l_read_workspace.human" "$l_read_workspace.error" "$l_read_workspace.wanted"; do
+	l_read_skeleton=$g_zxfer_property_read_skeleton_file
+	l_read_machine=$g_zxfer_property_read_machine_file
+	l_read_human=$g_zxfer_property_read_human_file
+	l_read_error=$g_zxfer_property_read_error_file
+	l_read_wanted=$g_zxfer_property_read_wanted_file
+	assertEquals "The five read files use five file allocations." \
+		5 "$((g_zxfer_profile_runtime_artifact_files_created - l_read_created_before))"
+	for l_read_artifact in "$l_read_skeleton" "$l_read_machine" \
+		"$l_read_human" "$l_read_error" "$l_read_wanted"; do
+		case $l_read_artifact in
+		"$g_zxfer_run_tmp_root"/property-read-*) ;;
+		*) fail "Property scratch must belong to the private run root: $l_read_artifact" ;;
+		esac
 		assertEquals "Each property capture file is 0600." 600 "$(zxfer_get_path_mode_octal "$l_read_artifact")"
 		printf capture >"$l_read_artifact"
 	done
 	l_read_row_dir=$g_zxfer_property_row_dir
 	zxfer_prepare_property_read_files
-	assertEquals "Repeated reads reuse the workspace." "$l_read_workspace" "$g_zxfer_property_read_workspace"
+	assertEquals "Repeated reads reuse all five files." \
+		"$l_read_skeleton|$l_read_machine|$l_read_human|$l_read_error|$l_read_wanted" \
+		"$g_zxfer_property_read_skeleton_file|$g_zxfer_property_read_machine_file|$g_zxfer_property_read_human_file|$g_zxfer_property_read_error_file|$g_zxfer_property_read_wanted_file"
 	assertEquals "Repeated reads reuse the row directory." "$l_read_row_dir" "$g_zxfer_property_row_dir"
 	assertEquals "Reuse allocates no files." \
-		5 "$((g_zxfer_profile_runtime_artifact_files_created - l_workspace_created_before))"
-	assertEquals "Preparing scratch does not overwrite a previous capture." capture "$(cat "$l_read_workspace.machine")"
-	zxfer_reset_property_read_state
-	assertEquals "Reset forgets the workspace." "" "$g_zxfer_property_read_workspace"
+		5 "$((g_zxfer_profile_runtime_artifact_files_created - l_read_created_before))"
+	assertEquals "Preparing scratch does not overwrite a previous capture." capture "$(cat "$l_read_machine")"
+	zxfer_reset_property_session_state
+	assertEquals "Reset forgets all five read files." "||||" \
+		"$g_zxfer_property_read_skeleton_file|$g_zxfer_property_read_machine_file|$g_zxfer_property_read_human_file|$g_zxfer_property_read_error_file|$g_zxfer_property_read_wanted_file"
 	assertEquals "Reset forgets the row directory." "" "$g_zxfer_property_row_dir"
-	assertTrue "The run-root owner retains cleanup responsibility." "[ -f '$l_read_workspace.machine' ]"
+	assertTrue "The run-root owner retains cleanup responsibility." "[ -f '$l_read_machine' ]"
 	zxfer_prepare_property_read_files
-	assertNotEquals "A new session view cannot reuse inherited scratch." "$l_read_workspace" "$g_zxfer_property_read_workspace"
+	assertNotEquals "A new session view cannot reuse inherited scratch." "$l_read_machine" "$g_zxfer_property_read_machine_file"
 }
 
-test_property_read_workspace_failure_preserves_status_and_publishes_nothing() {
-	l_property_workspace_calls=0
-	# shellcheck disable=SC2120 # Called indirectly by the workspace allocator.
-	zxfer_get_temp_file() {
-		l_property_workspace_calls=$((l_property_workspace_calls + 1))
-		[ "$l_property_workspace_calls" -ne 3 ] || return 73
-		zxfer_create_runtime_artifact_file "$@"
+test_property_read_files_failure_preserves_status_and_publishes_nothing() {
+	l_property_read_calls=0
+	zxfer_ensure_runtime_artifact_file() {
+		l_property_read_calls=$((l_property_read_calls + 1))
+		[ "$l_property_read_calls" -ne 3 ] || return 73
+		zxfer_create_runtime_artifact_file "$2"
 	}
-	l_property_workspace_status=0
-	zxfer_prepare_property_read_files || l_property_workspace_status=$?
-	l_property_workspace_result=$g_zxfer_property_read_workspace
-	l_property_workspace_rows=$g_zxfer_property_row_dir
-	l_property_workspace_paths=$g_zxfer_temp_file_group_result
-	l_property_workspace_leaked=0
-	for l_property_workspace_path in "$g_zxfer_run_tmp_root"/property-read.*; do
-		[ ! -e "$l_property_workspace_path" ] || l_property_workspace_leaked=$((l_property_workspace_leaked + 1))
-	done
-	unset -f zxfer_get_temp_file
+	l_property_read_status=0
+	zxfer_prepare_property_read_files || l_property_read_status=$?
+	l_property_read_published="$g_zxfer_property_read_skeleton_file$g_zxfer_property_read_machine_file$g_zxfer_property_read_human_file$g_zxfer_property_read_error_file$g_zxfer_property_read_wanted_file"
+	l_property_read_rows=$g_zxfer_property_row_dir
+	unset -f zxfer_ensure_runtime_artifact_file
 	zxfer_source_modules_for_tests "$ZXFER_ROOT"
-	assertEquals "The allocator status is preserved." 73 "$l_property_workspace_status"
-	assertEquals "No incomplete read workspace is published." "" "$l_property_workspace_result"
-	assertEquals "Row allocation cannot follow a workspace failure." "" "$l_property_workspace_rows"
-	assertEquals "The workspace publishes no partial path list." "" "$l_property_workspace_paths"
-	assertEquals "Partial captures are released." 0 "$l_property_workspace_leaked"
+	assertEquals "The allocator status is preserved." 73 "$l_property_read_status"
+	assertEquals "No incomplete read file handles are published." "" "$l_property_read_published"
+	assertEquals "Row allocation cannot follow a read-file failure." "" "$l_property_read_rows"
 }
 
 test_encode_property_value_matches_the_awk_encoder_and_round_trips() {
@@ -252,23 +251,20 @@ test_split_property_record_cuts_the_value_at_the_last_tab() {
 	assertEquals "inherited from tank" "$g_zxfer_property_record_source"
 }
 
-test_decode_property_value_undoes_each_code_in_awk_order_without_awk() {
+test_decode_property_value_undoes_each_code_without_awk() {
 	zxfer_decode_property_value "x%2Cy%3Dz%3B%25%09t%0Dr%0Al"
 	assertEquals "$(printf 'x,y=z;%%\tt\rr\nl')" "$g_zxfer_decoded_property_value"
 	zxfer_decode_property_value "%250A%2%2C%%3D"
 	assertEquals "%25 decodes last, so an encoded percent never forms a new code." \
 		"%0A%2,%=" "$g_zxfer_decoded_property_value"
-	l_awk_decoder="$ZXFER_PROPERTY_AWK_LIB"'
-BEGIN { printf "%s", decode_value(ENVIRON["ZXFER_TEST_VALUE"]) }'
-	for l_value in "" "plain" "%" "%%0A" "%0%0A" "%2%2C" "%3%3B" "%252C%2C" \
-		"a%0D%0Ab" "%250D%0D" "%3D%3D=%3d" "tail%"; do
-		l_awk_value=$(
-			ZXFER_TEST_VALUE=$l_value "${g_cmd_awk:-awk}" "$l_awk_decoder"
-			printf x
-		)
-		zxfer_decode_property_value "$l_value"
-		assertEquals "decode of [$l_value] matches awk" "${l_awk_value%x}" "$g_zxfer_decoded_property_value"
-	done
+	zxfer_decode_property_value "%252C%2C"
+	assertEquals "%2C," "$g_zxfer_decoded_property_value"
+	zxfer_decode_property_value "%3D%3D=%3d"
+	assertEquals "===%3d" "$g_zxfer_decoded_property_value"
+	zxfer_decode_property_value "tail%"
+	assertEquals "tail%" "$g_zxfer_decoded_property_value"
+	zxfer_decode_property_value ""
+	assertEquals "" "$g_zxfer_decoded_property_value"
 	(
 		g_cmd_awk="$TEST_TMPDIR/missing-awk"
 		zxfer_decode_property_value "$(printf 'a\001-o\001b%%2C')"
@@ -276,11 +272,6 @@ BEGIN { printf "%s", decode_value(ENVIRON["ZXFER_TEST_VALUE"]) }'
 	) >"$TEST_TMPDIR/decode_plain.out"
 	assertEquals "Control bytes pass through, and no awk runs." \
 		"$(printf 'a\001-o\001b,')" "$(cat "$TEST_TMPDIR/decode_plain.out")"
-}
-
-test_decode_serialized_property_list_for_display_decodes_values() {
-	zxfer_decode_serialized_property_list_for_display "user:note=a%2Cb%3Dc=local,,quota=1G"
-	assertEquals "user:note=a,b=c=local,quota=1G" "$g_zxfer_property_display_list_result"
 }
 
 test_property_list_value_returns_the_first_exact_match() {
@@ -424,16 +415,17 @@ test_invalidate_destination_property_mutation_cache_drops_what_a_change_may_have
 		zxfer_property_test_table_add destination "backup/dst" "compression=gzip=local"
 		zxfer_property_table_find_dataset destination backup/dst
 		printf 'after=%s\n' "$g_zxfer_property_row_payload_result"
-		# A strip that cannot run empties the table.
+		zxfer_property_test_table_add destination "backup/other" "compression=off=local"
+		# Subtree invalidation runs in-shell without needing awk.
 		zxfer_invalidate_destination_property_mutation_cache "backup/dst" 2>/dev/null
-		printf 'failed strip=<%s>\n' "${g_zxfer_destination_property_table:-}"
+		printf 'in-shell strip=<%s>\n' "$(zxfer_property_test_table_dump destination)"
 	) >"$TEST_TMPDIR/tombstone.out" 2>&1
 	assertEquals "backup/dst/child	-
 backup/dst	-
 backup/dst/child	compression=lz4=inherited
 backup/dst	compression=lz4=local
 after=compression=gzip=local
-failed strip=<>" "$(cat "$TEST_TMPDIR/tombstone.out")"
+in-shell strip=<backup/other	compression=off=local>" "$(cat "$TEST_TMPDIR/tombstone.out")"
 
 	zxfer_property_test_table_add source "tank/src" "compression=lz4=local"
 	g_zxfer_destination_property_tree_prefetch_state=1
@@ -443,6 +435,24 @@ failed strip=<>" "$(cat "$TEST_TMPDIR/tombstone.out")"
 		"zxfer_property_table_find_dataset source tank/src"
 	assertEquals "A destination-wide reset re-arms the destination prefetch." \
 		0 "$g_zxfer_destination_property_tree_prefetch_state"
+
+	# Both destination and iteration resets must invalidate batch property plans
+	# so post-seed reconcile and repeated -Y passes never reuse stale plans.
+	g_zxfer_property_batch_plan_state=1
+	g_zxfer_property_batch_plan_index="1:p1:p2${ZXFER_TAB}tank/src"
+	g_zxfer_property_batch_plan_context="ctx"
+	zxfer_reset_destination_property_iteration_cache
+	assertEquals "Destination cache reset clears batch plan state while keeping source warm." \
+		"0||" "$g_zxfer_property_batch_plan_state|$g_zxfer_property_batch_plan_index|$g_zxfer_property_batch_plan_context"
+	assertTrue "Source rows stay warm across destination cache reset." \
+		"zxfer_property_table_find_dataset source tank/src"
+
+	g_zxfer_property_batch_plan_state=1
+	g_zxfer_property_batch_plan_index="1:p1:p2${ZXFER_TAB}tank/src"
+	g_zxfer_property_batch_plan_context="ctx"
+	zxfer_reset_property_iteration_caches
+	assertEquals "Iteration cache reset clears batch plan state." \
+		"0||" "$g_zxfer_property_batch_plan_state|$g_zxfer_property_batch_plan_index|$g_zxfer_property_batch_plan_context"
 }
 
 ################################################################################
@@ -885,6 +895,45 @@ test_prefetch_recursive_normalized_properties_prepends_fresh_rows_ahead_of_live_
 # REQUIRED-PROPERTY BACKFILL
 ################################################################################
 
+test_backfill_required_properties_uses_batch_fast_path_and_falls_back_on_batch_error() {
+	ROLE_LOG="$TEST_TMPDIR/backfill_batch_ok.log"
+	: >"$ROLE_LOG"
+	(
+		g_zxfer_profile_required_property_backfill_gets=0
+		zxfer_run_zfs_cmd_for_role() {
+			printf '%s\n' "$*" >>"$ROLE_LOG"
+			printf 'casesensitivity\tsensitive\t-\nutf8only\toff\t-\n'
+		}
+		zxfer_backfill_required_properties "tank/src" "compression=lz4=local" "casesensitivity,utf8only" source
+		printf 'status=%s gets=%s result=%s\n' "$?" "$g_zxfer_profile_required_property_backfill_gets" \
+			"$g_zxfer_required_properties_result"
+	) >"$TEST_TMPDIR/backfill_batch_ok.out"
+	assertEquals "Batch fast path resolves all missing properties in one call." \
+		"status=0 gets=1 result=compression=lz4=local,casesensitivity=sensitive=-,utf8only=off=-" \
+		"$(cat "$TEST_TMPDIR/backfill_batch_ok.out")"
+	assertEquals "source get -Hpo property,value,source casesensitivity,utf8only tank/src" "$(cat "$ROLE_LOG")"
+
+	ROLE_LOG="$TEST_TMPDIR/backfill_batch_fail.log"
+	: >"$ROLE_LOG"
+	(
+		g_zxfer_profile_required_property_backfill_gets=0
+		zxfer_run_zfs_cmd_for_role() {
+			printf '%s\n' "$*" >>"$ROLE_LOG"
+			case "$*" in
+			*" casesensitivity,utf8only tank/src") return 1 ;;
+			*" casesensitivity tank/src") printf 'casesensitivity\tsensitive\t-\n' ;;
+			*" utf8only tank/src") printf 'utf8only\toff\t-\n' ;;
+			esac
+		}
+		zxfer_backfill_required_properties "tank/src" "compression=lz4=local" "casesensitivity,utf8only" source
+		printf 'status=%s gets=%s result=%s\n' "$?" "$g_zxfer_profile_required_property_backfill_gets" \
+			"$g_zxfer_required_properties_result"
+	) >"$TEST_TMPDIR/backfill_batch_fail.out"
+	assertEquals "Batch error leaves result intact and falls back to individual probes." \
+		"status=0 gets=3 result=compression=lz4=local,casesensitivity=sensitive=-,utf8only=off=-" \
+		"$(cat "$TEST_TMPDIR/backfill_batch_fail.out")"
+}
+
 test_backfill_required_properties_probes_each_property_when_the_batch_is_not_one_line_per_name() {
 	for l_batch in 'casesensitivity\tsensitive\t-\n' \
 		'casesensitivity\tsensitive\t-\nutf8only\toff\t-\nextra\tline\t-\n' \
@@ -979,6 +1028,121 @@ test_property_state_helpers_preserve_caller_ifs_and_globbing() {
 	assertEquals "compression=lz4=local,casesensitivity=sensitive=-" "$g_zxfer_required_properties_result"
 	assertEquals "after_globbing=disabled" "$l_globbing"
 	assertEquals "," "$l_ifs_after"
+}
+
+test_property_reads_isolate_very_verbose_remote_command_traces_from_captured_stderr() {
+	l_fake_ssh="$TEST_TMPDIR/fake_ssh_prop_state_v"
+	cat >"$l_fake_ssh" <<'EOF'
+#!/bin/sh
+for l_arg in "$@"; do
+	l_cmd=$l_arg
+done
+case $l_cmd in
+*"'get' '-Hpo' 'property,value,source' 'all' 'tank/src'"* | *"'get' '-Ho' 'property,value,source' 'all' 'tank/src'"*)
+	printf 'compression\tlz4\tlocal\n'
+	;;
+*"'get' '-Ho' 'property' 'all' 'tank/src'"*)
+	printf 'compression\n'
+	;;
+*"'get' '-Hpo' 'property,value,source' 'all' 'tank/missing'"*)
+	printf "cannot open 'tank/missing': dataset does not exist\n" >&2
+	exit 1
+	;;
+*"'get' '-Hpo' 'property,value,source' '--' 'user:note' 'backup/dst'"*)
+	printf 'user:note\tok\tlocal\n'
+	;;
+*"'get' '-Hpo' 'property,value,source' '--' 'user:note' 'backup/missing'"*)
+	printf "cannot open 'backup/missing': dataset does not exist\n" >&2
+	exit 2
+	;;
+*)
+	printf 'unexpected remote cmd: %s\n' "$l_cmd" >&2
+	exit 9
+	;;
+esac
+EOF
+	chmod 755 "$l_fake_ssh"
+
+	(
+		g_cmd_ssh=$l_fake_ssh
+		g_cmd_zfs=/sbin/zfs
+		g_origin_cmd_zfs=/sbin/zfs
+		g_target_cmd_zfs=/sbin/zfs
+		g_option_O_origin_host="origin.example"
+		g_option_T_target_host="target.example"
+		g_option_V_very_verbose=1
+		g_option_v_verbose=1
+
+		zxfer_read_live_dataset_properties "tank/src" source
+		l_live_ok_status=$?
+		l_live_ok_err_nonempty=0
+		[ ! -s "$g_zxfer_property_read_error_file" ] || l_live_ok_err_nonempty=1
+		printf 'live_ok=%s err_nonempty=%s props=%s\n' \
+			"$l_live_ok_status" "$l_live_ok_err_nonempty" "$g_zxfer_normalized_dataset_properties"
+
+		l_live_fail_status=0
+		zxfer_read_live_dataset_properties "tank/missing" source || l_live_fail_status=$?
+		printf 'live_fail=%s err=<%s>\n' "$l_live_fail_status" "$g_zxfer_property_error_result"
+
+		zxfer_read_one_property destination "backup/dst" "user:note" -Hpo
+		l_one_ok_status=$?
+		l_one_ok_err_nonempty=0
+		[ ! -s "$g_zxfer_property_read_error_file" ] || l_one_ok_err_nonempty=1
+		printf 'one_ok=%s err_nonempty=%s val=%s src=%s\n' \
+			"$l_one_ok_status" "$l_one_ok_err_nonempty" \
+			"$g_zxfer_property_record_value" "$g_zxfer_property_record_source"
+
+		l_one_fail_status=0
+		zxfer_read_one_property destination "backup/missing" "user:note" -Hpo || l_one_fail_status=$?
+		printf 'one_fail=%s err=<%s>\n' "$l_one_fail_status" "$g_zxfer_property_error_result"
+	) >"$TEST_TMPDIR/prop_state_v_remote.stdout" 2>"$TEST_TMPDIR/prop_state_v_remote.stderr"
+	l_run_status=$?
+	assertEquals "Property read -V isolation subshell must succeed." 0 "$l_run_status"
+	assertEquals "Captured .error files stay clean on success and hold only zfs stderr on failure." \
+		"live_ok=0 err_nonempty=0 props=compression=lz4=local
+live_fail=1 err=<cannot open 'tank/missing': dataset does not exist>
+one_ok=0 err_nonempty=0 val=ok src=local
+one_fail=2 err=<cannot open 'backup/missing': dataset does not exist>" \
+		"$(cat "$TEST_TMPDIR/prop_state_v_remote.stdout")"
+	assertContains "Origin -V remote command trace must remain on stderr." \
+		"$(cat "$TEST_TMPDIR/prop_state_v_remote.stderr")" "Running remote command [origin: origin.example]:"
+	assertContains "Target -V remote command trace must remain on stderr." \
+		"$(cat "$TEST_TMPDIR/prop_state_v_remote.stderr")" "Running remote command [target: target.example]:"
+}
+
+test_property_reads_overwrite_reused_workspace_under_noclobber() {
+	ROLE_LOG="$TEST_TMPDIR/prop_noclobber.log"
+	: >"$ROLE_LOG"
+	(
+		set -C
+		ZXFER_TEST_PROPERTY_ROWS=$(printf '%s\t%s\t%s\t%s\n' \
+			tank/src compression lz4 local \
+			tank/src/child compression gzip local)
+		g_zxfer_source_property_tree_prefetch_root="tank/src"
+		g_recursive_source_dataset_list="tank/src
+tank/src/child"
+		zxfer_run_zfs_cmd_for_role() { zxfer_property_test_model_zfs "$@"; }
+
+		zxfer_prefetch_recursive_normalized_properties source
+		prefetch_status=$?
+		ZXFER_TEST_PROPERTY_ROWS=$(printf '%s\t%s\t%s\t%s\n' \
+			tank/src compression zstd local)
+		zxfer_read_live_dataset_properties "tank/src" source
+		live1_status=$?
+		live1=$g_zxfer_normalized_dataset_properties
+		ZXFER_TEST_PROPERTY_ROWS=$(printf '%s\t%s\t%s\t%s\n' \
+			tank/src/child compression off local)
+		zxfer_read_live_dataset_properties "tank/src/child" source
+		live2_status=$?
+		live2=$g_zxfer_normalized_dataset_properties
+		printf 'prefetch=%s live1=%s:%s live2=%s:%s\n' \
+			"$prefetch_status" "$live1_status" "$live1" "$live2_status" "$live2"
+	) >"$TEST_TMPDIR/prop_noclobber.out" 2>"$TEST_TMPDIR/prop_noclobber.err"
+	assertEquals "Property reads must overwrite workspace files cleanly under set -C." 0 "$?"
+	assertEquals "No noclobber errors on stderr." "" "$(cat "$TEST_TMPDIR/prop_noclobber.err")"
+	assertEquals "Prefetch and consecutive live reads publish updated property payloads." \
+		"prefetch=0 live1=0:compression=zstd=local live2=0:compression=off=local" \
+		"$(cat "$TEST_TMPDIR/prop_noclobber.out")"
 }
 
 # shellcheck source=tests/shunit2/shunit2

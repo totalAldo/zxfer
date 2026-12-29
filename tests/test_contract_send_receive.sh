@@ -37,40 +37,14 @@ TESTS_DIR=$(dirname "$0")
 # shellcheck source=tests/helpers/blackbox.sh
 . "$TESTS_DIR/helpers/blackbox.sh"
 
-# Purpose: Put a strict receive in front of the canned zfs: each receive
-# appends "DATASET BYTES" to $CASE_DIR/receive.bytes and fails on 0 bytes.
-# Usage: sendrecv_write_strict_receive_zfs
-sendrecv_write_strict_receive_zfs() {
-	mv "$MOCKBIN_DIR/zfs" "$MOCKBIN_DIR/zfs.canned" ||
-		fail "Unable to stage the canned zfs behind the strict receive."
-	cat >"$MOCKBIN_DIR/zfs" <<EOF
-#!/bin/sh
-case "\${1:-}" in
-receive | recv)
-	for strict_arg in "\$@"; do
-		strict_dataset=\$strict_arg
-	done
-	strict_bytes=\$(wc -c | tr -d ' ')
-	printf '%s %s\n' "\$strict_dataset" "\$strict_bytes" >>"$CASE_DIR/receive.bytes"
-	if [ "\$strict_bytes" -eq 0 ]; then
-		echo "cannot receive: failed to read from stream" >&2
-		exit 1
-	fi
-	exec "$MOCKBIN_DIR/zfs.canned" "\$@" </dev/null
-	;;
-esac
-exec "$MOCKBIN_DIR/zfs.canned" "\$@"
-EOF
-	chmod +x "$MOCKBIN_DIR/zfs"
-}
-
-# Purpose: Build the -j incremental environment with the strict receive, both
-# %%size%% probes answering 4096, and a dialog that keeps one stream copy per
-# run in $CASE_DIR/dialog.<pid>.stream.
+# Purpose: Build the -j incremental environment with strict receive byte
+# counting, both %%size%% probes answering 4096, and a dialog that keeps one
+# stream copy per run in $CASE_DIR/dialog.<pid>.stream.
 # Usage: sendrecv_setup_progress_env <state-name>
 sendrecv_setup_progress_env() {
 	planning_setup_parallel_jobs_env "$1"
-	sendrecv_write_strict_receive_zfs
+	MOCK_ZFS_RECEIVE_BYTES_LOG="$CASE_DIR/receive.bytes"
+	export MOCK_ZFS_RECEIVE_BYTES_LOG
 	printf '4096\n' >"$STATE_DIR/written.value"
 	printf 'size\t4096\n' >"$STATE_DIR/send_estimate.list"
 	printf 'get -Hpo value written@* *\twritten.value\t0\nsend -nPv *\tsend_estimate.list\t0\n' \
@@ -88,7 +62,7 @@ EOF
 # receive and its dialog exactly once.
 # Usage: sendrecv_assert_every_stream_delivered <status> <label>
 sendrecv_assert_every_stream_delivered() {
-	assertEquals "$2 should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$1"
+	blackbox_assert_status "$2 should exit 0" 0 "$1"
 	planning_assert_no_mutations
 	for l_sendrecv_suffix in "" /child1 /child2; do
 		l_sendrecv_source="$ZXFER_MOCKBIN_SOURCE_ROOT$l_sendrecv_suffix"
@@ -139,10 +113,8 @@ test_dry_run_with_parallel_jobs_and_progress_never_sends() {
 	TMPDIR="$JOB_TMP_DIR" planning_run_recursive "$STATE_DIR" -n -j 3 \
 		-D "$MOCKBIN_DIR/progress_dialog %%title%% %%size%%"
 	dry_run_status=$?
-	assertEquals "-n -j 3 -D should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$dry_run_status"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	blackbox_assert_status "-n -j 3 -D should exit 0" 0 "$dry_run_status"
+	planning_assert_no_changes
 	assertFalse "a dry run must not start the progress dialog" \
 		"[ -e '$CASE_DIR/dialog.argv' ]"
 	assertFalse "a dry run must not probe a size" \
@@ -194,32 +166,6 @@ sendrecv_run_zxfer() {
 	)
 }
 
-# Purpose: Leave destination child N in STATE_DIR without snapshots: no
-# recursive or depth-1 snapshot rows, while the dataset itself stays listed.
-# Usage: sendrecv_make_destination_child_empty N
-sendrecv_make_destination_child_empty() {
-	grep -v "^$D/child$1@" "$STATE_DIR/dst_snapshots.list" \
-		>"$STATE_DIR/dst_snapshots.list.new" || :
-	mv "$STATE_DIR/dst_snapshots.list.new" "$STATE_DIR/dst_snapshots.list" ||
-		fail "Unable to empty destination child$1."
-	: >"$STATE_DIR/dst_d1_$1.list"
-}
-
-# Purpose: Remove destination child N from STATE_DIR: no snapshots, not in
-# the dataset inventory, and `zfs list -H` answers that it does not exist.
-# Usage: sendrecv_make_destination_child_missing N
-sendrecv_make_destination_child_missing() {
-	sendrecv_make_destination_child_empty "$1"
-	grep -vx "$D/child$1" "$STATE_DIR/dst_datasets.list" \
-		>"$STATE_DIR/dst_datasets.list.new" || :
-	mv "$STATE_DIR/dst_datasets.list.new" "$STATE_DIR/dst_datasets.list" ||
-		fail "Unable to drop child$1 from the destination inventory."
-	printf "cannot open '%s': dataset does not exist\n" "$D/child$1" \
-		>"$STATE_DIR/missing_child$1.list"
-	printf 'list -H %s\tmissing_child%s.list\t1\n' "$D/child$1" "$1" \
-		>>"$STATE_DIR/manifest" || fail "Unable to append the missing-child rule."
-}
-
 # Purpose: Keep only @snap1 of source child N in STATE_DIR's listings.
 # Usage: sendrecv_keep_only_first_source_snapshot N
 sendrecv_keep_only_first_source_snapshot() {
@@ -236,12 +182,7 @@ sendrecv_keep_only_first_source_snapshot() {
 # Usage: sendrecv_fail_destination_child_probe N (after the missing rule)
 sendrecv_fail_destination_child_probe() {
 	printf "cannot open '%s': I/O error\n" "$D/child$1" >"$STATE_DIR/probe_error.list"
-	{
-		printf 'list -H %s\tprobe_error.list\t1\n' "$D/child$1"
-		cat "$STATE_DIR/manifest"
-	} >"$STATE_DIR/manifest.new" || fail "Unable to prepend the probe failure."
-	mv "$STATE_DIR/manifest.new" "$STATE_DIR/manifest" ||
-		fail "Unable to install the probe failure."
+	blackbox_prepend_manifest_rule "list -H $D/child$1	probe_error.list	1"
 }
 
 # Invariant: a destination child is seeded with its oldest pending snapshot
@@ -257,15 +198,14 @@ test_missing_and_empty_destination_children_are_seeded_before_incrementals() {
 		: >"$ZFS_LOG"
 		planning_clone_state "$FIXTURE_DIR/noop" "seeds$l_seed_verbose"
 		sendrecv_keep_only_first_source_snapshot 1
-		sendrecv_make_destination_child_missing 1
-		sendrecv_make_destination_child_empty 2
+		blackbox_drop_destination_child 1
+		blackbox_empty_destination_child 2
 
 		set -- -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 		[ -z "$l_seed_verbose" ] || set -- "$l_seed_verbose" "$@"
 		planning_run_zxfer "$STATE_DIR" "$@"
 		l_run_status=$?
-		assertEquals "the seeding run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-			0 "$l_run_status"
+		blackbox_assert_status "the seeding run should exit 0" 0 "$l_run_status"
 		assertEquals "each child is seeded with its oldest snapshot, and only child2 then gets an incremental" \
 			"send $S/child1@snap1
 send $S/child2@snap1
@@ -308,7 +248,7 @@ test_failed_existence_probe_of_a_child_to_seed_stops_before_its_receive() {
 	for l_probe_fixture in noop incremental; do
 		: >"$ZFS_LOG"
 		planning_clone_state "$FIXTURE_DIR/$l_probe_fixture" "probe_$l_probe_fixture"
-		sendrecv_make_destination_child_missing 2
+		blackbox_drop_destination_child 2
 		sendrecv_fail_destination_child_probe 2
 
 		planning_run_zxfer "$STATE_DIR" -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
@@ -327,7 +267,7 @@ test_failed_existence_probe_of_a_child_to_seed_stops_before_its_receive() {
 test_child_with_only_unrelated_snapshots_is_never_fully_received() {
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/incremental" unrelated
-	sendrecv_make_destination_child_empty 2
+	blackbox_empty_destination_child 2
 	printf '%s/child2@foreign\t9999900200000000007\n' "$D" |
 		tee -a "$STATE_DIR/dst_snapshots.list" >>"$STATE_DIR/dst_d1_2.list" ||
 		fail "Unable to add the unrelated snapshot."
@@ -339,21 +279,6 @@ test_child_with_only_unrelated_snapshots_is_never_fully_received() {
 	assertEquals "nothing may be sent to or received into child2" \
 		"" "$(sendrecv_transfer_lines | grep 'child2' || :)"
 	planning_assert_no_mutations
-}
-
-# Purpose: Give the destination root in STATE_DIR a destination-only
-# snapshot for -d to destroy, with the creation times of it and the anchor.
-# Usage: sendrecv_add_destination_only_root_snapshot NAME CREATED ANCHOR
-# ANCHOR_CREATED
-sendrecv_add_destination_only_root_snapshot() {
-	for l_extra_list in dst_snapshots.list dst_d1_0.list; do
-		printf '%s@%s\t9999900009000000007\n' "$D" "$1" >>"$STATE_DIR/$l_extra_list" ||
-			fail "Unable to add the destination-only snapshot to $l_extra_list."
-	done
-	printf '%s@%s\t%s\n%s@%s\t%s\n' "$D" "$3" "$4" "$D" "$1" "$2" \
-		>"$STATE_DIR/dst_creation.list" || fail "Unable to write the creation times."
-	printf 'get -H -o name,value -p creation %s@*\tdst_creation.list\t0\n' "$D" \
-		>>"$STATE_DIR/manifest" || fail "Unable to append the creation-time rule."
 }
 
 # Purpose: Answer the root's first depth-1 listing, the re-plan after its
@@ -379,7 +304,7 @@ sendrecv_answer_replan_listing() {
 test_replan_after_a_destroy_refuses_when_the_anchor_is_gone() {
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/noop" anchor_gone
-	sendrecv_add_destination_only_root_snapshot snap9 1700000009 snap3 1700000003
+	planning_add_extra_destination_snapshot "" snap9 1700000009 snap3 1700000003
 	sendrecv_answer_replan_listing "$(printf '%s@snap1\t1000000001000000007\n%s@snap2\t1000000002000000007' "$D" "$D")"
 
 	planning_run_zxfer "$STATE_DIR" -d -F -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
@@ -396,13 +321,12 @@ test_replan_after_a_destroy_refuses_when_the_anchor_is_gone() {
 test_replan_after_a_destroy_reseeds_an_emptied_destination_from_its_anchor() {
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/noop" emptied_in_sync
-	sendrecv_add_destination_only_root_snapshot snap9 1700000009 snap3 1700000003
+	planning_add_extra_destination_snapshot "" snap9 1700000009 snap3 1700000003
 	sendrecv_answer_replan_listing ""
 
 	planning_run_zxfer "$STATE_DIR" -d -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "the in-sync re-seed should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "the in-sync re-seed should exit 0" 0 "$l_run_status"
 	assertEquals "the destroy is the only change" "MUTATE destroy $D@snap9" "$(sendrecv_log_lines MUTATE)"
 	assertEquals "an emptied in-sync destination gets its anchor back and nothing else" \
 		"send $S@snap3" "$(sendrecv_log_lines send)"
@@ -410,13 +334,12 @@ test_replan_after_a_destroy_reseeds_an_emptied_destination_from_its_anchor() {
 
 	: >"$ZFS_LOG"
 	planning_clone_state "$FIXTURE_DIR/incremental" emptied_behind
-	sendrecv_add_destination_only_root_snapshot snap9 1700000009 snap2 1700000002
+	planning_add_extra_destination_snapshot "" snap9 1700000009 snap2 1700000002
 	sendrecv_answer_replan_listing ""
 
 	planning_run_zxfer "$STATE_DIR" -d -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "the re-seed with a pending snapshot should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "the re-seed with a pending snapshot should exit 0" 0 "$l_run_status"
 	assertEquals "the destroy is the only change" "MUTATE destroy $D@snap9" "$(sendrecv_log_lines MUTATE)"
 	assertEquals "the root is re-seeded from its anchor, then sent incrementally; the children as usual" \
 		"send $S@snap2
@@ -438,24 +361,22 @@ receive $D/child2" "$(sendrecv_log_lines receive)"
 test_destroy_rolls_back_only_for_a_newer_snapshot_with_a_send_pending() {
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/incremental" older_destroyed
-	sendrecv_add_destination_only_root_snapshot snap0 1700000001 snap2 1700000002
+	planning_add_extra_destination_snapshot "" snap0 1700000001 snap2 1700000002
 
 	planning_run_zxfer "$STATE_DIR" -d -F -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "the older-destroy run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "the older-destroy run should exit 0" 0 "$l_run_status"
 	assertEquals "an older destroyed snapshot needs no rollback" \
 		"MUTATE destroy $D@snap0" "$(grep '^MUTATE ' "$ZFS_LOG")"
 	assertEquals "every dataset is still sent" 3 "$(grep -c '^send -I ' "$ZFS_LOG")"
 
 	: >"$ZFS_LOG"
 	planning_clone_state "$FIXTURE_DIR/noop" newer_nothing_pending
-	sendrecv_add_destination_only_root_snapshot snap9 1700000009 snap3 1700000003
+	planning_add_extra_destination_snapshot "" snap9 1700000009 snap3 1700000003
 
 	planning_run_zxfer "$STATE_DIR" -d -F -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "the nothing-pending run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "the nothing-pending run should exit 0" 0 "$l_run_status"
 	assertEquals "with nothing to send the destroy is the only change" \
 		"MUTATE destroy $D@snap9" "$(sendrecv_transfer_lines)"
 }
@@ -490,7 +411,7 @@ test_dry_run_previews_snapshots_and_unmounts_and_names_every_skipped_step() {
 
 	planning_run_zxfer "$FIXTURE_DIR/incremental" -n -v -s -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "-n -s should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-n -s should exit 0" 0 "$l_run_status"
 	assertFalse "-n -s must not invoke zfs" "[ -s '$ZFS_LOG' ]"
 	sendrecv_assert_one_snapshot_line "$CASE_DIR/zxfer.stdout" \
 		"Dry run: '$MOCKBIN_DIR/zfs' 'snapshot' '-r' '$S@" "'"
@@ -498,7 +419,7 @@ test_dry_run_previews_snapshots_and_unmounts_and_names_every_skipped_step() {
 	planning_run_zxfer "$FIXTURE_DIR/incremental" -n -V -m -e -U \
 		-D "$MOCKBIN_DIR/progress_dialog %%size%%" -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "-n -m should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-n -m should exit 0" 0 "$l_run_status"
 	assertFalse "-n -m must not invoke zfs" "[ -s '$ZFS_LOG' ]"
 	assertEquals "-n -m previews the unmount of the requested dataset only" \
 		"Dry run: '$MOCKBIN_DIR/zfs' 'unmount' '$S'" \
@@ -538,7 +459,7 @@ test_snapshot_option_without_recursion_sends_from_the_rediscovery() {
 
 	planning_run_zxfer "$STATE_DIR" -s -N "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "-s -N should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-s -N should exit 0" 0 "$l_run_status"
 	grep '^MUTATE ' "$ZFS_LOG" >"$CASE_DIR/mutations"
 	sendrecv_assert_one_snapshot_line "$CASE_DIR/mutations" "MUTATE snapshot $S@" ""
 	assertEquals "the snapshot is the only change" 1 "$(wc -l <"$CASE_DIR/mutations" | tr -d ' ')"
@@ -562,7 +483,7 @@ test_migrate_takes_one_snapshot_after_every_unmount_and_replicates_every_dataset
 
 	planning_run_zxfer "$STATE_DIR" -m -s -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "-m -s should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-m -s should exit 0" 0 "$l_run_status"
 	grep '^MUTATE ' "$ZFS_LOG" >"$CASE_DIR/mutations"
 	sendrecv_assert_one_snapshot_line "$CASE_DIR/mutations" "MUTATE snapshot -r $S@" ""
 	assertEquals "the -m snapshot is the only change" 1 "$(wc -l <"$CASE_DIR/mutations" | tr -d ' ')"
@@ -599,7 +520,7 @@ test_yield_passes_take_the_snapshot_option_once_per_run() {
 		planning_run_zxfer "$FIXTURE_DIR/incremental" -Y -s -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	)
 	l_run_status=$?
-	assertEquals "-Y -s should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-Y -s should exit 0" 0 "$l_run_status"
 	grep '^MUTATE ' "$ZFS_LOG" >"$CASE_DIR/mutations"
 	sendrecv_assert_one_snapshot_line "$CASE_DIR/mutations" "MUTATE snapshot -r $S@" ""
 	assertEquals "the snapshot is the only change" 1 "$(wc -l <"$CASE_DIR/mutations" | tr -d ' ')"
@@ -640,7 +561,7 @@ test_yield_passes_reread_properties_and_keep_the_newest_backup_rows() {
 
 	planning_run_backup_zxfer -Y -V -k -P
 	l_run_status=$?
-	assertEquals "-Y -k -P should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-Y -k -P should exit 0" 0 "$l_run_status"
 	assertEquals "all 8 passes send the root, with -v under -V" \
 		8 "$(grep -cFx "send -v -I $S@snap2 $S@snap3" "$ZFS_LOG")"
 	assertEquals "every pass reads the source properties afresh" \
@@ -659,21 +580,6 @@ test_yield_passes_reread_properties_and_keep_the_newest_backup_rows() {
 
 # ---------------------------------------------------------------------------
 # Remote transport details that change what a run replicates.
-
-# Purpose: Write the socket-aware mock ssh of tests/helpers/blackbox.sh with
-# OpenSSH's stdin handling: the remote command reads the local stdin, so a
-# caller that lets ssh inherit a list it is still reading loses the rest.
-# Usage: sendrecv_write_stdin_reading_ssh PATH
-sendrecv_write_stdin_reading_ssh() {
-	planning_write_socket_mock_ssh "$1" || fail "Unable to write the mock ssh."
-	sed 's/^exec sh -c "\$\*"$/cat | sh -c "$*"/' "$1" >"$1.new" ||
-		fail "Unable to make the mock ssh read stdin."
-	if ! mv "$1.new" "$1" || ! chmod +x "$1"; then
-		fail "Unable to install the mock ssh."
-	fi
-	grep -q '^cat | sh -c ' "$1" ||
-		fail "The mock ssh no longer ends with the command it runs."
-}
 
 # Purpose: Build the post-seed environment on a noop STATE_DIR: property
 # fixtures, both destination children missing (the -P pass creates them
@@ -700,8 +606,8 @@ sendrecv_setup_post_seed_env() {
 		mv "$STATE_DIR/$l_post_seed_list.new" "$STATE_DIR/$l_post_seed_list" ||
 			fail "Unable to drop the children from $l_post_seed_list."
 	done
-	sendrecv_make_destination_child_missing 1
-	sendrecv_make_destination_child_missing 2
+	blackbox_drop_destination_child 1
+	blackbox_drop_destination_child 2
 	# One rule per recursive view: "VIEW|SUFFIX" of the tree fixtures.
 	for l_post_seed_rule in "-Hpo name,property,value,source|list" \
 		"-Ho name,property,value,source|list" "-Ho name,property|names"; do
@@ -752,7 +658,7 @@ test_post_seed_property_pass_reconciles_every_seeded_dataset_after_the_receives(
 	sendrecv_setup_post_seed_env post_seed
 	planning_run_zxfer "$STATE_DIR" -v -P -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "-P over missing children should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-P over missing children should exit 0" 0 "$l_run_status"
 	sendrecv_assert_post_seed_reconcile "-j 1"
 	assertTrue "-v output of the property pass stays on stdout" \
 		"grep -Fq 'Creating destination filesystem \"$D/child2\" with specified properties.' '$CASE_DIR/zxfer.stdout'"
@@ -761,17 +667,19 @@ test_post_seed_property_pass_reconciles_every_seeded_dataset_after_the_receives(
 	planning_add_parallel_source_discovery_fixtures
 	planning_write_mock_parallel "$MOCKBIN_DIR/parallel" ||
 		fail "Unable to write the mock parallel helper."
-	planning_delay_canned_zfs_receive "$D/child2" 1
+	planning_delay_canned_zfs_receive "$D/child2" 0.4
 	planning_run_zxfer "$STATE_DIR" -j 2 -P -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "-j 2 -P over missing children should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-j 2 -P over missing children should exit 0" 0 "$l_run_status"
 	sendrecv_assert_post_seed_reconcile "-j 2"
 
 	sendrecv_setup_post_seed_env post_seed_target
-	sendrecv_write_stdin_reading_ssh "$MOCKBIN_DIR/ssh"
+	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" || fail "Unable to write the mock ssh."
+	MOCK_SSH_READ_STDIN=1
+	export MOCK_SSH_READ_STDIN
 	sendrecv_run_zxfer "" "$STATE_DIR" -T localhost -P -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "-T -P over missing children should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-T -P over missing children should exit 0" 0 "$l_run_status"
 	sendrecv_assert_post_seed_reconcile "-T"
 }
 
@@ -780,11 +688,13 @@ test_post_seed_property_pass_reconciles_every_seeded_dataset_after_the_receives(
 # instead of losing the rest of its queue to the first one.
 test_remote_pull_over_an_ssh_that_reads_stdin_replicates_every_dataset() {
 	planning_setup_env
-	sendrecv_write_stdin_reading_ssh "$MOCKBIN_DIR/ssh"
+	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" || fail "Unable to write the mock ssh."
+	MOCK_SSH_READ_STDIN=1
+	export MOCK_SSH_READ_STDIN
 	sendrecv_run_zxfer "" "$FIXTURE_DIR/incremental" -O localhost -R "$S" \
 		"$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "the -O pull should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "the -O pull should exit 0" 0 "$l_run_status"
 	assertEquals "every dataset is received once" \
 		"receive $D
 receive $D/child1
@@ -846,11 +756,12 @@ sendrecv_setup_nested_jobs_env() {
 # to its receive's END line). Every dataset sends its own increment once.
 test_parallel_jobs_start_a_descendant_as_soon_as_its_own_ancestor_is_done() {
 	sendrecv_setup_nested_jobs_env nested_jobs
-	planning_delay_canned_zfs_receive "$D/child1" 4
+	planning_delay_canned_zfs_receive "$D/child1" 4 \
+		"send -I $S/child2/sub@snap2 $S/child2/sub@snap3"
 
 	sendrecv_run_zxfer "$JOB_TMP_DIR" "$STATE_DIR" -j 2 -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "the nested -j 2 run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "the nested -j 2 run should exit 0" 0 "$l_run_status"
 	for l_nested_suffix in /child1 /child2 /child1/sub /child2/sub; do
 		assertEquals "[$l_nested_suffix] sends its own increment once" 1 \
 			"$(grep -cFx "send -I $S$l_nested_suffix@snap2 $S$l_nested_suffix@snap3" "$ZFS_LOG")"
@@ -879,15 +790,14 @@ test_parallel_job_failure_over_the_target_keeps_its_status_and_stops_the_sibling
 	printf 'receive %s/child1\t-\t3\n' "$D" >>"$STATE_DIR/manifest" ||
 		fail "Unable to append the failing receive rule."
 	planning_delay_canned_zfs_receive "$D/child2" 30
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" || fail "Unable to write the mock ssh."
+	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" || fail "Unable to write the mock ssh."
 
 	l_failure_started=$(date '+%s')
 	sendrecv_run_zxfer "$JOB_TMP_DIR" "$STATE_DIR" -j 2 -T localhost -R "$S" \
 		"$ZXFER_MOCKBIN_DEST_ROOT"
 	l_failure_status=$?
 	l_failure_elapsed=$(($(date '+%s') - l_failure_started))
-	assertEquals "the run ends with the failed job's status; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		3 "$l_failure_status"
+	blackbox_assert_status "the run ends with the failed job's status" 3 "$l_failure_status"
 	planning_assert_failure_report send/receive \
 		"message: zfs send/receive job failed for [$S/child1@snap3 -> $D/child1] on target [localhost] (PID "
 	assertTrue "the report carries the job's exit status" \
@@ -914,12 +824,12 @@ test_parallel_jobs_check_a_converged_destination_only_after_its_receive() {
 	if ! mkdir -p "$JOB_TMP_DIR" || ! chmod 700 "$JOB_TMP_DIR"; then
 		fail "Unable to create the per-run temp root."
 	fi
-	planning_delay_canned_zfs_receive "$D" 1
+	planning_delay_canned_zfs_receive "$D" 0.4
 
 	sendrecv_run_zxfer "$JOB_TMP_DIR" "$STATE_DIR" -V -j 2 -d -F -R "$S" \
 		"$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "the -j 2 convergence should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "the -j 2 convergence should exit 0" 0 "$l_run_status"
 	l_converge_key="list -H -d 1 -o name,guid -t snapshot $D"
 	assertEquals "the root is listed live before its send and once after it" \
 		2 "$(grep -cFx "$l_converge_key" "$ZFS_LOG")"
@@ -935,29 +845,12 @@ test_parallel_jobs_check_a_converged_destination_only_after_its_receive() {
 # ---------------------------------------------------------------------------
 # The pipeline around each stream: -D progress stages and -z compression.
 
-# Purpose: Put a recorder in front of whatever zfs MOCKBIN_DIR holds: each
-# receive appends its stream to $CASE_DIR/received/<dataset>, with "/"
-# spelled "_", on its way to the wrapped zfs, whose status it keeps.
+# Purpose: Configure the canned zfs so each receive appends its stream to
+# $CASE_DIR/received/<dataset>, with "/" spelled "_".
 # Usage: sendrecv_record_received_streams
 sendrecv_record_received_streams() {
-	mv "$MOCKBIN_DIR/zfs" "$MOCKBIN_DIR/zfs.recorded" ||
-		fail "Unable to stage the zfs behind the stream recorder."
-	cat >"$MOCKBIN_DIR/zfs" <<EOF
-#!/bin/sh
-case "\${1:-}" in
-receive | recv)
-	for recorded_arg in "\$@"; do
-		recorded_dataset=\$recorded_arg
-	done
-	mkdir -p "$CASE_DIR/received" || exit 1
-	tee -a "$CASE_DIR/received/\$(printf '%s' "\$recorded_dataset" | tr / _)" |
-		"$MOCKBIN_DIR/zfs.recorded" "\$@"
-	exit
-	;;
-esac
-exec "$MOCKBIN_DIR/zfs.recorded" "\$@"
-EOF
-	chmod +x "$MOCKBIN_DIR/zfs"
+	MOCK_ZFS_RECEIVE_STREAM_DIR="$CASE_DIR/received"
+	export MOCK_ZFS_RECEIVE_STREAM_DIR
 }
 
 # Purpose: Fail unless each dataset of the tree received exactly its own
@@ -999,21 +892,58 @@ test_progress_template_expands_every_macro_in_order_and_sizes_only_on_request() 
 		-D "$MOCKBIN_DIR/progress_dialog %%title%%:%%size%%/%%title%% tail" -N "$S" \
 		"$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "the sized template run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "the sized template run should exit 0" 0 "$l_run_status"
 	assertEquals "every macro is expanded in template order" \
 		"$S@snap3:4096/$S@snap3 tail" "$(cat "$CASE_DIR/dialog.argv")"
 	planning_assert_log_has_line "send -nPv -I $S@snap2 $S@snap3"
+
+	# A closing %% belongs to the first macro even when the following
+	# literal text would form another macro with those same delimiters.
+	: >"$ZFS_LOG"
+	: >"$CASE_DIR/dialog.argv"
+	planning_run_zxfer "$STATE_DIR" \
+		-D "$MOCKBIN_DIR/progress_dialog %%size%%title%%title%% %%title%%size%%size%%" \
+		-N "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
+	l_run_status=$?
+	blackbox_assert_status "the overlapping template run should exit 0" 0 "$l_run_status"
+	assertEquals "overlapping macros must consume their delimiters from left to right" \
+		"4096title$S@snap3 $S@snap3size4096" "$(cat "$CASE_DIR/dialog.argv")"
+	assertEquals "repeated size macros share one estimate per stream" \
+		1 "$(grep -c '^send -nPv ' "$ZFS_LOG")"
 
 	: >"$ZFS_LOG"
 	: >"$CASE_DIR/dialog.argv"
 	planning_run_zxfer "$STATE_DIR" -D "$MOCKBIN_DIR/progress_dialog %%title%% tail" \
 		-N "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "the unsized template run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "the unsized template run should exit 0" 0 "$l_run_status"
 	assertEquals "the title and the trailing text reach the dialog" \
 		"$S@snap3 tail" "$(cat "$CASE_DIR/dialog.argv")"
 	assertFalse "a template without %%size%% probes no size" \
 		"grep -Eq '^send -nPv |written@|referenced' '$ZFS_LOG'"
+}
+
+# A title can consume one or both opening percent signs of a would-be size
+# macro. An unavailable estimate must not prevent the transfer in that case.
+test_progress_literal_size_after_title_needs_no_estimate_or_dry_run_notice() {
+	planning_setup_env
+	planning_clone_state "$FIXTURE_DIR/incremental" progress_literal_size
+	printf 'send -nPv *\t-\t41\n' >>"$STATE_DIR/manifest" ||
+		fail "Unable to append the failing estimate rule."
+	sendrecv_write_argv_dialog
+	l_literal_dialog="$MOCKBIN_DIR/progress_dialog %%title%%size%% %%title%%%size%%"
+
+	planning_run_zxfer "$STATE_DIR" -n -V -D "$l_literal_dialog" -N "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
+	blackbox_assert_status "the unsized dry run should exit 0" 0 "$?"
+	assertNotContains "a dry run must not announce an unused size estimate" \
+		"$(cat "$CASE_DIR/zxfer.stderr")" "skipping live %%size%% progress estimate discovery"
+
+	planning_run_zxfer "$STATE_DIR" -D "$l_literal_dialog" -N "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
+	blackbox_assert_status "a literal size suffix should not require an estimate" 0 "$?"
+	assertFalse "a title's closing percent signs cannot start a size probe" \
+		"grep -Eq '^send -nPv |written@|referenced' '$ZFS_LOG'"
+	assertEquals "unused percent signs and size text remain literal" \
+		"$S@snap3size%% $S@snap3%size%%" "$(cat "$CASE_DIR/dialog.argv" 2>/dev/null)"
 }
 
 # Invariant: the dialog's stdout never reaches the receive, and a dialog that
@@ -1031,7 +961,7 @@ test_progress_dialog_output_never_reaches_the_receive_and_its_status_is_ignored(
 		sendrecv_run_zxfer "$JOB_TMP_DIR" "$STATE_DIR" -j "$l_stdout_jobs" \
 			-D "tee -a '$CASE_DIR/dialog.copy'; exit 7" -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 		l_run_status=$?
-		assertEquals "-j $l_stdout_jobs should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+		blackbox_assert_status "-j $l_stdout_jobs should exit 0" 0 "$l_run_status"
 		sendrecv_assert_streams_received_intact "-j $l_stdout_jobs"
 		assertEquals "-j $l_stdout_jobs: the dialog read every stream once" \
 			3 "$(grep -c '^ZXFERMOCKSTREAM send -I ' "$CASE_DIR/dialog.copy")"
@@ -1044,7 +974,7 @@ test_progress_dialog_output_never_reaches_the_receive_and_its_status_is_ignored(
 # fails, the exact `zfs send -nPv` estimate answers instead.
 test_progress_size_falls_back_to_the_exact_estimate_for_full_and_incremental_sends() {
 	planning_setup_parallel_jobs_env progress_fallback
-	sendrecv_make_destination_child_missing 2
+	blackbox_drop_destination_child 2
 	printf 'size\t4096\n' >"$STATE_DIR/incremental_estimate.list"
 	printf 'size\t8192\n' >"$STATE_DIR/full_estimate.list"
 	printf '%s\t%s\t%s\n' \
@@ -1058,7 +988,7 @@ test_progress_size_falls_back_to_the_exact_estimate_for_full_and_incremental_sen
 	sendrecv_run_zxfer "$JOB_TMP_DIR" "$STATE_DIR" -j 2 \
 		-D "$MOCKBIN_DIR/progress_dialog %%title%% %%size%%" -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "the fallback run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "the fallback run should exit 0" 0 "$l_run_status"
 	assertEquals "every dialog gets the exact estimate of its send" \
 		"$S/child1@snap3 4096
 $S/child2@snap1 8192
@@ -1126,30 +1056,6 @@ test_progress_stage_failures_stop_the_run_before_its_send() {
 	assertFalse "no dialog ever started" "[ -s '$CASE_DIR/dialog.argv' ]"
 }
 
-# Purpose: Write a framing zstd to MOCKBIN_DIR: compressing prepends one
-# ZXFERMOCKZSTD line, and decompressing fails unless it can strip one. A
-# stream that skipped the compressor then fails, and one that skipped the
-# decompressor reaches its receive framed.
-# Usage: sendrecv_write_framing_zstd
-sendrecv_write_framing_zstd() {
-	cat >"$MOCKBIN_DIR/zstd" <<'EOF'
-#!/bin/sh
-case "${1:-}" in
--d)
-	IFS= read -r framing_header || exit 1
-	if [ "$framing_header" != ZXFERMOCKZSTD ]; then
-		echo "zstd: stdin is not a mock frame" >&2
-		exit 1
-	fi
-	exec cat
-	;;
-esac
-printf '%s\n' ZXFERMOCKZSTD
-exec cat
-EOF
-	chmod +x "$MOCKBIN_DIR/zstd"
-}
-
 # Invariant: -z compresses each stream on the sending side of its ssh hop and
 # decompresses it on the receiving side, pulling (-O), pushing (-T) and when
 # -O and -T name the same host (each side still picks the codec of its own
@@ -1159,8 +1065,8 @@ EOF
 test_compression_crosses_each_ssh_hop_and_leaves_every_stream_intact() {
 	planning_setup_parallel_jobs_env compression
 	sendrecv_record_received_streams
-	sendrecv_write_framing_zstd
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" || fail "Unable to write the mock ssh."
+	planning_write_mock_zstd "$MOCKBIN_DIR/zstd" || fail "Unable to write the mock zstd."
+	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" || fail "Unable to write the mock ssh."
 	cat >"$MOCKBIN_DIR/progress_dialog" <<EOF
 #!/bin/sh
 cat >>"$CASE_DIR/dialog.copy"
@@ -1188,7 +1094,7 @@ EOF
 			sendrecv_run_zxfer "$JOB_TMP_DIR" "$STATE_DIR" "$@" -R "$S" "$ZXFER_MOCKBIN_DEST_ROOT"
 		)
 		l_run_status=$?
-		assertEquals "[$l_codec_hosts] should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+		blackbox_assert_status "[$l_codec_hosts] should exit 0" 0 "$l_run_status"
 		sendrecv_assert_streams_received_intact "$l_codec_hosts"
 		case $l_codec_hosts in
 		-O*)

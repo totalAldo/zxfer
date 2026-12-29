@@ -1,8 +1,7 @@
 #!/bin/sh
 #
 # shunit2 tests for src/zxfer_runtime.sh: the per-run temp root, runtime
-# artifacts, cleanup PIDs and the effective TMPDIR. The TMPDIR fragment keeps
-# the exec fixture it was written for.
+# artifacts, and the effective TMPDIR.
 #
 # shellcheck disable=SC1090,SC2030,SC2031,SC2034,SC2154,SC2317,SC2329,SC2016
 
@@ -13,596 +12,27 @@ TEST_ORIGINAL_PATH=$PATH
 . "$TESTS_DIR/test_helper.sh"
 # shellcheck source=tests/helpers/runtime_fixtures.sh
 . "$TESTS_DIR/helpers/runtime_fixtures.sh"
-# shellcheck source=tests/helpers/exec_fixtures.sh
-. "$TESTS_DIR/helpers/exec_fixtures.sh"
 
 oneTimeSetUp() {
 	zxfer_test_create_tmpdir "zxfer_runtime"
-	zxfer_test_exec_fixture_one_time_setup
 }
 
 oneTimeTearDown() {
-	relax_test_tmpdir_permissions
+	chmod -R u+rwx "$TEST_TMPDIR" >/dev/null 2>&1 || true
 	zxfer_test_cleanup_tmpdir
 }
 
 setUp() {
-	# A forked copy of this shell that ran shunit2's EXIT trap would have
-	# removed the suite directory. Fail this case once and recreate it, so the
-	# loss cannot cascade into every later case.
 	if [ ! -d "$TEST_TMPDIR" ]; then
 		fail "The suite directory $TEST_TMPDIR vanished before this case; recreating it."
-		mkdir -m 700 "$TEST_TMPDIR" && zxfer_test_exec_fixture_one_time_setup
-	fi
-	if zxfer_test_running_test_is_in "$TESTS_DIR/suites/zxfer_runtime_tmpdir_tests.sh"; then
-		zxfer_test_exec_fixture_setup
-		return
+		mkdir -m 700 "$TEST_TMPDIR"
 	fi
 	zxfer_test_runtime_fixture_setup
 }
 
 tearDown() {
-	if zxfer_test_running_test_is_in "$TESTS_DIR/suites/zxfer_runtime_tmpdir_tests.sh"; then
-		relax_test_tmpdir_permissions
-		return
-	fi
+	chmod -R u+rwx "$TEST_TMPDIR" >/dev/null 2>&1 || true
 	zxfer_test_runtime_fixture_teardown
-}
-
-zxfer_runtime_wait_for_path() {
-	l_runtime_wait_path=$1
-	l_runtime_wait_tries=0
-
-	while [ "$l_runtime_wait_tries" -lt 50 ]; do
-		[ -e "$l_runtime_wait_path" ] && return 0
-		sleep 0.1 2>/dev/null || sleep 1
-		l_runtime_wait_tries=$((l_runtime_wait_tries + 1))
-	done
-
-	return 1
-}
-
-zxfer_runtime_spawn_term_trap_helper() {
-	l_runtime_ready_file=$1
-	l_runtime_marker_file=$2
-
-	rm -f "$l_runtime_ready_file" "$l_runtime_marker_file" || return 1
-	sh -c '
-		l_ready_file=$1
-		l_marker_file=$2
-		trap '"'"'printf "%s\n" "term" >"$l_marker_file"; exit 143'"'"' TERM
-		: >"$l_ready_file" || exit 1
-		while :; do
-			sleep 1
-		done
-	' zxfer-runtime-term-helper "$l_runtime_ready_file" "$l_runtime_marker_file" &
-	g_zxfer_runtime_term_helper_pid=$!
-
-	zxfer_runtime_wait_for_path "$l_runtime_ready_file"
-}
-
-# Purpose: Start a live direct child and return only once it runs its own
-# program. Until a forked copy of this shell execs, it still holds shunit2's
-# traps: bash can swallow a TERM sent then, or run the EXIT trap in the copy,
-# whose oneTimeTearDown removes $TEST_TMPDIR under every later case.
-# Usage: zxfer_runtime_spawn_live_child NAME; publishes the PID in
-# g_zxfer_runtime_live_child_pid, or returns 1 when the child never reports
-# ready. The child is sh, then `sleep 30`; TERM ends either with status 143.
-zxfer_runtime_spawn_live_child() {
-	l_runtime_live_ready="$TEST_TMPDIR/$1.live-child.ready"
-
-	rm -f "$l_runtime_live_ready" || return 1
-	sh -c ': >"$1" && exec sleep 30' zxfer-runtime-live-child \
-		"$l_runtime_live_ready" &
-	g_zxfer_runtime_live_child_pid=$!
-
-	zxfer_runtime_wait_for_path "$l_runtime_live_ready"
-}
-
-# setUp above picks each fragment's fixture through
-# zxfer_test_running_test_is_in, which reads the vendored shunit2's current
-# test name. Fail here, instead of silently skipping every fragment fixture,
-# if a shunit2 upgrade stops exposing it.
-test_running_test_is_in_sees_the_current_test() {
-	zxfer_test_running_test_is_in "$TESTS_DIR/test_zxfer_runtime.sh"
-	l_running_test_status=$?
-	assertEquals "the running test should be found in its own entry file" \
-		0 "$l_running_test_status"
-	zxfer_test_running_test_is_in "$TESTS_DIR/suites/zxfer_runtime_tmpdir_tests.sh"
-	l_running_test_status=$?
-	assertEquals "the running test should not be found in another fragment" \
-		1 "$l_running_test_status"
-}
-
-test_runtime_workspace_names_paths_and_preserves_private_creation_state() {
-	(
-		umask 027
-		set -C
-		zxfer_create_runtime_artifact_workspace discovery source-error sorted raw || exit "$?"
-		workspace=$g_zxfer_runtime_artifact_path_result
-		assertEquals "A workspace publishes its primary and every named sibling." \
-			"$workspace
-$workspace.source-error
-$workspace.sorted
-$workspace.raw" "$g_zxfer_temp_file_group_result"
-		while IFS= read -r artifact; do
-			printf '%s\n' "$(zxfer_get_path_mode_octal "$artifact")"
-		done <<EOF
-$g_zxfer_temp_file_group_result
-EOF
-		printf 'umask=%s\n' "$(umask)"
-		case $- in *C*) printf 'noclobber=on\n' ;; *) printf 'noclobber=off\n' ;; esac
-	) >"$TEST_TMPDIR/workspace-modes.out"
-	output=$(cat "$TEST_TMPDIR/workspace-modes.out")
-	assertEquals "All family files are 0600; the caller's umask and noclobber survive." \
-		"600
-600
-600
-600
-umask=0027
-noclobber=on" "$output"
-}
-
-test_runtime_workspace_skips_retained_siblings_and_cleans_only_its_family() {
-	zxfer_ensure_run_tmp_root || fail "Unable to create the per-run temp root."
-	# Simulate a subshell whose primary was released but whose raw cache survives.
-	retained="$g_zxfer_run_tmp_root/discovery.1.raw"
-	printf cache >"$retained"
-	g_zxfer_run_tmp_counter=0
-	set -f
-	zxfer_create_runtime_artifact_workspace discovery sorted raw
-	workspace=$g_zxfer_runtime_artifact_path_result
-	case $- in *f*) restored_noglob=yes ;; *) restored_noglob=no ;; esac
-	set +f
-	assertEquals "Namespace collision checks restore the caller's noglob flag." yes "$restored_noglob"
-	assertEquals "A retained sibling makes allocation choose another stem." \
-		"$g_zxfer_run_tmp_root/discovery.2" "$workspace"
-	assertEquals "The previous cache is preserved." cache "$(cat "$retained")"
-	zxfer_cleanup_runtime_artifact_path_list "$g_zxfer_temp_file_group_result" "$workspace.raw"
-	assertEquals "Retention cleanup succeeds." 0 "$?"
-	assertFalse "The primary is released." "[ -e '$workspace' ]"
-	assertFalse "The sort scratch is released." "[ -e '$workspace.sorted' ]"
-	assertTrue "Only the published raw sibling survives." "[ -f '$workspace.raw' ]"
-	assertEquals "Cleanup leaves the other family's cache untouched." cache "$(cat "$retained")"
-}
-
-test_runtime_workspace_rejects_invalid_names_and_fixed_file_collisions() {
-	for invalid_name in '' . .. ../escape 'two words' "bad$ZXFER_TAB"; do
-		g_zxfer_temp_file_group_result=stale
-		g_zxfer_runtime_artifact_path_result=stale
-		zxfer_create_runtime_artifact_workspace discovery "$invalid_name" >/dev/null 2>&1
-		assertEquals "Unsafe workspace names are rejected before allocation." 1 "$?"
-		assertEquals "Rejected names publish no group." "" "$g_zxfer_temp_file_group_result"
-		assertEquals "Rejected names publish no stem." "" "$g_zxfer_runtime_artifact_path_result"
-	done
-	zxfer_ensure_run_tmp_root || fail "Unable to create the per-run temp root."
-	sentinel="$TEST_TMPDIR/workspace-sentinel"
-	printf untouched >"$sentinel"
-	ln -s "$sentinel" "$g_zxfer_run_tmp_root/discovery.1.raw"
-	zxfer_create_runtime_artifact_file discovery.1 raw >/dev/null 2>&1
-	assertEquals "Fixed named allocation refuses a symlink collision." 1 "$?"
-	assertEquals "A failed allocation publishes nothing." "" "$g_zxfer_runtime_artifact_path_result"
-	assertEquals "No write follows the symlink." untouched "$(cat "$sentinel")"
-}
-
-test_runtime_workspace_partial_failure_preserves_status_and_releases_allocated_paths() {
-	zxfer_ensure_run_tmp_root || fail "Unable to create the per-run temp root."
-	calls=0
-	# shellcheck disable=SC2120 # Called indirectly by the workspace allocator.
-	zxfer_get_temp_file() {
-		calls=$((calls + 1))
-		[ "$calls" -ne 3 ] || return 73
-		zxfer_create_runtime_artifact_file "$@"
-	}
-	g_zxfer_temp_file_group_result=stale
-	status=0
-	zxfer_create_runtime_artifact_workspace partial sorted raw || status=$?
-	group_result=$g_zxfer_temp_file_group_result
-	stem_result=$g_zxfer_runtime_artifact_path_result
-	leaked=0
-	for artifact in "$g_zxfer_run_tmp_root/partial.1" "$g_zxfer_run_tmp_root/partial.1.sorted"; do
-		[ ! -e "$artifact" ] || leaked=$((leaked + 1))
-	done
-	unset -f zxfer_get_temp_file
-	zxfer_source_modules_for_tests "$ZXFER_ROOT"
-	assertEquals "A partial family preserves the allocation failure status." 73 "$status"
-	assertEquals "A partial family publishes no group." "" "$group_result"
-	assertEquals "A partial family publishes no stem." "" "$stem_result"
-	assertEquals "Every successfully allocated file is released." 0 "$leaked"
-}
-
-test_zxfer_register_cleanup_pid_tracks_direct_children_without_identity_captures() {
-	# This shell signals the child right after registering it, so the child
-	# must already run its own program (see zxfer_runtime_spawn_live_child).
-	zxfer_runtime_spawn_live_child tracked ||
-		fail "Unable to start the live child."
-	tracked_pid=$g_zxfer_runtime_live_child_pid
-
-	zxfer_register_cleanup_pid "$tracked_pid" "unit cleanup helper"
-	register_status=$?
-	# A repeated registration must neither add nor rewrite the row.
-	zxfer_register_cleanup_pid "$tracked_pid" "repeated cleanup helper"
-	repeat_status=$?
-	zxfer_find_cleanup_pid_record "$tracked_pid"
-	find_status=$?
-
-	kill -s TERM "$tracked_pid" >/dev/null 2>&1 || true
-	wait "$tracked_pid" 2>/dev/null || true
-
-	assertEquals "Registering a live direct child should succeed." 0 "$register_status"
-	assertEquals "Registering a tracked child again should succeed." 0 "$repeat_status"
-	assertEquals "Registered helpers should be findable by PID." 0 "$find_status"
-	assertEquals "A tracked child should keep one row carrying its first PID, purpose, and signal scope." \
-		"$tracked_pid	unit cleanup helper	pid" "$g_zxfer_cleanup_pid_records"
-	assertEquals "Record lookups should publish the stored purpose." \
-		"unit cleanup helper" "$g_zxfer_cleanup_pid_record_purpose"
-}
-
-test_cleanup_registration_retains_a_live_group_or_its_starting_leader() {
-	output=$(
-		kill() {
-			[ "$*" = '-0 -23456' ] || [ "$*" = '-s 0 23457' ]
-		}
-		zxfer_register_cleanup_pid 23456 'departed leader' pgid
-		zxfer_register_cleanup_pid 23457 'starting leader' pgid
-		printf '%s\n' "$g_zxfer_cleanup_pid_records"
-	)
-
-	assertContains "A live group must remain tracked when its leader has already exited." \
-		"$output" '23456	departed leader	pgid'
-	assertContains "A new leader must remain tracked before it establishes its group." \
-		"$output" '23457	starting leader	pgid'
-}
-
-test_zxfer_register_cleanup_pid_rejects_invalid_self_and_dead_pids() {
-	zxfer_register_cleanup_pid "not-a-pid" "unit cleanup helper"
-	invalid_status=$?
-	zxfer_register_cleanup_pid "$$" "current shell"
-	self_status=$?
-	sh -c 'exit 0' &
-	dead_pid=$!
-	wait "$dead_pid" 2>/dev/null
-	zxfer_register_cleanup_pid "$dead_pid" "already exited helper"
-	dead_status=$?
-
-	assertEquals "Non-numeric PIDs should be ignored without error." 0 "$invalid_status"
-	assertEquals "The current shell PID should be ignored without error." 0 "$self_status"
-	assertEquals "Already-exited helpers should be ignored without error." 0 "$dead_status"
-	assertEquals "No registry rows should exist after rejected registrations." \
-		"" "$g_zxfer_cleanup_pid_records"
-}
-
-test_zxfer_register_cleanup_pid_rejects_a_purpose_that_would_split_a_row() {
-	capture_case() {
-		zxfer_runtime_spawn_live_child tracked || exit 1
-		tracked_pid=$g_zxfer_runtime_live_child_pid
-		zxfer_register_cleanup_pid "$tracked_pid" "unit${ZXFER_TAB}helper"
-		printf "tab_status=%s\n" "$?"
-		zxfer_register_cleanup_pid "$tracked_pid" "unit${ZXFER_LF}helper"
-		printf "newline_status=%s\n" "$?"
-		printf "records=<%s>\n" "$g_zxfer_cleanup_pid_records"
-		kill -s TERM "$tracked_pid" >/dev/null 2>&1 || true
-		wait "$tracked_pid" 2>/dev/null || true
-	}
-	zxfer_test_capture_subshell capture_case
-	output=$ZXFER_TEST_CAPTURE_OUTPUT
-
-	assertContains "Registration should fail closed on a purpose with a tab." \
-		"$output" "tab_status=1"
-	assertContains "Registration should fail closed on a purpose with a line break." \
-		"$output" "newline_status=1"
-	assertContains "Failed registrations should not leave registry rows behind." \
-		"$output" "records=<>"
-}
-
-test_zxfer_abort_cleanup_pid_signals_live_tracked_children_until_waited() {
-	ready_file="$TEST_TMPDIR/abort_cleanup.ready"
-	marker_file="$TEST_TMPDIR/abort_cleanup.marker"
-	zxfer_runtime_spawn_term_trap_helper "$ready_file" "$marker_file" ||
-		fail "Unable to start TERM-aware cleanup helper."
-	tracked_pid=$g_zxfer_runtime_term_helper_pid
-
-	zxfer_register_cleanup_pid "$tracked_pid" "unit cleanup helper"
-	zxfer_abort_cleanup_pid "$tracked_pid" TERM
-	abort_status=$?
-	records_after_signal=$g_zxfer_cleanup_pid_records
-	# An abort that never reached the helper would block wait forever. KILL
-	# it once its TERM trap has had time to run, so the assertions fail.
-	zxfer_runtime_wait_for_path "$marker_file" ||
-		kill -s KILL "$tracked_pid" 2>/dev/null
-	wait "$tracked_pid" 2>/dev/null
-	reaped_status=$?
-	zxfer_unregister_cleanup_pid "$tracked_pid"
-
-	assertEquals "Aborting a live tracked helper should succeed." 0 "$abort_status"
-	assertEquals "Aborting should leave no failure message." \
-		"" "$g_zxfer_cleanup_pid_abort_failure_message"
-	assertNotEquals "Signalling should retain the registry row until wait." "" "$records_after_signal"
-	assertEquals "Wait/unregister should remove the registry row." "" "$g_zxfer_cleanup_pid_records"
-	assertEquals "The aborted helper should have handled the TERM signal." \
-		143 "$reaped_status"
-	assertEquals "The aborted helper should have recorded its TERM trap." \
-		"term" "$(tr -d '[:space:]' <"$marker_file")"
-}
-
-test_zxfer_abort_cleanup_pid_handles_untracked_and_already_exited_helpers() {
-	zxfer_abort_cleanup_pid 99999 TERM
-	untracked_status=$?
-
-	sh -c 'exit 0' &
-	dead_pid=$!
-	g_zxfer_cleanup_pid_records="$dead_pid	already exited helper"
-	wait "$dead_pid" 2>/dev/null
-	zxfer_abort_cleanup_pid "$dead_pid" TERM
-	dead_status=$?
-	dead_records_after_signal=$g_zxfer_cleanup_pid_records
-	zxfer_unregister_cleanup_pid "$dead_pid"
-
-	assertEquals "Aborting an untracked PID should be a no-op success." 0 "$untracked_status"
-	assertEquals "Aborting a tracked helper that already exited should succeed." 0 "$dead_status"
-	assertNotEquals "Already-exited helpers should remain owned until explicit unregister." \
-		"" "$dead_records_after_signal"
-	assertEquals "Explicit unregister should release an already-exited helper." \
-		"" "$g_zxfer_cleanup_pid_records"
-	assertEquals "Already-exited helpers should leave no failure message." \
-		"" "$g_zxfer_cleanup_pid_abort_failure_message"
-}
-
-test_zxfer_abort_cleanup_pid_fails_closed_when_signalling_a_live_helper_fails() {
-	capture_case() {
-		zxfer_runtime_spawn_live_child tracked || exit 1
-		tracked_pid=$g_zxfer_runtime_live_child_pid
-		zxfer_register_cleanup_pid "$tracked_pid" "unit cleanup helper"
-		kill() {
-			case "$2" in
-			0)
-				command kill -0 "$3" 2>/dev/null
-				return $?
-				;;
-			esac
-			return 1
-		}
-		zxfer_abort_cleanup_pid "$tracked_pid" TERM
-		printf "status=%s\n" "$?"
-		printf "message=%s\n" "$g_zxfer_cleanup_pid_abort_failure_message"
-		printf "records=<%s>\n" "$g_zxfer_cleanup_pid_records"
-		unset -f kill
-		kill -s TERM "$tracked_pid" >/dev/null 2>&1 || true
-		wait "$tracked_pid" 2>/dev/null || true
-	}
-	zxfer_test_capture_subshell capture_case
-	output=$ZXFER_TEST_CAPTURE_OUTPUT
-
-	assertContains "Aborting should fail closed when the signal cannot be delivered to a live helper." \
-		"$output" "status=1"
-	assertContains "Failed aborts should explain which helper could not be signalled." \
-		"$output" "message=Failed to signal cleanup helper [unit cleanup helper] (PID "
-	assertNotContains "Failed aborts should preserve the registry row for a later retry." \
-		"$output" "records=<>"
-}
-
-test_zxfer_abort_helpers_treat_exit_during_failed_signal_as_success_without_duplicate_tracking() {
-	capture_case() {
-		g_zxfer_cleanup_pid_records="701	already tracked helper"
-		kill() {
-			case "$2" in
-			0) return 0 ;;
-			*) return 1 ;;
-			esac
-		}
-		zxfer_abort_direct_child_pid 701 TERM "already tracked helper"
-		printf "tracked_status=%s\n" "$?"
-		printf "tracked_records=<%s>\n" "$g_zxfer_cleanup_pid_records"
-
-		g_zxfer_cleanup_pid_records=""
-		l_test_zero_calls=0
-		kill() {
-			case "$2" in
-			0)
-				l_test_zero_calls=$((l_test_zero_calls + 1))
-				[ "$l_test_zero_calls" -eq 1 ]
-				;;
-			*) return 1 ;;
-			esac
-		}
-		zxfer_abort_direct_child_pid 702 TERM "exiting direct helper"
-		printf "direct_race_status=%s\n" "$?"
-		printf "direct_race_records=<%s>\n" "$g_zxfer_cleanup_pid_records"
-
-		g_zxfer_cleanup_pid_records="703	exiting tracked helper"
-		l_test_zero_calls=0
-		zxfer_abort_cleanup_pid 703 TERM
-		printf "tracked_race_status=%s\n" "$?"
-		printf "tracked_race_records=<%s>\n" "$g_zxfer_cleanup_pid_records"
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertContains "A failed signal to an already tracked live direct child should remain an error." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "tracked_status=1"
-	assertContains "An already tracked direct child should not acquire a duplicate cleanup record." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "tracked_records=<701	already tracked helper>"
-	assertContains "A direct child that exits after a failed signal should be treated as gone." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "direct_race_status=0"
-	assertContains "An exited untracked direct child should not be added to cleanup tracking." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "direct_race_records=<>"
-	assertContains "A registered helper that exits after a failed signal should be treated as gone." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "tracked_race_status=0"
-	assertContains "Exit-race handling should retain ownership until the caller explicitly waits and unregisters." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "tracked_race_records=<703	exiting tracked helper>"
-}
-
-test_zxfer_cleanup_pid_abort_grace_wait_uses_bounded_default_for_invalid_internal_state() {
-	capture_case() {
-		g_zxfer_cleanup_pid_abort_grace_seconds=invalid
-		sleep() {
-			printf "sleep:%s\n" "$1"
-		}
-
-		zxfer_cleanup_pid_abort_grace_wait
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertEquals "Invalid internal grace state should fall back to the bounded two-second delay." \
-		"sleep:2" "$ZXFER_TEST_CAPTURE_OUTPUT"
-	assertEquals "The bounded grace helper should succeed after the fallback delay." \
-		0 "$ZXFER_TEST_CAPTURE_STATUS"
-}
-
-test_zxfer_abort_direct_child_pid_tracks_live_child_when_immediate_signal_fails() {
-	capture_case() {
-		zxfer_runtime_spawn_live_child child || exit 1
-		child_pid=$g_zxfer_runtime_live_child_pid
-		kill() {
-			case "$2" in
-			0) return 0 ;;
-			*) return 1 ;;
-			esac
-		}
-		zxfer_abort_direct_child_pid \
-			"$child_pid" TERM "unregistered direct helper"
-		printf "status=%s\n" "$?"
-		printf "tracked=%s\n" "${g_zxfer_cleanup_pid_records%%"$ZXFER_TAB"*}"
-		printf "records=%s\n" "$g_zxfer_cleanup_pid_records"
-		unset -f kill
-		kill -s TERM "$child_pid" >/dev/null 2>&1 || true
-		wait "$child_pid" 2>/dev/null || true
-	}
-	zxfer_test_capture_subshell capture_case
-	tracked_pid=$(printf '%s\n' "$ZXFER_TEST_CAPTURE_OUTPUT" | sed -n 's/^tracked=//p')
-
-	assertContains "A failed immediate direct-child signal should remain a cleanup failure." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "status=1"
-	assertNotNull "A live direct child whose immediate signal failed must remain registered for trap retry." \
-		"$tracked_pid"
-	assertContains "The retained cleanup row should preserve the direct-child purpose for diagnostics." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "unregistered direct helper"
-}
-
-test_zxfer_abort_direct_child_pid_rejects_invalid_self_and_dead_pids() {
-	zxfer_abort_direct_child_pid "" TERM "unit direct helper"
-	empty_status=$?
-	zxfer_abort_direct_child_pid "not-a-pid" TERM "unit direct helper"
-	invalid_status=$?
-	zxfer_abort_direct_child_pid "$$" TERM "unit direct helper"
-	self_status=$?
-	sh -c 'exit 0' &
-	dead_pid=$!
-	wait "$dead_pid" 2>/dev/null
-	zxfer_abort_direct_child_pid "$dead_pid" TERM "unit direct helper"
-	dead_status=$?
-
-	assertEquals "Empty PIDs should be a no-op success." 0 "$empty_status"
-	assertEquals "Non-numeric PIDs should be a no-op success." 0 "$invalid_status"
-	assertEquals "The current shell PID must be refused." 1 "$self_status"
-	assertEquals "Already-exited children should be a no-op success." 0 "$dead_status"
-}
-
-test_zxfer_abort_direct_child_pid_still_signals_with_a_purpose_that_would_split_a_row() {
-	capture_case() {
-		zxfer_runtime_spawn_live_child child || exit 1
-		child_pid=$g_zxfer_runtime_live_child_pid
-		zxfer_abort_direct_child_pid "$child_pid" TERM "unit${ZXFER_LF}direct helper"
-		printf "status=%s\n" "$?"
-		printf "records=<%s>\n" "$g_zxfer_cleanup_pid_records"
-		wait "$child_pid" 2>/dev/null
-		[ "$?" -gt 128 ] && printf "%s\n" "child=signalled"
-	}
-	zxfer_test_capture_subshell capture_case
-
-	assertContains "A multi-line purpose must not stop the abort from signalling." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "status=0"
-	assertContains "The child should have died from the signal." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "child=signalled"
-	assertContains "A signalled child leaves no cleanup row." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "records=<>"
-}
-
-test_zxfer_kill_registered_cleanup_pids_reaps_successes_and_preserves_failures() {
-	capture_case() {
-		set +e
-		g_zxfer_cleanup_pid_abort_grace_seconds=0
-		g_zxfer_cleanup_pid_records="401	first helper
-402	second helper"
-		zxfer_abort_cleanup_pid() {
-			if [ "$1" = "401" ]; then
-				g_zxfer_cleanup_pid_abort_failure_message="first cleanup abort failed"
-				return 1
-			fi
-			return 0
-		}
-		kill() {
-			[ "$3" = "401" ]
-		}
-
-		zxfer_kill_registered_cleanup_pids
-		printf "status=%s\n" "$?"
-		printf "message=%s\n" "$g_zxfer_cleanup_pid_abort_failure_message"
-		printf "remaining=<%s>\n" "$g_zxfer_cleanup_pid_records"
-	}
-	zxfer_test_capture_subshell capture_case
-	output=$ZXFER_TEST_CAPTURE_OUTPUT
-
-	assertContains "Cleanup-helper shutdown should preserve the first abort failure status." \
-		"$output" "status=1"
-	assertContains "Cleanup-helper shutdown should preserve the first abort failure message." \
-		"$output" "message=first cleanup abort failed"
-	assertContains "Cleanup-helper shutdown should reap successful helpers and retain only a live failed helper." \
-		"$output" "remaining=<401	first helper>"
-}
-
-test_zxfer_kill_registered_cleanup_pids_escalates_term_resistant_children() {
-	ready_file="$TEST_TMPDIR/cleanup_term_resistant.ready"
-	sh -c '
-		trap "" TERM
-		: >"$1"
-		while :; do sleep 1; done
-	' zxfer-runtime-term-resistant "$ready_file" &
-	child_pid=$!
-	zxfer_runtime_wait_for_path "$ready_file" ||
-		fail "TERM-resistant cleanup helper did not start."
-	zxfer_register_cleanup_pid "$child_pid" "TERM-resistant cleanup helper"
-	g_zxfer_cleanup_pid_abort_grace_seconds=0
-
-	zxfer_kill_registered_cleanup_pids
-	cleanup_status=$?
-
-	assertEquals "Aggregate cleanup should KILL and reap a helper that ignores TERM." \
-		0 "$cleanup_status"
-	assertFalse "Aggregate cleanup must not leave the TERM-resistant child alive." \
-		"kill -s 0 '$child_pid' 2>/dev/null"
-	assertEquals "Aggregate cleanup should unregister the reaped child." \
-		"" "$g_zxfer_cleanup_pid_records"
-	# Keep a failed assertion from leaving this fixture alive.
-	kill -s KILL "$child_pid" 2>/dev/null || :
-}
-
-test_cleanup_kills_group_descendants_after_the_leader_exits_on_term() {
-	zxfer_reset_background_shell_spawn_mode
-	zxfer_init_background_shell_spawn_mode
-	if [ "$g_zxfer_background_shell_spawn_mode" = wrapper ]; then
-		startSkipping
-		return
-	fi
-	pid_file="$TEST_TMPDIR/group-resistant-child.pid"
-	rm -f "$pid_file"
-	zxfer_spawn_background_shell 'sh -c '\''trap "" TERM; echo $$ >"$1"; exec sleep 30'\'' zxfer-test "$1" & wait' "" "" "$pid_file"
-	group_pid=$g_last_background_pid
-	zxfer_register_cleanup_pid "$group_pid" "group cleanup fixture" "$g_zxfer_background_shell_scope"
-	zxfer_runtime_wait_for_path "$pid_file" || fail "Group descendant did not start."
-	child_pid=$(cat "$pid_file")
-	g_zxfer_cleanup_pid_abort_grace_seconds=1
-	zxfer_kill_registered_cleanup_pids
-	cleanup_status=$?
-	attempts=0
-	while kill -s 0 "$child_pid" 2>/dev/null && [ "$attempts" -lt 50 ]; do
-		sleep 0.1
-		attempts=$((attempts + 1))
-	done
-	assertEquals "Group cleanup succeeds after the leader exits." 0 "$cleanup_status"
-	assertFalse "The TERM-resistant descendant is killed after its leader exits." "kill -s 0 '$child_pid' 2>/dev/null"
-	# Keep a failed assertion from leaving this fixture alive.
-	zxfer_signal_background_shell "$group_pid" pgid KILL || :
-	assertEquals "Successful group cleanup clears its registry." "" "$g_zxfer_cleanup_pid_records"
 }
 
 test_runtime_artifact_allocators_use_the_per_run_temp_root_for_files_and_dirs() {
@@ -1191,108 +621,25 @@ test_zxfer_ensure_run_tmp_root_accepts_special_bits_in_front_of_mode_0700() {
 test_runtime_artifact_allocators_reject_path_components_in_prefixes() {
 	escape_path="$TEST_TMPDIR/escape.1"
 
-	zxfer_create_runtime_artifact_file "../escape" >/dev/null 2>&1
-	file_status=$?
-	zxfer_create_private_temp_dir "../escape" >/dev/null 2>&1
-	dir_status=$?
+	for invalid_prefix in . .. ../escape 'two words' "bad$ZXFER_TAB"; do
+		g_zxfer_runtime_artifact_path_result=stale
+		zxfer_create_runtime_artifact_file "$invalid_prefix" >/dev/null 2>&1
+		file_status=$?
+		assertEquals "Runtime artifact file prefixes should reject unsafe token ($invalid_prefix)." \
+			1 "$file_status"
+		assertEquals "Rejected file prefixes publish no path." \
+			"" "$g_zxfer_runtime_artifact_path_result"
 
-	assertEquals "Runtime artifact file prefixes should reject parent-directory components." \
-		1 "$file_status"
-	assertEquals "Runtime artifact directory prefixes should reject parent-directory components." \
-		1 "$dir_status"
+		g_zxfer_runtime_artifact_path_result=stale
+		zxfer_create_private_temp_dir "$invalid_prefix" >/dev/null 2>&1
+		dir_status=$?
+		assertEquals "Runtime artifact directory prefixes should reject unsafe token ($invalid_prefix)." \
+			1 "$dir_status"
+		assertEquals "Rejected directory prefixes publish no path." \
+			"" "$g_zxfer_runtime_artifact_path_result"
+	done
 	assertFalse "Rejected prefixes must not allocate outside the private run root." \
 		"[ -e '$escape_path' ]"
-}
-
-test_zxfer_cleanup_runtime_artifact_path_list_preserves_failures_when_one_path_cannot_be_removed() {
-	output_file="$TEST_TMPDIR/runtime_cleanup_paths_failure.out"
-
-	(
-		zxfer_cleanup_runtime_artifact_path() {
-			case "$1" in
-			fail-path) return 1 ;;
-			esac
-			command printf 'cleaned=%s\n' "$1"
-			return 0
-		}
-		set +e
-		zxfer_cleanup_runtime_artifact_path_list "
-fail-path
-
-ok-path"
-		status=$?
-		set -e
-		command printf 'status=%s\n' "$status"
-	) >"$output_file"
-	output=$(cat "$output_file")
-
-	assertContains "List-based runtime artifact cleanup should still attempt later paths after an earlier failure." \
-		"$output" "cleaned=ok-path"
-	assertContains "List-based runtime artifact cleanup should return failure when any one path cannot be removed." \
-		"$output" "status=1"
-}
-
-test_zxfer_cleanup_runtime_artifact_path_list_removes_newline_delimited_paths() {
-	zxfer_create_runtime_artifact_file "runtime-cleanup-list-file" >/dev/null
-	file_path=$g_zxfer_runtime_artifact_path_result
-	zxfer_create_private_temp_dir "runtime-cleanup-list-dir" >/dev/null
-	dir_path=$g_zxfer_runtime_artifact_path_result
-	path_list=$(printf '%s\n%s\n' "$file_path" "$dir_path")
-
-	zxfer_cleanup_runtime_artifact_path_list "$path_list"
-	cleanup_status=$?
-
-	assertEquals "List-based runtime artifact cleanup should succeed when every listed artifact is removed." \
-		0 "$cleanup_status"
-	assertFalse "List-based runtime artifact cleanup should remove listed files." \
-		"[ -e \"$file_path\" ]"
-	assertFalse "List-based runtime artifact cleanup should remove listed directories." \
-		"[ -e \"$dir_path\" ]"
-}
-
-test_runtime_file_list_cleanup_batches_rm_and_retains_unowned_paths() {
-	zxfer_create_runtime_artifact_file "batch-one" >/dev/null
-	first_path=$g_zxfer_runtime_artifact_path_result
-	zxfer_create_runtime_artifact_file "batch-two" >/dev/null
-	second_path=$g_zxfer_runtime_artifact_path_result
-	outside_path="$TEST_TMPDIR/unowned-sentinel"
-	printf sentinel >"$outside_path"
-	rm_log="$TEST_TMPDIR/batched-rm.log"
-	: >"$rm_log"
-	(
-		rm() {
-			printf 'rm\n' >>"$rm_log"
-			command rm "$@"
-		}
-		zxfer_cleanup_runtime_artifact_path_list "$first_path
-$outside_path
-$second_path" "$outside_path"
-	)
-	cleanup_status=$?
-	assertEquals "An unowned path makes cleanup fail closed." 1 "$cleanup_status"
-	assertEquals "Owned regular files use one rm invocation." rm "$(cat "$rm_log")"
-	assertFalse "The first owned file is removed." "[ -e '$first_path' ]"
-	assertFalse "The second owned file is removed." "[ -e '$second_path' ]"
-	assertEquals "Unowned data stays untouched." sentinel "$(cat "$outside_path")"
-}
-
-test_runtime_file_list_cleanup_preserves_partial_rm_failure() {
-	zxfer_create_runtime_artifact_file "partial-one" >/dev/null
-	first_path=$g_zxfer_runtime_artifact_path_result
-	zxfer_create_runtime_artifact_file "partial-two" >/dev/null
-	second_path=$g_zxfer_runtime_artifact_path_result
-	(
-		rm() {
-			command rm -f "$first_path"
-			return 1
-		}
-		zxfer_cleanup_runtime_artifact_path_list "$first_path
-$second_path"
-	)
-	cleanup_status=$?
-	assertEquals "A partial rm failure is preserved." 1 "$cleanup_status"
-	assertFalse "A file removed before the failure stays removed." "[ -e '$first_path' ]"
-	assertTrue "The failed file remains for whole-root cleanup." "[ -f '$second_path' ]"
 }
 
 test_zxfer_write_and_read_runtime_artifact_file_preserve_multiline_payloads() {
@@ -1456,6 +803,34 @@ test_zxfer_write_runtime_artifact_file_preserves_non_redirection_failure_status(
 		"$output" "status=7"
 }
 
+test_zxfer_write_runtime_artifact_lines_writes_truncates_and_normalizes_under_noclobber() {
+	artifact_path="$TEST_TMPDIR/runtime-lines-noclobber"
+
+	out=$(
+		(
+			set -C
+			zxfer_write_runtime_artifact_lines "$artifact_path" "alpha" "beta" || exit 10
+			first=$(cat "$artifact_path")
+			zxfer_write_runtime_artifact_lines "$artifact_path" || exit 11
+			empty_size=0
+			[ ! -s "$artifact_path" ] || empty_size=1
+			zxfer_write_runtime_artifact_lines "$TEST_TMPDIR/missing-dir/lines" "gamma" 2>"$TEST_TMPDIR/lines.err"
+			missing_status=$?
+			zxfer_write_runtime_artifact_lines "$TEST_TMPDIR/missing-dir/empty" 2>"$TEST_TMPDIR/empty.err"
+			missing_empty_status=$?
+			printf 'first=<%s> empty=%s missing=%s missing_empty=%s err=<%s>\n' \
+				"$first" "$empty_size" "$missing_status" "$missing_empty_status" \
+				"$(cat "$TEST_TMPDIR/lines.err")$(cat "$TEST_TMPDIR/empty.err")"
+		)
+	)
+	run_status=$?
+
+	assertEquals "Line writer should overwrite and truncate under set -C." 0 "$run_status"
+	assertEquals "Line writer output and silent missing-dir normalization should match." \
+		"first=<alpha
+beta> empty=0 missing=1 missing_empty=1 err=<>" "$out"
+}
+
 test_runtime_artifact_cleanup_takes_only_direct_run_root_children() {
 	child_statuses=$(
 		(
@@ -1525,6 +900,36 @@ test_runtime_artifact_reuse_keeps_owned_files_and_replaces_outside_paths() {
 	assertEquals "Replacement files remain owner-only." \
 		600 "$(zxfer_get_path_mode_octal "$g_zxfer_runtime_artifact_path_result")"
 	assertEquals "The outside file is untouched." "operator bytes" "$(cat "$outside_file")"
+
+	# Strict containment: .. escapes, nested paths, deleted children, symlinks,
+	# and directories under the run root must never be reused.
+	escape_target="$TEST_TMPDIR/reusable-dotdot-escape"
+	printf 'escape bytes\n' >"$escape_target"
+	nested_dir="$g_zxfer_run_tmp_root/nested-dir"
+	mkdir -m 700 "$nested_dir"
+	nested_file="$nested_dir/child"
+	printf 'nested bytes\n' >"$nested_file"
+	child_link="$g_zxfer_run_tmp_root/reusable-child-link"
+	ln -s "$outside_file" "$child_link"
+	rm -f "$reusable_file"
+
+	for bad_candidate in \
+		"$g_zxfer_run_tmp_root/../reusable-dotdot-escape" \
+		"$nested_file" \
+		"$reusable_file" \
+		"$child_link" \
+		"$nested_dir"; do
+		zxfer_ensure_runtime_artifact_file "$bad_candidate" reusable || return
+		replacement=$g_zxfer_runtime_artifact_path_result
+		assertNotEquals "Unsafe candidate [$bad_candidate] must never be reused." \
+			"$bad_candidate" "$replacement"
+		assertTrue "Replacement for [$bad_candidate] must be a fresh regular non-symlink direct child." \
+			"zxfer_runtime_artifact_path_is_run_root_child '$replacement' && [ -f '$replacement' ] && [ ! -L '$replacement' ]"
+		assertEquals "Replacement for [$bad_candidate] must remain 0600." \
+			600 "$(zxfer_get_path_mode_octal "$replacement")"
+	done
+	assertEquals "Escaped target must stay untouched." "escape bytes" "$(cat "$escape_target")"
+	assertEquals "Symlink target must stay untouched." "operator bytes" "$(cat "$outside_file")"
 }
 
 test_runtime_artifact_reuse_preserves_allocation_failure_status_and_clears_result() {
@@ -1539,11 +944,212 @@ test_runtime_artifact_reuse_preserves_allocation_failure_status_and_clears_resul
 		"status=47 path=<>" "$output"
 }
 
-# shellcheck source=tests/suites/zxfer_runtime_tmpdir_tests.sh
-. "$TESTS_DIR/suites/zxfer_runtime_tmpdir_tests.sh"
+test_get_temp_file_uses_physical_tmpdir_for_symlinked_tmpdir_paths() {
+	physical_tmpdir=$(cd -P "$TEST_TMPDIR" && pwd)
+	real_tmp="$physical_tmpdir/tmp_real"
+	link_tmp="$physical_tmpdir/tmp_link"
+	mkdir -p "$real_tmp"
+	ln -s "$real_tmp" "$link_tmp"
+	TMPDIR="$link_tmp"
+	g_zxfer_effective_tmpdir=""
+	g_zxfer_effective_tmpdir_requested=""
 
-suite() {
-	zxfer_test_register_suite_tests "$0"
+	file=$(zxfer_get_temp_file && printf '%s' "$g_zxfer_runtime_artifact_path_result")
+
+	case "$file" in
+	"$real_tmp"/*) inside_real=0 ;;
+	*) inside_real=1 ;;
+	esac
+	case "$file" in
+	"$link_tmp"/*) inside_link=0 ;;
+	*) inside_link=1 ;;
+	esac
+
+	assertEquals "Temp files should use the physical TMPDIR target instead of the symlinked path." 0 "$inside_real"
+	assertEquals "Temp files should not be created through the symlinked TMPDIR path itself." 1 "$inside_link"
+	assertTrue "Temp file should exist under the physical TMPDIR path." "[ -f \"$file\" ]"
+
+	rm -f "$file"
+	TMPDIR="$TEST_TMPDIR"
+}
+
+test_get_temp_file_throws_when_mktemp_fails() {
+	set +e
+	output=$(
+		(
+			mktemp() {
+				return 1
+			}
+			zxfer_test_stub_throw_error_to_stdout
+			zxfer_get_temp_file
+		)
+	)
+	status=$?
+
+	assertEquals "Temporary-file allocation failures should abort." 1 "$status"
+	assertContains "Temporary-file allocation failures should use the documented error." \
+		"$output" "Error creating temporary file."
+}
+
+test_runtime_artifact_helpers_do_not_clobber_generic_caller_locals() {
+	output=$(
+		(
+			l_prefix="caller-prefix"
+			l_artifact_name="caller-name"
+			l_artifact_path="caller-path"
+			l_run_tmp_root="caller-root"
+			zxfer_create_private_temp_dir "helper-dir" || exit 11
+			zxfer_create_runtime_artifact_file "helper-file" || exit 12
+			zxfer_runtime_artifact_path_is_run_root_child \
+				"$g_zxfer_runtime_artifact_path_result" || exit 13
+			printf '%s|%s|%s|%s\n' "$l_prefix" "$l_artifact_name" \
+				"$l_artifact_path" "$l_run_tmp_root"
+		)
+	)
+	status=$?
+
+	assertEquals "Runtime artifact helpers should preserve generic caller local names." \
+		"0|caller-prefix|caller-name|caller-path|caller-root" "$status|$output"
+}
+
+# The candidates stand in for a memory-backed default listed first and a
+# disk-backed one.
+test_zxfer_try_get_effective_tmpdir_prefers_a_safe_tmpdir_then_the_first_safe_default() {
+	physical_tmpdir=$(cd -P "$TEST_TMPDIR" && pwd)
+	explicit_tmp="$physical_tmpdir/effective_tmp_explicit"
+	insecure_tmp="$physical_tmpdir/effective_tmp_insecure"
+	ram_tmp="$physical_tmpdir/effective_tmp_ram"
+	disk_tmp="$physical_tmpdir/effective_tmp_disk"
+	mkdir -p "$explicit_tmp" "$insecure_tmp" "$ram_tmp" "$disk_tmp"
+	chmod 0777 "$insecure_tmp"
+	output=$(
+		(
+			zxfer_list_default_tmpdir_candidates() {
+				printf '%s\n' "$ram_tmp" "$disk_tmp"
+			}
+			# Each row is LABEL:TMPDIR; an empty TMPDIR means unset.
+			for tmpdir_row in "unset:" "explicit:$explicit_tmp" \
+				"unsafe:$insecure_tmp"; do
+				if [ -n "${tmpdir_row#*:}" ]; then
+					TMPDIR=${tmpdir_row#*:}
+				else
+					unset TMPDIR
+				fi
+				g_zxfer_effective_tmpdir=""
+				g_zxfer_effective_tmpdir_requested=""
+				zxfer_try_get_effective_tmpdir
+				printf '%s=%s <%s> key=<%s>\n' "${tmpdir_row%%:*}" "$?" \
+					"$g_zxfer_effective_tmpdir" "$g_zxfer_effective_tmpdir_requested"
+			done
+		)
+	)
+	chmod 0700 "$insecure_tmp"
+
+	assertEquals "An unset TMPDIR takes the first safe default under the default key, a safe TMPDIR wins over the defaults, and an unsafe one falls back to the first safe default." \
+		"unset=0 <$ram_tmp> key=<__ZXFER_DEFAULT_TMPDIR__>
+explicit=0 <$explicit_tmp> key=<$explicit_tmp>
+unsafe=0 <$ram_tmp> key=<$insecure_tmp>" "$output"
+}
+
+test_zxfer_unsafe_tmpdir_fallback_note_is_held_until_option_parsing_emits_it() {
+	# The eager run temp root decides TMPDIR safety in session startup,
+	# BEFORE -V parsing; the advisory must be held and replayed once option
+	# parsing knows the verbosity state instead of being silently dropped.
+	physical_tmpdir=$(cd -P "$TEST_TMPDIR" && pwd)
+	insecure_tmp="$physical_tmpdir/effective_tmp_note_insecure"
+	safe_tmp="$physical_tmpdir/effective_tmp_note_safe"
+	mkdir -p "$insecure_tmp" "$safe_tmp"
+	chmod 0777 "$insecure_tmp"
+	pre_parse_stderr="$TEST_TMPDIR/tmpdir_note_pre_parse.stderr"
+	post_parse_stderr="$TEST_TMPDIR/tmpdir_note_post_parse.stderr"
+	immediate_stderr="$TEST_TMPDIR/tmpdir_note_immediate.stderr"
+	(
+		TMPDIR="$insecure_tmp"
+		g_option_V_very_verbose=0
+		g_zxfer_effective_tmpdir=""
+		g_zxfer_effective_tmpdir_requested=""
+		g_zxfer_tmpdir_fallback_note=""
+		zxfer_list_default_tmpdir_candidates() {
+			printf '%s\n' "$safe_tmp"
+		}
+		zxfer_try_get_effective_tmpdir >/dev/null 2>"$pre_parse_stderr" || exit $?
+		g_option_V_very_verbose=1
+		zxfer_emit_pending_tmpdir_fallback_note 2>"$post_parse_stderr"
+		# A second replay must stay silent: the note is consumed on emission.
+		zxfer_emit_pending_tmpdir_fallback_note 2>>"$post_parse_stderr"
+	)
+	held_status=$?
+	(
+		TMPDIR="$insecure_tmp"
+		g_option_V_very_verbose=1
+		g_zxfer_effective_tmpdir=""
+		g_zxfer_effective_tmpdir_requested=""
+		g_zxfer_tmpdir_fallback_note=""
+		zxfer_list_default_tmpdir_candidates() {
+			printf '%s\n' "$safe_tmp"
+		}
+		zxfer_try_get_effective_tmpdir >/dev/null 2>"$immediate_stderr" || exit $?
+	)
+	immediate_status=$?
+	chmod 0700 "$insecure_tmp"
+
+	assertEquals "The held-advisory fallback path should still resolve the temp root cleanly." \
+		0 "$held_status"
+	assertEquals "No advisory should print while -V state is still unknown." \
+		"" "$(cat "$pre_parse_stderr")"
+	assertEquals "The held advisory should replay exactly once under -V after option parsing." \
+		"Ignoring unsafe TMPDIR $insecure_tmp; using $safe_tmp instead." \
+		"$(cat "$post_parse_stderr")"
+	assertEquals "The immediate-advisory fallback path should still resolve the temp root cleanly." \
+		0 "$immediate_status"
+	assertEquals "The advisory should print at decision time when -V is already live." \
+		"Ignoring unsafe TMPDIR $insecure_tmp; using $safe_tmp instead." \
+		"$(cat "$immediate_stderr")"
+}
+
+test_zxfer_try_get_effective_tmpdir_reuses_cached_value_in_current_shell() {
+	physical_tmpdir=$(cd -P "$TEST_TMPDIR" && pwd)
+	cached_tmp="$physical_tmpdir/effective_tmp_cached"
+	mkdir -p "$cached_tmp"
+	TMPDIR="$cached_tmp"
+	g_zxfer_effective_tmpdir=""
+	g_zxfer_effective_tmpdir_requested=""
+
+	first_out="$TEST_TMPDIR/effective_tmp_first.out"
+	second_out="$TEST_TMPDIR/effective_tmp_second.out"
+	zxfer_try_get_effective_tmpdir && printf '%s\n' "$g_zxfer_effective_tmpdir" >"$first_out"
+	first_status=$?
+	zxfer_try_get_effective_tmpdir && printf '%s\n' "$g_zxfer_effective_tmpdir" >"$second_out"
+	second_status=$?
+
+	assertEquals "The first effective TMPDIR lookup should succeed for a trusted directory." \
+		0 "$first_status"
+	assertEquals "Repeated effective TMPDIR lookups should reuse the cached value." \
+		0 "$second_status"
+	assertEquals "The first lookup should return the trusted TMPDIR path." \
+		"$cached_tmp" "$(cat "$first_out")"
+	assertEquals "The cached lookup should return the same TMPDIR path." \
+		"$cached_tmp" "$(cat "$second_out")"
+	assertEquals "The cached TMPDIR path should remain stored in the current shell." \
+		"$cached_tmp" "$g_zxfer_effective_tmpdir"
+	assertEquals "The cached TMPDIR request key should remain stored in the current shell." \
+		"$cached_tmp" "$g_zxfer_effective_tmpdir_requested"
+
+	TMPDIR="$TEST_TMPDIR"
+}
+
+test_zxfer_create_private_temp_dir_returns_failure_when_effective_tmpdir_lookup_fails_in_current_shell() {
+	zxfer_try_get_effective_tmpdir() {
+		return 1
+	}
+
+	zxfer_create_private_temp_dir "zxfer_private_tmp" >"$TEST_TMPDIR/private_temp_dir.out" 2>/dev/null
+	status=$?
+
+	zxfer_source_modules_for_tests "$ZXFER_ROOT"
+
+	assertEquals "Private temp directory creation should fail when the effective temp root cannot be determined." \
+		1 "$status"
 }
 
 # shellcheck source=tests/shunit2/shunit2

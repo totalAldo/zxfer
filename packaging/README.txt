@@ -18,14 +18,17 @@ For the complete command reference, install the man page and run:
 
     man zxfer
 
-	or read man/zxfer.8 / man/zxfer.1m directly from this repository.
+You can also read man/zxfer.8 or man/zxfer.1m directly from the repository.
 
 Building the RPM
 ----------------
 
 packaging/zxfer.spec is a starting point for downstream packages, and CI
 builds it on every push (.github/workflows/packaging.yml). To build it by hand
-from a checkout, with rpmbuild installed:
+from a checkout with rpmbuild installed, run the commands below. They
+package the committed files at HEAD. Check that the spec and runtime
+version agree before building. The runtime also needs ps on the trusted
+PATH. Minimal images may need a separate package for it.
 
     version=$(sed -n 's/^Version:[[:space:]]*//p' packaging/zxfer.spec)
     mkdir -p ~/rpmbuild/SOURCES

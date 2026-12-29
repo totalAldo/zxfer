@@ -24,7 +24,7 @@ test_cleanup_child_wrapper_start_token_validates_inputs_and_preserves_shell_stat
 	glob_token_file="$TEST_TMPDIR/cleanup_child_wrapper.glob_token"
 	capture_case() {
 		ps() {
-			printf "%s\n" "  Wed * Jul 15   12:34:56 2026 "
+			printf "%s\n" "STARTED" "  Wed * Jul 15   12:34:56 2026 "
 		}
 
 		zxfer_cleanup_child_wrapper_get_process_start_token "" lstart >/dev/null
@@ -119,8 +119,8 @@ test_cleanup_child_wrapper_helpers_cover_current_shell_paths() {
 				printf "%s\n" "701 $$ child-token"
 				printf "%s\n" "702 701 grandchild-token"
 				;;
-			*" -p 701") printf "%s\n" "child-token" ;;
-			*" -p 702") printf "%s\n" "grandchild-token" ;;
+			*" -p 701") printf "STARTED\n%s\n" "child-token" ;;
+			*" -p 702") printf "STARTED\n%s\n" "grandchild-token" ;;
 			esac
 		}
 		kill() {
@@ -179,11 +179,13 @@ test_cleanup_child_wrapper_snapshot_and_getter_share_stime_header_fallback() {
 		"$(cat "$ps_log")" "LC_ALL=fr_FR"
 }
 
-test_cleanup_child_wrapper_snapshot_accepts_header_lstart_fallback() {
+test_cleanup_child_wrapper_snapshot_uses_headered_lstart_directly() {
+	ps_log="$TEST_TMPDIR/cleanup_child_wrapper.lstart_ps"
+	: >"$ps_log"
 	capture_case() {
 		ps() {
+			printf "%s\n" "$*" >>"$ps_log"
 			case "$*" in
-			*"lstart="*) return 1 ;;
 			*" lstart")
 				printf "PID PPID STARTED\n%s 1 wrapper-token\n701 %s child-token\n" "$$" "$$"
 				return 0
@@ -196,13 +198,35 @@ test_cleanup_child_wrapper_snapshot_accepts_header_lstart_fallback() {
 	}
 	zxfer_test_capture_subshell capture_case
 
-	assertEquals "Header-form lstart discovery should succeed before the stime fallback is needed." \
+	assertEquals "Header-form lstart discovery should succeed on the first ps invocation." \
 		0 "$ZXFER_TEST_CAPTURE_STATUS"
 	assertContains "Header-form lstart discovery should retain the selected identity format." \
 		"$ZXFER_TEST_CAPTURE_OUTPUT" "701	lstart:child-token"
+	assertEquals "Discovery should invoke ps once with headered lstart." \
+		"-A -o pid -o ppid -o lstart" "$(cat "$ps_log")"
+}
+
+test_cleanup_child_wrapper_rejects_partial_output_when_both_ps_probes_fail() {
+	capture_case() {
+		ps() {
+			[ "${7:-}" = stime ] || return 1
+			printf '%s\n' "PID PPID STIME" "700 1 wrapper-token" "701 700 child-token"
+			return 23
+		}
+
+		zxfer_cleanup_child_wrapper_list_descendants 700
+	}
+	zxfer_test_capture_subshell capture_case
+
+	assertEquals "Discovery should propagate the failed fallback probe's status." \
+		23 "$ZXFER_TEST_CAPTURE_STATUS"
+	assertEquals "A failed ps must not publish partial descendant records." \
+		"" "$ZXFER_TEST_CAPTURE_OUTPUT"
 }
 
 test_cleanup_child_wrapper_validated_roots_retain_matches_and_fail_closed_on_live_unknowns() {
+	roots_file="$TEST_TMPDIR/cleanup_child_wrapper.validated_roots"
+	: >"$roots_file"
 	capture_case() {
 		zxfer_cleanup_child_wrapper_get_process_start_token() {
 			case "$1" in
@@ -214,8 +238,12 @@ test_cleanup_child_wrapper_validated_roots_retain_matches_and_fail_closed_on_liv
 			[ "$2" = "0" ] && [ "$3" = "702" ]
 		}
 		ps() { printf "%s\n" " S"; }
+		zxfer_cleanup_child_wrapper_list_descendants() {
+			printf "%s\n" "$1" >"$roots_file"
+			return 0
+		}
 
-		zxfer_cleanup_child_wrapper_build_validated_descendant_roots \
+		zxfer_cleanup_child_wrapper_extend_stopped_descendant_records \
 			"701	lstart:matching-token
 702	lstart:unavailable-token"
 	}
@@ -225,7 +253,7 @@ test_cleanup_child_wrapper_validated_roots_retain_matches_and_fail_closed_on_liv
 		1 "$ZXFER_TEST_CAPTURE_STATUS"
 	# Compare the whole line: the shell's own PID leads it and may contain 702.
 	assertEquals "Only the wrapper and the matching identity may be refresh roots; the unreadable one must not." \
-		"$$ 701" "$ZXFER_TEST_CAPTURE_OUTPUT"
+		"$$ 701" "$(cat "$roots_file")"
 }
 
 test_cleanup_child_wrapper_signal_treats_exited_signal_race_as_success() {
@@ -276,9 +304,15 @@ test_cleanup_child_wrapper_signal_fails_closed_for_live_unverifiable_or_unsignal
 			zxfer_cleanup_child_wrapper_signal_descendant_records "$record" TERM
 			printf "%s=%s\n" "${record%%	*}" "$?"
 		done
-		roots=$(zxfer_cleanup_child_wrapper_build_validated_descendant_roots \
-			"$empty_token_record")
-		printf "roots=<%s> roots_status=%s\n" "$roots" "$?"
+		roots_capture="$TEST_TMPDIR/cleanup_child_wrapper.empty_token_roots"
+		zxfer_cleanup_child_wrapper_list_descendants() {
+			printf "%s\n" "$1" >"$roots_capture"
+			return 0
+		}
+		zxfer_cleanup_child_wrapper_extend_stopped_descendant_records \
+			"$empty_token_record"
+		roots_status=$?
+		printf "roots=<%s> roots_status=%s\n" "$(cat "$roots_capture")" "$roots_status"
 	}
 	zxfer_test_capture_subshell capture_case
 
@@ -301,9 +335,11 @@ test_cleanup_child_wrapper_signal_fails_closed_for_live_unverifiable_or_unsignal
 
 test_cleanup_child_wrapper_extend_stopped_records_publishes_validated_work_after_failures() {
 	capture_case() {
-		zxfer_cleanup_child_wrapper_build_validated_descendant_roots() {
-			printf "%s\n" "$$"
-			return 37
+		zxfer_cleanup_child_wrapper_verify_record() {
+			case "$1" in
+			700) return 0 ;;
+			*) return 2 ;;
+			esac
 		}
 		zxfer_cleanup_child_wrapper_list_descendants() {
 			printf "%s\n" "701	lstart:fresh-token"
@@ -312,29 +348,66 @@ test_cleanup_child_wrapper_extend_stopped_records_publishes_validated_work_after
 			return 41
 		}
 
-		zxfer_cleanup_child_wrapper_extend_stopped_descendant_records ""
+		zxfer_cleanup_child_wrapper_extend_stopped_descendant_records \
+			"799	lstart:unverifiable-token"
 		printf "first_status=%s\n" "$?"
 		printf "first_records=<%s>\n" "$g_zxfer_cleanup_wrapper_extended_records"
 
-		zxfer_cleanup_child_wrapper_build_validated_descendant_roots() {
-			printf "%s\n" "$$ 700"
-		}
 		zxfer_cleanup_child_wrapper_extend_stopped_descendant_records \
-			"700	lstart:retained-token"
+			"700	lstart:retained-token
+700	lstart:retained-token"
 		printf "second_status=%s\n" "$?"
 		printf "second_records=<%s>\n" "$g_zxfer_cleanup_wrapper_extended_records"
 	}
 	zxfer_test_capture_subshell capture_case
 
 	assertContains "Refresh should preserve the first identity-validation failure." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "first_status=37"
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "first_status=1"
 	assertContains "Refresh should publish independently discovered records after an earlier validation failure." \
-		"$ZXFER_TEST_CAPTURE_OUTPUT" "first_records=<701	lstart:fresh-token>"
+		"$ZXFER_TEST_CAPTURE_OUTPUT" "first_records=<799	lstart:unverifiable-token
+701	lstart:fresh-token>"
 	assertContains "Refresh should surface a STOP failure when prior validation succeeded." \
 		"$ZXFER_TEST_CAPTURE_OUTPUT" "second_status=41"
-	assertContains "Refresh should retain old and newly discovered validated records for later KILL attempts." \
+	assertContains "Refresh should retain deduplicated old and newly discovered records for later KILL attempts." \
 		"$ZXFER_TEST_CAPTURE_OUTPUT" "second_records=<700	lstart:retained-token
 701	lstart:fresh-token>"
+}
+
+test_cleanup_child_wrapper_on_signal_deduplicates_descendants_across_refresh_passes() {
+	signal_log="$TEST_TMPDIR/cleanup_child_wrapper.dedup_signals"
+	pass_file="$TEST_TMPDIR/cleanup_child_wrapper.dedup_pass"
+	: >"$signal_log"
+	printf '0\n' >"$pass_file"
+	capture_case() {
+		zxfer_cleanup_child_wrapper_list_descendants() {
+			l_test_pass=$(($(cat "$pass_file") + 1))
+			printf '%s\n' "$l_test_pass" >"$pass_file"
+			if [ "$l_test_pass" -eq 1 ]; then
+				printf "701\tlstart:tok1\n"
+			else
+				printf "702\tlstart:tok2\n701\tlstart:tok1\n"
+			fi
+		}
+		zxfer_cleanup_child_wrapper_get_process_start_token() {
+			case "$1" in
+			701) printf "lstart:tok1\n" ;;
+			702) printf "lstart:tok2\n" ;;
+			*) return 1 ;;
+			esac
+		}
+		zxfer_cleanup_child_wrapper_abort_grace_wait() { :; }
+		kill() {
+			printf "%s:%s\n" "$2" "$3" >>"$signal_log"
+			return 0
+		}
+		zxfer_cleanup_child_wrapper_on_signal
+	}
+	zxfer_test_capture_subshell capture_case
+
+	assertEquals "Deduplicated teardown should exit with status 143." \
+		143 "$ZXFER_TEST_CAPTURE_STATUS"
+	assertEquals "Each unique surviving descendant should be KILLed exactly once." \
+		"1|1" "$(grep -c '^KILL:701$' "$signal_log")|$(grep -c '^KILL:702$' "$signal_log")"
 }
 
 test_cleanup_child_wrapper_on_signal_terms_kills_and_reaps_before_exiting_143() {
@@ -371,6 +444,7 @@ waited:4242" "$(cat "$marker_file")"
 
 test_cleanup_child_wrapper_list_descendants_preserves_awk_failures() {
 	capture_case() {
+		g_cmd_awk=""
 		ps() {
 			printf "%s\n" "$$ 1 wrapper-token" "701 $$ child-token"
 		}
@@ -385,6 +459,41 @@ test_cleanup_child_wrapper_list_descendants_preserves_awk_failures() {
 
 	assertContains "Cleanup child wrapper descendant discovery must not let sort mask an awk failure." \
 		"$ZXFER_TEST_CAPTURE_OUTPUT" "status=41"
+}
+
+test_cleanup_child_wrapper_list_descendants_uses_c_locale_g_cmd_awk_and_skips_sort_when_empty() {
+	l_awk_log="$TEST_TMPDIR/cleanup_child_wrapper.awk_env"
+	l_fake_awk="$TEST_TMPDIR/cleanup_child_wrapper_fake_awk"
+	l_real_awk=$(command -v awk)
+	: >"$l_awk_log"
+	cat >"$l_fake_awk" <<EOF
+#!/bin/sh
+printf 'LC_ALL=%s\n' "\${LC_ALL:-unset}" >>"$l_awk_log"
+exec "$l_real_awk" "\$@"
+EOF
+	chmod +x "$l_fake_awk"
+
+	capture_case() {
+		LC_ALL=POSIX
+		export LC_ALL
+		g_cmd_awk=$l_fake_awk
+		ps() {
+			printf '%s\n' "$$ 1 wrapper-token"
+		}
+		sort() {
+			printf 'unexpected sort\n' >&2
+			return 99
+		}
+
+		l_empty_out=$(zxfer_cleanup_child_wrapper_list_descendants)
+		printf 'status=%s out=<%s>\n' "$?" "$l_empty_out"
+	}
+	zxfer_test_capture_subshell capture_case
+
+	assertEquals "Empty descendant sets should return 0 with no output and skip sort." \
+		"status=0 out=<>" "$ZXFER_TEST_CAPTURE_OUTPUT"
+	assertEquals "Descendant discovery should invoke g_cmd_awk under LC_ALL=C." \
+		"LC_ALL=C" "$(cat "$l_awk_log")"
 }
 
 # A descendant that exited while its parent was stopped is a zombie. illumos
@@ -407,12 +516,18 @@ test_cleanup_child_wrapper_treats_an_exited_descendant_with_a_changed_token_as_s
 				[ "$2" = "s=" ] || return 1
 				printf "%s\n" "Z"
 			}
+			roots_file="$TEST_TMPDIR/cleanup_child_wrapper.zombie_roots"
+			zxfer_cleanup_child_wrapper_list_descendants() {
+				printf "%s\n" "$1" >"$roots_file"
+				return 0
+			}
 			zxfer_cleanup_child_wrapper_signal_descendant_records \
 				"701	stime:17:19:22" KILL
 			printf "signal_status=%s\n" "$?"
-			roots=$(zxfer_cleanup_child_wrapper_build_validated_descendant_roots \
-				"701	stime:17:19:22")
-			printf "roots=<%s> roots_status=%s\n" "$roots" "$?"
+			zxfer_cleanup_child_wrapper_extend_stopped_descendant_records \
+				"701	stime:17:19:22"
+			roots_status=$?
+			printf "roots=<%s> roots_status=%s\n" "$(cat "$roots_file")" "$roots_status"
 		}
 		zxfer_test_capture_subshell capture_case
 
@@ -466,7 +581,9 @@ test_cleanup_child_wrapper_pid_is_running_tells_a_real_zombie_from_a_live_proces
 test_cleanup_child_wrapper_on_signal_aborts_known_child_when_discovery_fails() {
 	marker_file="$TEST_TMPDIR/cleanup_child_wrapper.discovery_failure"
 	capture_case() {
-		zxfer_cleanup_child_wrapper_list_descendants() {
+		ps() {
+			# A truncated listing can include the wrapper but omit its child.
+			printf '%s\n' "$$ 1 wrapper-token"
 			return 37
 		}
 		zxfer_cleanup_child_wrapper_abort_grace_wait() { :; }
@@ -714,6 +831,48 @@ test_cleanup_child_wrapper_signal_kills_term_resistant_direct_child() {
 		143 "$wrapper_status"
 	assertFalse "Wrapper teardown must not leak a TERM-resistant direct child." \
 		"kill -s 0 '$child_pid' 2>/dev/null"
+}
+
+test_cleanup_child_wrapper_record_loops_survive_set_e_after_exited_descendant() {
+	signal_log="$TEST_TMPDIR/cleanup_child_wrapper.sete_signals"
+	: >"$signal_log"
+	capture_case() {
+		set -e
+		zxfer_cleanup_child_wrapper_get_process_start_token() {
+			case "$1" in
+			702) printf '%s\n' "lstart:live-token" ;;
+			*) return 1 ;;
+			esac
+		}
+		kill() {
+			if [ "$2" = "0" ]; then
+				[ "$3" = "702" ]
+				return "$?"
+			fi
+			printf 'signal:%s:%s\n' "$2" "$3" >>"$signal_log"
+			return 0
+		}
+		ps() { printf '%s\n' " S"; }
+
+		roots_file="$TEST_TMPDIR/cleanup_child_wrapper.sete_roots"
+		zxfer_cleanup_child_wrapper_list_descendants() {
+			printf "%s\n" "$1" >"$roots_file"
+			return 0
+		}
+		records="701	lstart:exited-token
+702	lstart:live-token"
+		zxfer_cleanup_child_wrapper_signal_descendant_records "$records" TERM
+		zxfer_cleanup_child_wrapper_extend_stopped_descendant_records "$records"
+		printf 'roots=<%s>\n' "$(cat "$roots_file")"
+	}
+	zxfer_test_capture_subshell capture_case
+
+	assertEquals "Descendant record loops must not abort under set -e when an earlier PID already exited." \
+		0 "$ZXFER_TEST_CAPTURE_STATUS"
+	assertEquals "Live descendants after an exited record must still be signalled under set -e." \
+		"signal:TERM:702" "$(cat "$signal_log")"
+	assertEquals "Validated roots after an exited record must still include live matches under set -e." \
+		"roots=<$$ 702>" "$ZXFER_TEST_CAPTURE_OUTPUT"
 }
 
 # shellcheck source=tests/shunit2/shunit2

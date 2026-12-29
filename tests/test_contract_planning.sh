@@ -31,8 +31,7 @@ test_recursive_discovery_pins_guid_identity_listings() {
 
 	planning_run_recursive "$FIXTURE_DIR/incremental"
 	l_run_status=$?
-	assertEquals "recursive run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "recursive run should exit 0" 0 "$l_run_status"
 
 	planning_assert_log_has_line \
 		"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_SOURCE_ROOT"
@@ -48,7 +47,7 @@ test_recursive_verbose_delta_lists_missing_snapshots_and_respects_excludes() {
 	planning_setup_env
 	planning_run_recursive "$FIXTURE_DIR/incremental" -v -x child1
 	l_run_status=$?
-	assertEquals "Verbose replication must succeed; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "Verbose replication must succeed" 0 "$l_run_status"
 	assertTrue "-v must list the source snapshot identities behind the count" \
 		"grep -Fqx 'Recursive source snapshots absent from destination (name/GUID):' '$CASE_DIR/zxfer.stdout'"
 	while IFS="$ZXFER_TAB" read -r l_snapshot_name l_snapshot_guid; do
@@ -83,10 +82,8 @@ test_verbose_explains_old_missing_snapshots_without_backfilling_them() {
 		esac
 		planning_run_recursive "$STATE_DIR" "$@"
 		l_run_status=$?
-		assertEquals "An older gap must remain a safe no-send run [mode:$l_gap_mode]; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-			0 "$l_run_status"
-		planning_assert_no_mutations
-		planning_assert_no_send_receive
+		blackbox_assert_status "An older gap must remain a safe no-send run [mode:$l_gap_mode]" 0 "$l_run_status"
+		planning_assert_no_changes
 		if [ "$l_gap_mode" = quiet ]; then
 			assertFalse "Quiet mode must not print skip reasons." "[ -s '$CASE_DIR/zxfer.stdout' ]"
 			continue
@@ -107,7 +104,7 @@ test_verbose_explains_an_old_gap_while_transferring_newer_snapshots() {
 	done
 	planning_run_recursive "$STATE_DIR" -v
 	l_run_status=$?
-	assertEquals "The newer snapshots must still transfer; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "The newer snapshots must still transfer" 0 "$l_run_status"
 	assertTrue "-v must explain the skipped older snapshot using the actual shared anchor." \
 		"grep -Fq '$ZXFER_MOCKBIN_SOURCE_ROOT@snap1 (GUID: 1000000001000000007): before newest common snapshot $ZXFER_MOCKBIN_SOURCE_ROOT@snap2 (GUID: 1000000002000000007)' '$CASE_DIR/zxfer.stdout'"
 	planning_assert_log_has_line "send -I $ZXFER_MOCKBIN_SOURCE_ROOT@snap2 $ZXFER_MOCKBIN_SOURCE_ROOT@snap3"
@@ -147,8 +144,7 @@ test_identical_source_and_destination_is_a_proven_noop() {
 	mkdir -m 700 "$CASE_DIR/runtime" || return 1
 	TMPDIR="$CASE_DIR/runtime" planning_run_recursive "$FIXTURE_DIR/noop"
 	l_run_status=$?
-	assertEquals "no-op replication should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "no-op replication should exit 0" 0 "$l_run_status"
 
 	assertTrue "no-op run must still have performed discovery" "[ -s '$ZFS_LOG' ]"
 	planning_assert_log_has_line \
@@ -163,10 +159,22 @@ test_identical_source_and_destination_is_a_proven_noop() {
 		"grep -Fxq 'list -H $ZXFER_MOCKBIN_DEST_MAPPED_ROOT' '$ZFS_LOG'"
 	assertEquals "The proven no-op must remove its complete run-private scratch tree at exit." \
 		"" "$(find "$CASE_DIR/runtime" ! -path "$CASE_DIR/runtime" -print)"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 	assertFalse "existing datasets must not get a creation-attempt notice" \
 		"grep -Fq 'attempting creation before continuing recursive replication.' '$CASE_DIR/zxfer.stderr'"
+
+	# A -d -g clean no-op must keep the exact same 2 fast-stat name,guid
+	# listings (OpenZFS ZFS_ITER_SIMPLE) with zero creation queries.
+	: >"$ZFS_LOG"
+	planning_run_recursive "$FIXTURE_DIR/noop" -d -g 30
+	blackbox_assert_status "-d -g clean no-op should exit 0" 0 "$?"
+	planning_assert_log_has_line \
+		"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
+	assertEquals "a -d -g clean no-op must still cost only the two fast-stat proof listings" \
+		2 "$(wc -l <"$ZFS_LOG" | tr -d ' ')"
+	assertFalse "a -d -g clean no-op must never request creation epochs" \
+		"grep -q 'creation' '$ZFS_LOG'"
+	planning_assert_no_mutations
 }
 
 # Invariant (current dry-run contract, pinned 2026-06): -n issues ZERO zfs
@@ -179,8 +187,7 @@ test_incremental_dryrun_issues_zero_zfs_argv_and_renders_no_plan() {
 
 	planning_run_recursive "$FIXTURE_DIR/incremental" -n
 	l_run_status=$?
-	assertEquals "dry run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "dry run should exit 0" 0 "$l_run_status"
 	assertFalse "dry run must not invoke zfs at all" "[ -s '$ZFS_LOG' ]"
 	assertFalse "dry run renders no plan on stdout without -V" \
 		"[ -s '$CASE_DIR/zxfer.stdout' ]"
@@ -217,31 +224,25 @@ test_source_snapshot_listing_failure_fails_closed() {
 	planning_run_recursive "$STATE_DIR"
 	assertEquals "source listing failure should preserve zfs exit status" 2 $?
 
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 	planning_assert_failure_report "snapshot discovery" \
 		"Failed to retrieve snapshots from the source"
 
 	: >"$ZFS_LOG"
-	mkdir -p "$CASE_DIR/fail_calls" || fail "Unable to create the fault counter."
 	(
-		MOCK_FAIL_TOOL=zfs
-		MOCK_FAIL_CALL=1
-		MOCK_FAIL_DIR="$CASE_DIR/fail_calls"
-		MOCK_FAIL_MATCH="list -Hr -o name,guid -s creation -t snapshot $ZXFER_MOCKBIN_SOURCE_ROOT"
-		MOCK_FAIL_STDERR="cannot iterate filesystems: I/O error"
 		ZXFER_UNSAFE_FAILURE_REPORT_COMMANDS=1
-		export MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH \
-			MOCK_FAIL_STDERR ZXFER_UNSAFE_FAILURE_REPORT_COMMANDS
-		planning_run_recursive "$FIXTURE_DIR/incremental"
+		export ZXFER_UNSAFE_FAILURE_REPORT_COMMANDS
+		blackbox_run_with_fault zfs 1 \
+			"list -Hr -o name,guid -s creation -t snapshot $ZXFER_MOCKBIN_SOURCE_ROOT" \
+			"" "cannot iterate filesystems: I/O error" \
+			planning_run_recursive "$FIXTURE_DIR/incremental"
 	)
 	assertEquals "a failed listing with stderr keeps its status" 1 $?
 	planning_assert_failure_report "snapshot discovery" \
 		"Failed to retrieve snapshots from the source: cannot iterate filesystems: I/O error"
 	assertTrue "the report must name the failed listing as its last command; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
 		"grep '^last_command: ' '$CASE_DIR/zxfer.stderr' | grep -Fq \"'list' '-Hr' '-o' 'name,guid' '-s' 'creation' '-t' 'snapshot' '$ZXFER_MOCKBIN_SOURCE_ROOT'\""
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant: an operational destination existence-check failure (non-zero
@@ -259,8 +260,7 @@ test_destination_existence_check_operational_failure_fails_closed() {
 	planning_run_recursive "$STATE_DIR"
 	assertEquals "destination existence failure should exit 1" 1 $?
 
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 	planning_assert_failure_report "snapshot discovery" \
 		"Failed to determine whether destination dataset [$ZXFER_MOCKBIN_DEST_MAPPED_ROOT] exists"
 }
@@ -277,8 +277,7 @@ test_destination_snapshot_listing_failure_fails_closed() {
 	assertEquals "destination snapshot listing failure should preserve zfs exit status" \
 		2 $?
 
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 	planning_assert_failure_report "snapshot discovery" \
 		"Failed to retrieve snapshot list from the destination."
 }
@@ -298,8 +297,7 @@ test_only_datasets_changed_by_this_run_are_listed_again() {
 
 	planning_run_recursive "$FIXTURE_DIR/incremental"
 	l_run_status=$?
-	assertEquals "incremental replication should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "incremental replication should exit 0" 0 "$l_run_status"
 	planning_assert_no_mutations
 
 	assertFalse "a successful destination listing needs no separate existence check" \
@@ -326,8 +324,7 @@ test_only_datasets_changed_by_this_run_are_listed_again() {
 	planning_make_destination_diverged_until_receive
 	planning_run_recursive "$STATE_DIR" -d -F
 	l_run_status=$?
-	assertEquals "diverged -d -F run should converge and exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "diverged -d -F run should converge and exit 0" 0 "$l_run_status"
 
 	l_relist_key="list -H -d 1 -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	assertEquals "the changed root is listed at depth 1 twice: the pre-send re-plan and the post-receive check" \
@@ -369,8 +366,7 @@ test_same_name_divergent_guid_fails_closed_without_d_and_f() {
 		# to full creation-order discovery instead of declaring a clean no-op.
 		planning_assert_log_has_line \
 			"list -Hr -o name,guid -s creation -t snapshot $ZXFER_MOCKBIN_SOURCE_ROOT"
-		planning_assert_no_mutations
-		planning_assert_no_send_receive
+		planning_assert_no_changes
 		planning_assert_failure_report "divergence reconciliation" \
 			"Destination dataset [$ZXFER_MOCKBIN_DEST_MAPPED_ROOT] has diverged from source dataset [$ZXFER_MOCKBIN_SOURCE_ROOT]"
 		assertTrue "the fail-closed error should state the -d -F remediation [flags:$l_guiddiv_flags]" \
@@ -397,8 +393,7 @@ test_divergence_with_d_and_f_warns_and_converges() {
 
 	planning_run_recursive "$STATE_DIR" -d -F
 	l_run_status=$?
-	assertEquals "diverged -d -F run should converge and exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "diverged -d -F run should converge and exit 0" 0 "$l_run_status"
 
 	assertTrue "the always-on divergence warning must name the diverged dataset and count" \
 		"grep -q 'WARNING: destination dataset \[$ZXFER_MOCKBIN_DEST_MAPPED_ROOT\] has 1 snapshot' '$CASE_DIR/zxfer.stderr'"
@@ -431,8 +426,7 @@ test_divergence_very_verbose_reports_transparency_line_and_counter() {
 
 	planning_run_recursive "$STATE_DIR" -V -d -F
 	l_run_status=$?
-	assertEquals "-V diverged -d -F run should still exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-V diverged -d -F run should still exit 0" 0 "$l_run_status"
 
 	assertTrue "-V planning should report the diverged dataset's transparency line" \
 		"grep -Fq '; diverged destination snapshots: 1.' '$CASE_DIR/zxfer.stderr'"
@@ -444,8 +438,7 @@ test_divergence_very_verbose_reports_transparency_line_and_counter() {
 	# of them carries a name-match/guid-mismatch snapshot.
 	planning_run_recursive "$FIXTURE_DIR/incremental" -V
 	l_run_status=$?
-	assertEquals "-V incremental run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-V incremental run should exit 0" 0 "$l_run_status"
 	assertEquals "every planned in-sync dataset should report a zero diverged count" \
 		3 "$(grep -cF '; diverged destination snapshots: 0.' "$CASE_DIR/zxfer.stderr")"
 	assertTrue "an unwarned run should report a zero diverged counter" \
@@ -490,8 +483,7 @@ test_delete_option_dryrun_issues_zero_zfs_argv() {
 
 	planning_run_recursive "$STATE_DIR" -d -n
 	l_run_status=$?
-	assertEquals "-d dry run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-d dry run should exit 0" 0 "$l_run_status"
 	assertFalse "-d dry run must not invoke zfs at all" "[ -s '$ZFS_LOG' ]"
 	assertFalse "-d dry run renders no destroy plan on stdout" \
 		"[ -s '$CASE_DIR/zxfer.stdout' ]"
@@ -509,8 +501,7 @@ test_delete_option_live_destroys_only_extra_destination_snapshot() {
 
 	planning_run_recursive "$STATE_DIR" -v -d
 	l_run_status=$?
-	assertEquals "-d live run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-d live run should exit 0" 0 "$l_run_status"
 
 	planning_assert_log_has_line \
 		"MUTATE destroy $ZXFER_MOCKBIN_DEST_MAPPED_ROOT@snap9"
@@ -518,7 +509,11 @@ test_delete_option_live_destroys_only_extra_destination_snapshot() {
 		"$(grep -c '^MUTATE ' "$ZFS_LOG")"
 	assertFalse "an up-to-date destination must not be sent to" \
 		"grep -q '^send ' '$ZFS_LOG'"
-	assertTrue "deletion planning should query candidate creation times" \
+	planning_assert_log_has_line \
+		"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
+	assertFalse "recursive destination discovery must never request creation (preserves OpenZFS ZFS_ITER_SIMPLE)" \
+		"grep -q '^list .*,creation' '$ZFS_LOG'"
+	assertTrue "deletion planning should lazily query candidate creation times" \
 		"grep -q '^get -H -o name,value -p creation $ZXFER_MOCKBIN_DEST_MAPPED_ROOT@' '$ZFS_LOG'"
 	assertTrue "-v must identify the extra snapshot using its actual destination path" \
 		"grep -Fqx '  $ZXFER_MOCKBIN_DEST_MAPPED_ROOT@snap9 (GUID: 9999900009000000007)' '$CASE_DIR/zxfer.stdout'"
@@ -547,7 +542,7 @@ test_recursive_target_only_datasets_do_not_block_synchronization() {
 			;;
 		grandfather) set -- -d -g 1 ;;
 		remote)
-			planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
+			zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
 				fail "Unable to write socket-aware mock ssh."
 			set -- -d -O localhost -T localhost
 			;;
@@ -560,7 +555,7 @@ test_recursive_target_only_datasets_do_not_block_synchronization() {
 		)
 		l_target_only_status=$?
 		unset MOCK_SSH_LOG
-		assertEquals "target-only datasets must not block [$l_target_only_mode]; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_target_only_status"
+		blackbox_assert_status "target-only datasets must not block [$l_target_only_mode]" 0 "$l_target_only_status"
 		assertFalse "no work may target either target-only dataset [$l_target_only_mode]" \
 			"grep -Fq 'aaa-target-only' '$ZFS_LOG'"
 		for l_target_only_suffix in "" /child1 /child2; do
@@ -602,8 +597,7 @@ test_recursive_delete_source_dataset_inventory_fails_closed() {
 		planning_run_recursive "$STATE_DIR" -d
 		assertEquals "bad inventory must fail closed [$l_delete_inventory_case]" "$l_delete_inventory_status" $?
 		planning_assert_failure_report "snapshot discovery" "$l_delete_inventory_message"
-		planning_assert_no_mutations
-		planning_assert_no_send_receive
+		planning_assert_no_changes
 	done
 }
 
@@ -615,19 +609,15 @@ test_recursive_delete_source_dataset_inventory_fails_closed() {
 test_delete_without_force_never_rolls_back_before_a_send() {
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/incremental" delete_newer
-	planning_add_extra_destination_snapshot
 	# The destination-only @snap9 is newer than the root's anchor @snap2.
-	printf '%s@snap2\t1700000002\n%s@snap9\t1700000009\n' \
-		"$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
-		>"$STATE_DIR/dst_creation.list" ||
-		fail "Unable to write the creation-time fixture."
+	planning_add_extra_destination_snapshot "" snap9 1700000009 snap2 1700000002
 	l_newer_destroy="MUTATE destroy $ZXFER_MOCKBIN_DEST_MAPPED_ROOT@snap9"
 	l_newer_rollback="MUTATE rollback -r $ZXFER_MOCKBIN_DEST_MAPPED_ROOT@snap2"
 	l_newer_root_send="send -I $ZXFER_MOCKBIN_SOURCE_ROOT@snap2 $ZXFER_MOCKBIN_SOURCE_ROOT@snap3"
 
 	planning_run_recursive "$STATE_DIR" -d
 	l_run_status=$?
-	assertEquals "-d run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-d run should exit 0" 0 "$l_run_status"
 	planning_assert_log_has_line "$l_newer_destroy"
 	assertEquals "without -F the destroy is the only mutation" \
 		1 "$(grep -c '^MUTATE ' "$ZFS_LOG")"
@@ -639,7 +629,7 @@ test_delete_without_force_never_rolls_back_before_a_send() {
 	: >"$ZFS_LOG"
 	planning_run_recursive "$STATE_DIR" -d -F
 	l_run_status=$?
-	assertEquals "-d -F run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-d -F run should exit 0" 0 "$l_run_status"
 	planning_assert_log_has_line "$l_newer_destroy"
 	planning_assert_log_has_line "$l_newer_rollback"
 	assertEquals "with -F the destroy and one rollback are the only mutations" \
@@ -650,49 +640,97 @@ test_delete_without_force_never_rolls_back_before_a_send() {
 		"[ '${l_newer_send_line:-0}' -gt '${l_newer_rollback_line:-0}' ] && [ '${l_newer_rollback_line:-0}' -gt 0 ]"
 }
 
-# Invariant: a -j 2 incremental run through the supervision-lite background
-# job layer completes every per-dataset receive, exits 0, and leaves neither
-# job processes nor per-job control files behind. The scheduling order itself
-# (destination-ancestry serialization) is pinned by the send/receive unit
-# suite; this pins the externally observable outcome.
-test_parallel_jobs_incremental_completes_all_receives_without_leftovers() {
-	planning_setup_parallel_jobs_env paralleljobs
-
-	TMPDIR="$JOB_TMP_DIR" planning_run_recursive "$STATE_DIR" -j 2
-	l_run_status=$?
-	assertEquals "-j 2 incremental replication should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
-	planning_assert_no_mutations
-
-	for l_parjobs_suffix in "" /child1 /child2; do
-		planning_assert_log_has_line \
-			"receive $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_parjobs_suffix"
-	done
-	assertEquals "every dataset missing the newest snapshot should be sent exactly once" \
-		3 "$(grep -c '^send ' "$ZFS_LOG")"
-	planning_assert_no_parallel_job_leftovers
-	return 0
+# Purpose: Stage two sibling deletes with a shared snapshot and a newer
+# @extra each. A combined initial get sees the original times for both.
+# After child1's delete, the second get returns child2's changed state.
+# Usage: planning_setup_sibling_deletes SOURCE_COUNT DEST_COUNT SECOND_GET_STATUS
+planning_setup_sibling_deletes() {
+	planning_setup_env
+	STATE_DIR="$CASE_DIR/sibling_deletes"
+	zxfer_mockbin_write_fixture_state_dir "$STATE_DIR" 2 "$1" "$2" || return 1
+	l_first="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1"
+	l_second="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child2"
+	l_get_creation="get -H -o name,value -p creation"
+	# Only the initial recursive listing includes the two deletion targets.
+	printf '%s@extra\t91\n%s@extra\t92\n' "$l_first" "$l_second" >>"$STATE_DIR/dst_snapshots.list"
+	for l_sibling in "$l_first" "$l_second"; do
+		printf '%s@snap%s\t200\n%s@extra\t300\n' "$l_sibling" "$2" "$l_sibling"
+	done >"$STATE_DIR/before.list"
+	blackbox_prepend_manifest_rule \
+		"$l_get_creation *	before.list	0	once" \
+		"$l_get_creation *	changed.list	$3" \
+		"list -H $ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child*	dst_exists.list	0"
 }
 
-# Invariant: -j 3 on the incremental fixture runs every per-dataset receive
-# exactly once, exits 0, and leaves no job processes or control files.
-test_parallel_jobs_three_completes_every_receive_exactly_once() {
-	planning_setup_parallel_jobs_env paralleljobs3
-
-	TMPDIR="$JOB_TMP_DIR" planning_run_recursive "$STATE_DIR" -j 3
-	l_run_status=$?
-	assertEquals "-j 3 incremental replication should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
-	planning_assert_no_mutations
-
-	for l_parjobs3_suffix in "" /child1 /child2; do
-		assertEquals "receive of $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_parjobs3_suffix must run exactly once" \
-			1 "$(grep -cx "receive $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_parjobs3_suffix" "$ZFS_LOG")"
+# Child2's common snapshot can expire between sibling deletes. Removing
+# its last remaining snapshot would cause a -F seed. Even a successful
+# get must supply both the common and candidate creation times.
+test_recursive_delete_stops_on_incomplete_creation_times_for_a_later_sibling() {
+	for l_drift in failed missing_common missing_candidate; do
+		l_get_status=0
+		[ "$l_drift" != failed ] || l_get_status=73
+		planning_setup_sibling_deletes 1 1 "$l_get_status" || return 1
+		l_expected_status=1
+		if [ "$l_drift" = missing_candidate ]; then
+			printf '%s@snap1\t200\n' "$l_second" >"$STATE_DIR/changed.list"
+			l_error="Couldn't determine creation time for destination snapshot $l_second@extra."
+		else
+			printf '%s@extra\t300\n' "$l_second" >"$STATE_DIR/changed.list"
+			: >"$STATE_DIR/dst_d1_2.list"
+			l_error="Couldn't determine creation time for common destination snapshot $l_second@snap1."
+			if [ "$l_drift" = failed ]; then
+				l_expected_status=$l_get_status
+				l_error="Failed to query destination snapshot creation times"
+			fi
+		fi
+		: >"$ZFS_LOG"
+		planning_run_recursive "$STATE_DIR" -d
+		blackbox_assert_status "The child2 get must stop -d [$l_drift]" "$l_expected_status" "$?"
+		planning_assert_failure_report replication "$l_error"
+		assertEquals "Recheck child2 after child1's destroy and leave it untouched [$l_drift]" \
+			"MUTATE destroy $l_first@extra
+$l_get_creation $l_second@snap1 $l_second@extra" "$(grep -E '^(MUTATE |get .*child2@)' "$ZFS_LOG")"
+		planning_assert_no_send_receive
 	done
-	assertEquals "every dataset missing the newest snapshot should be sent exactly once" \
-		3 "$(grep -c '^send ' "$ZFS_LOG")"
-	planning_assert_no_parallel_job_leftovers
-	return 0
+}
+
+test_recursive_delete_refreshes_rollback_eligibility_for_each_sibling() {
+	planning_setup_sibling_deletes 3 2 0 || return 1
+	# On child2 an older snapshot (@snap1) replaces @extra before destroy.
+	# @snap2 remains the anchor and @snap3 still needs an incremental send.
+	printf '%s@snap2\t200\n%s@extra\t100\n' "$l_second" "$l_second" >"$STATE_DIR/changed.list"
+	grep '@snap2' "$STATE_DIR/dst_d1_2.list" >"$STATE_DIR/remaining.list" || return 1
+	mv "$STATE_DIR/remaining.list" "$STATE_DIR/dst_d1_2.list" || return 1
+
+	planning_run_recursive "$STATE_DIR" -d -F
+	blackbox_assert_status "Both siblings should replicate" 0 "$?"
+	assertEquals "Only child1 deleted a snapshot newer than its anchor" \
+		"MUTATE destroy $l_first@extra
+MUTATE rollback -r $l_first@snap2
+$l_get_creation $l_second@snap2 $l_second@extra
+MUTATE destroy $l_second@extra" "$(grep -E '^(MUTATE |get .*child2@)' "$ZFS_LOG")"
+	planning_assert_log_has_line "send -I $ZXFER_MOCKBIN_SOURCE_ROOT/child2@snap2 $ZXFER_MOCKBIN_SOURCE_ROOT/child2@snap3"
+}
+
+# Invariant: -j 2 and -j 3 incremental runs through the supervision-lite
+# background job layer complete every per-dataset receive once, exit 0, and
+# leave neither job processes nor per-job control files behind.
+test_parallel_jobs_incremental_completes_all_receives_without_leftovers() {
+	for l_parjobs_count in 2 3; do
+		planning_setup_parallel_jobs_env "paralleljobs$l_parjobs_count"
+		: >"$ZFS_LOG"
+		TMPDIR="$JOB_TMP_DIR" planning_run_recursive "$STATE_DIR" -j "$l_parjobs_count"
+		l_run_status=$?
+		blackbox_assert_status "-j $l_parjobs_count incremental replication should exit 0" 0 "$l_run_status"
+		planning_assert_no_mutations
+		for l_parjobs_suffix in "" /child1 /child2; do
+			assertEquals "receive of $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_parjobs_suffix must run exactly once [-j $l_parjobs_count]" \
+				1 "$(grep -cx "receive $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_parjobs_suffix" "$ZFS_LOG")"
+		done
+		assertEquals "every dataset missing the newest snapshot should be sent exactly once [-j $l_parjobs_count]" \
+			3 "$(grep -c '^send ' "$ZFS_LOG")"
+		planning_assert_no_parallel_job_leftovers
+	done
 }
 
 # Invariant: a background receive that exits non-zero under -j 2 fails the
@@ -790,18 +828,17 @@ test_parallel_jobs_term_tears_down_jobs_and_removes_run_tmp_root() {
 
 # Invariant: with -j 3, ancestor/descendant destinations are serialized: no
 # child receive starts until the parent receive (dstpool/back/data) has
-# ended. The parent receive is held open for a second, so a child launched
+# ended. The parent receive is held open briefly, so a child launched
 # alongside it would log its receive before the parent's END line. Both the
 # replication ready queue and the send-job scheduler defer a conflicting
 # child, so this fails only when neither does.
 test_parallel_jobs_child_receive_starts_after_parent_receive_ends() {
 	planning_setup_parallel_jobs_env paralleljobsorder
-	planning_delay_canned_zfs_receive "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" 1
+	planning_delay_canned_zfs_receive "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" 0.4
 
 	TMPDIR="$JOB_TMP_DIR" planning_run_recursive "$STATE_DIR" -j 3
 	l_run_status=$?
-	assertEquals "-j 3 incremental replication should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-j 3 incremental replication should exit 0" 0 "$l_run_status"
 
 	l_parjobsorder_parent_end=$(planning_log_line_number \
 		"END receive $ZXFER_MOCKBIN_DEST_MAPPED_ROOT")
@@ -829,7 +866,7 @@ test_parallel_jobs_keep_dataset_names_with_spaces_whole_locally_and_over_origin(
 		"$ZXFER_MOCKBIN_DEST_ROOT/my data"
 	planning_setup_parallel_jobs_env parallelspaces
 	planning_log_canned_zfs_argv
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
+	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
 		fail "Unable to write socket-aware mock ssh."
 
 	for l_spaces_origin in "" localhost; do
@@ -840,8 +877,7 @@ test_parallel_jobs_keep_dataset_names_with_spaces_whole_locally_and_over_origin(
 		TMPDIR="$JOB_TMP_DIR" PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
 			planning_run_zxfer "$STATE_DIR" "$@"
 		l_run_status=$?
-		assertEquals "-j 2 over names with spaces should exit 0 [origin:$l_spaces_origin]; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-			0 "$l_run_status"
+		blackbox_assert_status "-j 2 over names with spaces should exit 0 [origin:$l_spaces_origin]" 0 "$l_run_status"
 		for l_spaces_suffix in "" /child1 /child2; do
 			assertTrue "the depth-1 listing must pass $ZXFER_MOCKBIN_SOURCE_ROOT$l_spaces_suffix as one argument [origin:$l_spaces_origin]; argv: $(cat "$ARGV_LOG")" \
 				"grep -Fxq '[list] [-H] [-o] [name,guid] [-s] [creation] [-d] [1] [-t] [snapshot] [$ZXFER_MOCKBIN_SOURCE_ROOT$l_spaces_suffix] ' '$ARGV_LOG'"
@@ -979,8 +1015,7 @@ test_skip_unsupported_option_skips_property_destination_does_not_support() {
 	planning_run_property_pass -U -P
 	assertFalse "with -U the destination-unsupported property must never be set" \
 		"grep -q 'overlay=' '$ZFS_LOG'"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant (-P, missing destination child): a source child whose destination
@@ -993,17 +1028,7 @@ test_missing_destination_child_is_created_with_creation_properties_before_receiv
 	l_rows=$(planning_property_default_rows)
 	planning_add_property_fixtures_for_rows "$l_rows" "$l_rows" "$l_rows" "$l_rows"
 	l_missing_child="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child2"
-	for l_create_fixture in dst_datasets.list dst_snapshots.list dst_props_tree.list; do
-		grep -v "^$l_missing_child" "$STATE_DIR/$l_create_fixture" \
-			>"$STATE_DIR/$l_create_fixture.new" || :
-		mv "$STATE_DIR/$l_create_fixture.new" "$STATE_DIR/$l_create_fixture" ||
-			fail "Unable to drop $l_missing_child from $l_create_fixture."
-	done
-	: >"$STATE_DIR/dst_d1_2.list"
-	printf "cannot open '%s': dataset does not exist\n" "$l_missing_child" \
-		>"$STATE_DIR/missing_child2.list"
-	printf 'list -H %s\tmissing_child2.list\t1\n' "$l_missing_child" \
-		>>"$STATE_DIR/manifest" || fail "Unable to append missing-child rule."
+	blackbox_drop_destination_child child2
 
 	planning_run_property_pass -P
 	assertEquals "property creation gets one stderr notice without -v, never duplicated by seeding" \
@@ -1041,8 +1066,7 @@ test_property_read_failure_fails_closed_without_mutations() {
 	assertNotEquals "a failed source property read must fail the run" 0 $?
 	planning_assert_failure_report "property transfer" \
 		"Failed to retrieve source properties for [$ZXFER_MOCKBIN_SOURCE_ROOT]."
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant: a snapshot row without a guid fails its dataset's plan closed
@@ -1126,8 +1150,7 @@ test_prefix_snapshot_names_never_match_as_prefixes() {
 
 	planning_run_recursive "$PREFIX_FIXTURE_DIR/incremental" -d
 	l_run_status=$?
-	assertEquals "ten-snapshot incremental replication should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "ten-snapshot incremental replication should exit 0" 0 "$l_run_status"
 	planning_assert_no_mutations
 	for l_prefix_suffix in "" /child1 /child2; do
 		planning_assert_log_has_line \
@@ -1151,7 +1174,7 @@ test_nonrecursive_option_replicates_only_the_named_dataset() {
 	planning_run_zxfer "$FIXTURE_DIR/incremental" -v -N \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "-N run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-N run should exit 0" 0 "$l_run_status"
 
 	planning_assert_log_has_line \
 		"send -I $ZXFER_MOCKBIN_SOURCE_ROOT@snap2 $ZXFER_MOCKBIN_SOURCE_ROOT@snap3"
@@ -1172,7 +1195,7 @@ test_snapshot_option_creates_recursive_snapshot_before_sending() {
 
 	planning_run_recursive "$FIXTURE_DIR/incremental" -s
 	l_run_status=$?
-	assertEquals "-s run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-s run should exit 0" 0 "$l_run_status"
 
 	l_snapshot_at=$(awk -v prefix="MUTATE snapshot -r $ZXFER_MOCKBIN_SOURCE_ROOT@zxfer_" \
 		'index($0, prefix) == 1 { print NR; exit }' "$ZFS_LOG")
@@ -1212,8 +1235,7 @@ test_snapshot_option_fails_closed_when_date_fails() {
 	assertNotEquals "-s must fail when the snapshot name cannot be stamped" 0 $?
 	grep -q "Failed to read the date for the -s/-m snapshot name." "$CASE_DIR/zxfer.stderr" ||
 		fail "expected the date failure; stderr: $(cat "$CASE_DIR/zxfer.stderr")"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant (-m, fail closed): when date cannot stamp the snapshot name, -m
@@ -1233,8 +1255,7 @@ test_migrate_option_fails_closed_before_unmounting_when_date_fails() {
 		fail "expected the date failure; stderr: $(cat "$CASE_DIR/zxfer.stderr")"
 	assertFalse "-m must not unmount before the name is stamped; zfs log: $(cat "$ZFS_LOG" 2>/dev/null)" \
 		"grep -q '^unmount ' '$ZFS_LOG' 2>/dev/null"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant (-w): every send is a raw send.
@@ -1243,7 +1264,7 @@ test_raw_send_option_adds_w_to_every_send() {
 
 	planning_run_recursive "$FIXTURE_DIR/incremental" -w
 	l_run_status=$?
-	assertEquals "-w run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-w run should exit 0" 0 "$l_run_status"
 
 	for l_raw_suffix in "" /child1 /child2; do
 		planning_assert_log_has_line \
@@ -1264,8 +1285,7 @@ test_exclude_option_skips_matching_child() {
 		: >"$ZFS_LOG"
 		planning_run_recursive "$FIXTURE_DIR/incremental" -x "$l_exclude_pattern"
 		l_run_status=$?
-		assertEquals "-x run should exit 0 [pattern:$l_exclude_pattern]; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-			0 "$l_run_status"
+		blackbox_assert_status "-x run should exit 0 [pattern:$l_exclude_pattern]" 0 "$l_run_status"
 
 		for l_exclude_suffix in "" /child2; do
 			planning_assert_log_has_line \
@@ -1285,7 +1305,7 @@ test_force_option_adds_F_to_every_receive() {
 
 	planning_run_recursive "$FIXTURE_DIR/incremental" -F
 	l_run_status=$?
-	assertEquals "-F run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-F run should exit 0" 0 "$l_run_status"
 
 	for l_force_suffix in "" /child1 /child2; do
 		planning_assert_log_has_line \
@@ -1304,14 +1324,14 @@ test_yield_option_repeats_passes_until_limit() {
 	planning_run_zxfer "$FIXTURE_DIR/incremental" -N \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "-N run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-N run should exit 0" 0 "$l_run_status"
 	assertEquals "without -Y one pass sends once" 1 "$(grep -c '^send ' "$ZFS_LOG")"
 
 	: >"$ZFS_LOG"
 	planning_run_zxfer "$FIXTURE_DIR/incremental" -Y -N \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "-Y -N run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-Y -N run should exit 0" 0 "$l_run_status"
 	assertEquals "-Y repeats the pass up to its limit of 8" \
 		8 "$(grep -c '^send ' "$ZFS_LOG")"
 }
@@ -1344,7 +1364,7 @@ test_yield_passes_plan_from_their_own_discovery() {
 
 	planning_run_recursive "$STATE_DIR" -Y
 	l_run_status=$?
-	assertEquals "-Y -R run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-Y -R run should exit 0" 0 "$l_run_status"
 	planning_assert_no_mutations
 
 	assertEquals "pass 1 sends every dataset and pass 2 only child2" \
@@ -1373,36 +1393,19 @@ test_yield_repeats_a_pass_whose_only_change_is_a_destroy() {
 
 	planning_run_recursive "$STATE_DIR" -d
 	l_run_status=$?
-	assertEquals "-d run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-d run should exit 0" 0 "$l_run_status"
 	assertEquals "without -Y the pass destroys once" \
 		1 "$(grep -cFx "$l_yield_destroy" "$ZFS_LOG")"
 
 	: >"$ZFS_LOG"
 	planning_run_recursive "$STATE_DIR" -Y -d
 	l_run_status=$?
-	assertEquals "-Y -d run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-Y -d run should exit 0" 0 "$l_run_status"
 	assertEquals "-Y repeats a destroy-only pass up to its limit of 8" \
 		8 "$(grep -cFx "$l_yield_destroy" "$ZFS_LOG")"
 	assertEquals "the destroy is the only mutation" \
 		8 "$(grep -c '^MUTATE ' "$ZFS_LOG")"
 	planning_assert_no_send_receive
-}
-
-# Invariant (-g): with -d, a destination-only snapshot older than the -g
-# limit is never destroyed; the run fails and names grandfather protection.
-# The extra @snap9 was created in Nov 2023, far beyond 30 days. The -d -g
-# pre-pass refuses it before any change.
-test_grandfather_option_refuses_to_destroy_old_snapshot() {
-	planning_setup_env
-	planning_clone_state "$FIXTURE_DIR/noop" grandfather
-	planning_add_extra_destination_snapshot
-
-	planning_run_recursive "$STATE_DIR" -d -g 30
-	assertNotEquals "-d -g must fail rather than destroy a grandfathered snapshot" 0 $?
-
-	assertTrue "stderr must name grandfather protection; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		"grep -qi 'grandfather' '$CASE_DIR/zxfer.stderr'"
-	planning_assert_no_mutations
 }
 
 # Invariant (-d -g): the grandfather pre-pass plans every dataset before the
@@ -1411,19 +1414,7 @@ test_grandfather_option_refuses_to_destroy_old_snapshot() {
 test_grandfather_prepass_refuses_before_any_send() {
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/incremental" grandfather_prepass
-	l_grandfather_child2="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child2"
-	for l_grandfather_fixture in dst_snapshots.list dst_d1_2.list; do
-		printf '%s@snap9\t9999900209000000007\n' "$l_grandfather_child2" \
-			>>"$STATE_DIR/$l_grandfather_fixture" ||
-			fail "Unable to append the old child2 snapshot to $l_grandfather_fixture."
-	done
-	printf '%s@snap2\t1700000002\n%s@snap9\t1700000009\n' \
-		"$l_grandfather_child2" "$l_grandfather_child2" \
-		>"$STATE_DIR/dst_child2_creation.list" ||
-		fail "Unable to write the child2 creation-time fixture."
-	printf 'get -H -o name,value -p creation %s@*\tdst_child2_creation.list\t0\n' \
-		"$l_grandfather_child2" >>"$STATE_DIR/manifest" ||
-		fail "Unable to append the child2 creation-time manifest rule."
+	planning_add_extra_destination_snapshot /child2 snap9 1700000009 snap2 1700000002
 
 	planning_run_recursive "$STATE_DIR" -d -g 30
 	assertNotEquals "-d -g must refuse a protected child2 delete" 0 $?
@@ -1434,6 +1425,64 @@ test_grandfather_prepass_refuses_before_any_send() {
 		"grep -Fqx 'failure_stage: replication' '$CASE_DIR/zxfer.stderr'"
 	planning_assert_no_send_receive
 	planning_assert_no_mutations
+}
+
+# The extra snapshot is one second short of a day during preflight. A long
+# transfer, or a different snapshot under the same name, can change the
+# decision before destroy. A failed clock may still write a numeric value.
+test_grandfather_rechecks_the_clock_and_snapshot_before_destroy() {
+	planning_setup_env
+	l_real_date=$(zxfer_mockbin_resolve_host_tool date) || return 1
+	for l_change in elapsed replaced missing oversized_creation oversized_clock clock_failure; do
+		planning_clone_state "$FIXTURE_DIR/noop" "grandfather_$l_change"
+		planning_add_extra_destination_snapshot
+		l_recheck_epoch=1700086408
+		l_recheck_status=0
+		l_expected_status=2
+		case $l_change in
+		elapsed) l_recheck_epoch=1700086409 ;;
+		replaced | missing | oversized_creation)
+			cp "$STATE_DIR/dst_creation.list" "$STATE_DIR/initial.list" || return 1
+			blackbox_prepend_manifest_rule "get -H -o name,value -p creation *	initial.list	0	once"
+			printf '%s@snap3\t1700000003\n' "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" >"$STATE_DIR/dst_creation.list"
+			if [ "$l_change" = replaced ]; then
+				printf '%s@snap9\t1700000008\n' "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" >>"$STATE_DIR/dst_creation.list"
+			else
+				if [ "$l_change" = oversized_creation ]; then
+					printf '%s@snap9\t9223372036854775809\n' "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" >>"$STATE_DIR/dst_creation.list"
+				fi
+				l_expected_status=1
+			fi
+			;;
+		oversized_clock)
+			l_recheck_epoch=9223372036854775809
+			l_expected_status=1
+			;;
+		clock_failure)
+			l_recheck_status=23
+			l_expected_status=23
+			;;
+		esac
+		cat >"$MOCKBIN_DIR/date" <<EOF
+#!/bin/sh
+if [ "\${1:-}" != +%s ]; then
+	exec '$l_real_date' "\$@"
+fi
+if [ -f "$STATE_DIR/checked" ]; then
+	printf '%s\\n' $l_recheck_epoch
+	exit $l_recheck_status
+fi
+: >"$STATE_DIR/checked" || exit 1
+printf '%s\\n' 1700086408
+EOF
+		chmod +x "$MOCKBIN_DIR/date" || return 1
+		: >"$ZFS_LOG"
+		planning_run_recursive "$STATE_DIR" -d -g 1
+		blackbox_assert_status "The final -g check must refuse [$l_change]" "$l_expected_status" "$?"
+		assertEquals "Preflight and execution must each query creation [$l_change]." 2 \
+			"$(grep -c '^get -H -o name,value -p creation ' "$ZFS_LOG")"
+		planning_assert_no_changes
+	done
 }
 
 # Invariant (-F -g without -d): the -g pre-pass enforces the divergence
@@ -1487,7 +1536,7 @@ EOF
 	planning_run_recursive "$STATE_DIR" -j 1 \
 		-D "$MOCKBIN_DIR/progress_dialog -s %%size%% -t %%title%%"
 	l_run_status=$?
-	assertEquals "-D run should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-D run should exit 0" 0 "$l_run_status"
 
 	for l_progress_suffix in "" /child1 /child2; do
 		l_progress_source="$ZXFER_MOCKBIN_SOURCE_ROOT$l_progress_suffix"
@@ -1509,26 +1558,6 @@ EOF
 # and the SunOS existence probes. These cases took over the white-box pins of
 # the snapshot-plan and destination-state unit suites.
 
-# Purpose: Drop child1's rows from both source snapshot listings in
-# STATE_DIR, so -d plans to delete every child1 destination snapshot, and
-# answer the live source recheck of child1 with the given output and status.
-# Usage: planning_empty_child1_source_listing <recheck-output> <status>
-planning_empty_child1_source_listing() {
-	l_empty_child="$ZXFER_MOCKBIN_SOURCE_ROOT/child1"
-	for l_empty_fixture in src_snapshots.list src_snapshots_dataset.list; do
-		grep -v "^$l_empty_child@" "$STATE_DIR/$l_empty_fixture" \
-			>"$STATE_DIR/$l_empty_fixture.new" ||
-			fail "Unable to drop $l_empty_child from $l_empty_fixture."
-		mv "$STATE_DIR/$l_empty_fixture.new" "$STATE_DIR/$l_empty_fixture" ||
-			fail "Unable to install the emptied $l_empty_fixture."
-	done
-	printf '%s' "$1" >"$STATE_DIR/src_recheck.list" ||
-		fail "Unable to write the live source recheck fixture."
-	printf 'list -H -d 1 -o name -t snapshot %s\tsrc_recheck.list\t%s\n' \
-		"$l_empty_child" "$2" >>"$STATE_DIR/manifest" ||
-		fail "Unable to append the live source recheck rule."
-}
-
 # Invariant (-d, full wipe): when a dataset's cached source listing holds no
 # snapshot, -d would delete every destination snapshot of it, so the source
 # is first listed again live. A recheck that finds snapshots skips the delete
@@ -1545,15 +1574,13 @@ test_delete_option_rechecks_the_source_before_deleting_every_destination_snapsho
 	planning_empty_child1_source_listing "$l_wipe_source@snap1" 0
 	planning_run_recursive "$STATE_DIR" -v -d
 	l_run_status=$?
-	assertEquals "a skipped wipe should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "a skipped wipe should exit 0" 0 "$l_run_status"
 	planning_assert_log_has_line "list -H -d 1 -o name -t snapshot $l_wipe_source"
 	assertTrue "the skip must warn that the cached source listing was incomplete" \
 		"grep -Fq 'WARNING: skipping destination snapshot deletion for [$l_wipe_source]' '$CASE_DIR/zxfer.stderr'"
 	assertTrue "The no-send reason must describe the discovery listing, not claim proven source absence." \
 		"grep -Fqx 'No new snapshots to transfer for [$l_wipe_source] -> [$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1]: no source snapshots were listed for this dataset in discovery.' '$CASE_DIR/zxfer.stdout'"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 
 	for l_wipe_case in empty noise; do
 		: >"$ZFS_LOG"
@@ -1566,8 +1593,7 @@ test_delete_option_rechecks_the_source_before_deleting_every_destination_snapsho
 		fi
 		planning_run_recursive "$STATE_DIR" -d
 		l_run_status=$?
-		assertEquals "a confirmed wipe should exit 0 [$l_wipe_case]; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-			0 "$l_run_status"
+		blackbox_assert_status "a confirmed wipe should exit 0 [$l_wipe_case]" 0 "$l_run_status"
 		planning_assert_log_has_line "$l_wipe_destroy"
 		assertEquals "the one destroy is the only mutation [$l_wipe_case]" \
 			1 "$(grep -c '^MUTATE ' "$ZFS_LOG")"
@@ -1601,24 +1627,10 @@ test_delete_failures_keep_the_zfs_status_and_diagnostic() {
 		l_delfail_rest=${l_delfail_case#*|}
 		l_delfail_status=${l_delfail_rest%%|*}
 		: >"$ZFS_LOG"
-		rm -rf "$CASE_DIR/fail_calls"
-		mkdir "$CASE_DIR/fail_calls" || fail "Unable to create the fault counter."
-		# Export in a subshell: FreeBSD sh does not export a prefix assignment
-		# on a function call.
-		(
-			MOCK_FAIL_TOOL=zfs
-			MOCK_FAIL_CALL=1
-			MOCK_FAIL_DIR="$CASE_DIR/fail_calls"
-			MOCK_FAIL_MATCH=$l_delfail_match
-			MOCK_FAIL_STATUS=$l_delfail_status
-			MOCK_FAIL_STDERR="Permission denied (publickey)."
-			export MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH \
-				MOCK_FAIL_STATUS MOCK_FAIL_STDERR
-			planning_run_recursive "$STATE_DIR" -d
-		)
+		blackbox_run_with_fault zfs 1 "$l_delfail_match" "$l_delfail_status" \
+			"Permission denied (publickey)." planning_run_recursive "$STATE_DIR" -d
 		l_run_status=$?
-		assertEquals "a failed [$l_delfail_match] must keep its status; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-			"$l_delfail_status" "$l_run_status"
+		blackbox_assert_status "a failed [$l_delfail_match] must keep its status" "$l_delfail_status" "$l_run_status"
 		planning_assert_failure_report replication "${l_delfail_rest#*|}"
 		assertTrue "the zfs diagnostic must reach stderr [$l_delfail_match]" \
 			"grep -Fqx 'Permission denied (publickey).' '$CASE_DIR/zxfer.stderr'"
@@ -1639,8 +1651,7 @@ test_delete_option_keeps_dataset_names_with_spaces_whole() {
 
 	planning_run_recursive "$STATE_DIR" -d
 	l_run_status=$?
-	assertEquals "-d over names with spaces should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-d over names with spaces should exit 0" 0 "$l_run_status"
 	for l_spaces_argv in \
 		"[get] [-H] [-o] [name,value] [-p] [creation] [$l_spaces_root@snap3] [$l_spaces_root@snap9] " \
 		"[destroy] [$l_spaces_root@snap9] " \
@@ -1676,48 +1687,6 @@ stderr: $(cat "$CASE_DIR/zxfer.stderr")"
 	planning_assert_no_mutations
 }
 
-# Purpose: Diverge child1's newest destination snapshot (@snap2, guid
-# 9999900102000000007) in an incremental STATE_DIR until its convergence
-# receive: one 'once' rule serves the diverged recursive listing (the fast
-# no-op proof's, which discovery reuses), one serves the post-destroy
-# depth-1 listing to the re-plan, and the post-receive check falls through to
-# the aligned listing. Adds the creation-time and existence rules that the
-# destroy and the rollback read.
-# Usage: planning_make_child1_diverged_until_receive
-planning_make_child1_diverged_until_receive() {
-	l_diverged_child="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1"
-	awk -F'\t' -v name="$l_diverged_child@snap2" 'BEGIN { OFS = "\t" }
-		$1 == name { $2 = "9999900102000000007" }
-		{ print }
-	' "$STATE_DIR/dst_snapshots.list" >"$STATE_DIR/dst_snapshots_diverged.list" ||
-		fail "Unable to write the diverged listing."
-	grep -v "^$l_diverged_child@snap2" "$STATE_DIR/dst_d1_1.list" \
-		>"$STATE_DIR/dst_d1_1_post_destroy.list" ||
-		fail "Unable to write the post-destroy listing."
-	printf '%s@snap1\t1700000001\n%s@snap2\t1700000002\n' \
-		"$l_diverged_child" "$l_diverged_child" \
-		>"$STATE_DIR/dst_child1_creation.list" ||
-		fail "Unable to write the creation-time fixture."
-	printf '%s\t96K\t1.0G\t24K\t/%s\n' "$l_diverged_child" "$l_diverged_child" \
-		>"$STATE_DIR/dst_exists_child1.list" ||
-		fail "Unable to write the existence fixture."
-	awk -F'\t' \
-		-v key="list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
-		-v d1_key="list -H -d 1 -o name,guid -t snapshot $l_diverged_child" '
-		BEGIN { OFS = "\t" }
-		$1 == key { print key, "dst_snapshots_diverged.list", 0, "once" }
-		$1 == d1_key { print d1_key, "dst_d1_1_post_destroy.list", 0, "once" }
-		{ print }
-	' "$STATE_DIR/manifest" >"$STATE_DIR/manifest.new" ||
-		fail "Unable to stage the consumable diverged listing rules."
-	mv "$STATE_DIR/manifest.new" "$STATE_DIR/manifest" ||
-		fail "Unable to install the consumable diverged listing rules."
-	printf '%s\t%s\t0\n' \
-		"get -H -o name,value -p creation $l_diverged_child@*" dst_child1_creation.list \
-		"list -H $l_diverged_child" dst_exists_child1.list >>"$STATE_DIR/manifest" ||
-		fail "Unable to append the creation-time and existence rules."
-}
-
 # Invariant (-d -F -g, divergence): the -g pre-pass plans every dataset and
 # the main pass plans it again, yet a diverged dataset warns and counts once.
 # While child1 carries its convergence mark, the root's receive is not
@@ -1727,14 +1696,13 @@ planning_make_child1_diverged_until_receive() {
 test_grandfather_prepass_warns_once_and_checks_only_the_diverged_child() {
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/incremental" prepass_diverged_child
-	planning_make_child1_diverged_until_receive
+	planning_make_child1_diverged_until_receive snap2 snap1
 	l_prepass_child="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1"
 	l_prepass_tab=$(printf '\t')
 
 	planning_run_recursive "$STATE_DIR" -V -d -F -g 36500
 	l_run_status=$?
-	assertEquals "-V -d -F -g over a diverged child should converge and exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-V -d -F -g over a diverged child should converge and exit 0" 0 "$l_run_status"
 	assertEquals "the pre-pass and the main pass must warn about child1 once" \
 		1 "$(grep -cF "WARNING: destination dataset [$l_prepass_child] has 1 snapshot" "$CASE_DIR/zxfer.stderr")"
 	assertTrue "the -V profile must count the warned dataset once" \
@@ -1823,8 +1791,7 @@ test_snapshotless_destination_is_seeded_oldest_first_and_unrelated_snapshots_are
 		fail "Unable to drop the child2 destination snapshots."
 	planning_run_recursive "$STATE_DIR"
 	l_run_status=$?
-	assertEquals "seeding a snapshot-less child2 should exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "seeding a snapshot-less child2 should exit 0" 0 "$l_run_status"
 	# Either side of a send | receive pipeline may log first, so sends and
 	# receives are compared as two sequences.
 	assertEquals "child2 is seeded with its oldest snapshot, then sent one increment to the newest" \
@@ -1916,19 +1883,12 @@ planning_make_destination_root_ambiguous() {
 		fail "Unable to write the root listing fixture."
 	printf '%s\n' "$l_ambiguous_parent" >"$STATE_DIR/dst_datasets.list" ||
 		fail "Unable to write the dataset inventory fixture."
-	{
-		printf '%s\t-\t1\n' \
-			"list -Hr -o name,guid -t snapshot $l_ambiguous_root" \
-			"list -H $l_ambiguous_root*"
-		printf '%s\t%s\t%s\n' \
-			"list -H -r -o name $l_ambiguous_parent" "$l_ambiguous_parent_fixture" "$2" \
-			"list -H -r -o name ${l_ambiguous_parent%%/*}" "$l_ambiguous_pool_fixture" "$4" \
-			"list -H -r -o name $l_ambiguous_root" root_listing.list 0
-		cat "$STATE_DIR/manifest"
-	} >"$STATE_DIR/manifest.new" ||
-		fail "Unable to prepend the ambiguous probe rules."
-	mv "$STATE_DIR/manifest.new" "$STATE_DIR/manifest" ||
-		fail "Unable to install the ambiguous probe rules."
+	blackbox_prepend_manifest_rule \
+		"list -Hr -o name,guid -t snapshot $l_ambiguous_root	-	1" \
+		"list -H $l_ambiguous_root*	-	1" \
+		"list -H -r -o name $l_ambiguous_parent	$l_ambiguous_parent_fixture	$2" \
+		"list -H -r -o name ${l_ambiguous_parent%%/*}	$l_ambiguous_pool_fixture	$4" \
+		"list -H -r -o name $l_ambiguous_root	root_listing.list	0"
 }
 
 # Invariant (SunOS existence probes): OmniOS zfs list fails without a
@@ -1984,8 +1944,7 @@ test_sunos_ambiguous_existence_probes_decide_from_recursive_listings() {
 		planning_run_recursive "$STATE_DIR"
 		l_run_status=$?
 		if [ "$l_amb_outcome" = seed ]; then
-			assertEquals "a root proven missing is bootstrapped [$l_amb_row]; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-				0 "$l_run_status"
+			blackbox_assert_status "a root proven missing is bootstrapped [$l_amb_row]" 0 "$l_run_status"
 			planning_assert_log_has_line "send $ZXFER_MOCKBIN_SOURCE_ROOT@snap1"
 			planning_assert_log_has_line "receive $l_amb_root"
 		else
@@ -2004,8 +1963,7 @@ test_sunos_ambiguous_existence_probes_decide_from_recursive_listings() {
 	planning_make_destination_root_ambiguous - 1 "$l_amb_pool" 0
 	planning_run_recursive "$STATE_DIR" -V
 	l_run_status=$?
-	assertEquals "the traced ancestor walk should bootstrap the root; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "the traced ancestor walk should bootstrap the root" 0 "$l_run_status"
 	# Each trace is "LABEL: '<zfs path>' 'arg' ...".
 	for l_amb_trace in \
 		"Checking if destination exists|'list' '-H' '$l_amb_root'" \
@@ -2052,11 +2010,10 @@ test_proof_source_listing_that_fails_after_the_destination_rows_never_proves_a_n
 			"grep -Fqx 'message: Failed to retrieve snapshots from the source${l_truncated_stderr:+: $l_truncated_stderr}' '$CASE_DIR/zxfer.stderr'"
 		assertFalse "a failed proof must not continue into full discovery [stderr:$l_truncated_stderr]" \
 			"grep -q -- '-s creation' '$ZFS_LOG'"
-		planning_assert_no_mutations
-		planning_assert_no_send_receive
+		planning_assert_no_changes
 	done
 
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
+	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
 		fail "Unable to write socket-aware mock ssh."
 	planning_write_mock_zstd "$MOCKBIN_DIR/zstd" ||
 		fail "Unable to write the mock zstd."
@@ -2066,8 +2023,7 @@ test_proof_source_listing_that_fails_after_the_destination_rows_never_proves_a_n
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
 		planning_run_recursive "$STATE_DIR" -O localhost -z
 	l_run_status=$?
-	assertEquals "-O -z must fall back to full discovery and succeed; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-O -z must fall back to full discovery and succeed" 0 "$l_run_status"
 	planning_assert_log_has_line \
 		"list -Hr -o name,guid -s creation -t snapshot $ZXFER_MOCKBIN_SOURCE_ROOT"
 	for l_truncated_suffix in "" /child1 /child2; do
@@ -2099,8 +2055,7 @@ test_remote_origin_compressed_parallel_discovery_replicates_every_dataset() {
 		planning_run_recursive "$STATE_DIR" -V -O localhost -Z "zstd -5" -j 2
 	l_run_status=$?
 	unset MOCK_SSH_LOG
-	assertEquals "-O -Z -j must replicate the tree; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-O -Z -j must replicate the tree" 0 "$l_run_status"
 	for l_compressed_suffix in "" /child1 /child2; do
 		planning_assert_log_has_line \
 			"receive $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_compressed_suffix"
@@ -2123,42 +2078,132 @@ test_remote_origin_compressed_parallel_discovery_replicates_every_dataset() {
 }
 
 # Invariant (no-op proof, destination side): a destination listing that
-# prints every row and then fails is never trusted. An operational error
-# fails the run closed with the listing's stderr and status before full
-# discovery starts; a listing that reports the root itself missing declines
-# the proof, and full discovery lists the destination again.
+# prints every row and then fails is never trusted. Whenever the live probe
+# confirms the destination root still exists, the run fails closed with the
+# listing's stderr and status before full discovery starts; when the live probe
+# confirms the root itself is missing, its partial rows are discarded, the
+# proof declines into full discovery, and the destination is not listed again.
 test_proof_destination_listing_that_fails_after_its_rows_fails_closed_unless_the_root_is_missing() {
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/noop" proof_destination_failure
 	l_proof_key="list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 
-	planning_fail_canned_zfs_after_output "$l_proof_key" 1 \
-		"cannot open '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1': permission denied"
-	planning_run_recursive "$STATE_DIR"
-	assertEquals "a failed destination listing must fail the run with its status" 1 $?
-	assertContains "the listing's stderr must reach the operator" \
-		"$(cat "$CASE_DIR/zxfer.stderr")" \
-		"cannot open '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1': permission denied"
-	planning_assert_failure_report "snapshot discovery" \
-		"Failed to retrieve snapshot list from the destination."
-	assertFalse "a failed proof must not continue into full discovery" \
-		"grep -q -- '-s creation' '$ZFS_LOG'"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	for l_proof_err in \
+		"cannot open '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1': permission denied" \
+		"cannot open '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT': dataset does not exist"; do
+		: >"$ZFS_LOG"
+		planning_fail_canned_zfs_after_output "$l_proof_key" 1 "$l_proof_err"
+		planning_run_recursive "$STATE_DIR"
+		assertEquals "a failed destination listing on an existing root must fail closed with its status" 1 $?
+		assertContains "the listing's stderr must reach the operator" \
+			"$(cat "$CASE_DIR/zxfer.stderr")" "$l_proof_err"
+		planning_assert_failure_report "snapshot discovery" \
+			"Failed to retrieve snapshot list from the destination."
+		assertFalse "a failed proof must not continue into full discovery" \
+			"grep -q -- '-s creation' '$ZFS_LOG'"
+		planning_assert_no_changes
+	done
 
 	: >"$ZFS_LOG"
+	blackbox_drop_destination_child 1
+	blackbox_drop_destination_child 2
+	printf "cannot open '%s': dataset does not exist\n" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
+		>"$STATE_DIR/missing_root.list" ||
+		fail "Unable to write missing root fixture."
+	printf '%s\n' "$ZXFER_MOCKBIN_DEST_ROOT" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT-old" >"$STATE_DIR/dst_datasets.list" ||
+		fail "Unable to rewrite destination dataset inventory for missing root."
+	blackbox_prepend_manifest_rule "list -H $ZXFER_MOCKBIN_DEST_MAPPED_ROOT	missing_root.list	1"
 	planning_fail_canned_zfs_after_output "$l_proof_key" 1 \
 		"cannot open '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT': dataset does not exist"
 	planning_run_recursive "$STATE_DIR"
 	l_run_status=$?
-	assertEquals "a listing that reports the root missing must decline the proof, not fail; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "a genuinely missing destination root must discard partial rows and bootstrap cleanly" 0 "$l_run_status"
 	planning_assert_log_has_line \
 		"list -Hr -o name,guid -s creation -t snapshot $ZXFER_MOCKBIN_SOURCE_ROOT"
-	assertEquals "full discovery must list the destination again" \
-		2 "$(grep -cFx "$l_proof_key" "$ZFS_LOG")"
+	assertEquals "single-owner discovery must not list the destination snapshot tree a second time" \
+		1 "$(grep -cFx "$l_proof_key" "$ZFS_LOG")"
+	planning_assert_log_has_line "receive $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	planning_assert_no_mutations
-	planning_assert_no_send_receive
+}
+
+# A failed snapshot listing and an exact missing-root probe permit bootstrap
+# only while that tree stays absent. The later inventory or a live probe may
+# instead find an existing target whose snapshots have never been checked.
+test_missing_snapshot_root_that_appears_during_replication_stops_before_writes() {
+	planning_setup_env
+	l_reappeared=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
+	for l_appearance in root descendant live properties; do
+		: >"$ZFS_LOG"
+		STATE_DIR="$CASE_DIR/reappeared_$l_appearance"
+		zxfer_mockbin_write_fixture_state_dir "$STATE_DIR" 0 3 2 || return 1
+		printf '%s@other\t93821\n' "$l_reappeared" >"$STATE_DIR/dst_snapshots.list"
+		printf "cannot open '%s': dataset does not exist\n" "$l_reappeared" >"$STATE_DIR/absent.list"
+		blackbox_prepend_manifest_rule \
+			"list -Hr -o name,guid -t snapshot $l_reappeared	-	1	once" \
+			"list -H $l_reappeared	absent.list	1	once"
+		printf '%s\n' "$ZXFER_MOCKBIN_DEST_ROOT" >"$STATE_DIR/dst_datasets.list"
+		set --
+		l_appearance_stage="snapshot discovery"
+		case $l_appearance in
+		root) printf '%s\n' "$l_reappeared" >>"$STATE_DIR/dst_datasets.list" ;;
+		descendant) printf '%s/child1\n' "$l_reappeared" >>"$STATE_DIR/dst_datasets.list" ;;
+		live) l_appearance_stage=replication ;;
+		properties)
+			l_appearance_stage="property transfer"
+			planning_add_property_transfer_fixtures
+			set -- -P -o compression=gzip
+			;;
+		esac
+
+		planning_run_recursive "$STATE_DIR" "$@"
+		assertEquals "A destination that appeared during $l_appearance must stop the pass" 1 $?
+		planning_assert_no_changes
+		if [ "$l_appearance_stage" != "snapshot discovery" ]; then
+			assertEquals "The second probe must detect the change" 2 \
+				"$(grep -cFx "list -H $l_reappeared" "$ZFS_LOG")"
+		fi
+		planning_assert_failure_report "$l_appearance_stage" \
+			"Destination dataset [$l_reappeared] appeared after snapshot discovery reported it missing."
+	done
+}
+
+# Completing a root seed invalidates the cached absence of its children.
+# A newly found child still has no verified snapshot history.
+test_missing_snapshot_root_guard_survives_a_successful_root_seed() {
+	planning_setup_env
+	STATE_DIR="$CASE_DIR/late_child"
+	zxfer_mockbin_write_fixture_state_dir "$STATE_DIR" 1 1 0 || return 1
+	l_seed_root=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
+	printf '%s\n' "$ZXFER_MOCKBIN_DEST_ROOT" >"$STATE_DIR/dst_datasets.list"
+	printf "cannot open '%s': dataset does not exist\n" "$l_seed_root" >"$STATE_DIR/absent.list"
+	printf '%s/child1\n' "$l_seed_root" >"$STATE_DIR/late.list"
+	blackbox_prepend_manifest_rule \
+		"list -Hr -o name,guid -t snapshot $l_seed_root	-	1" \
+		"list -H $l_seed_root	absent.list	1" \
+		"list -H $l_seed_root/child1	late.list	0"
+	planning_run_recursive "$STATE_DIR"
+	assertEquals "An unexpected child must stop the pass" 1 $?
+	assertEquals "Only the missing root may receive a stream" \
+		"receive $l_seed_root" "$(grep '^receive ' "$ZFS_LOG")"
+	planning_assert_no_mutations
+	planning_assert_failure_report replication \
+		"Destination dataset [$l_seed_root/child1] appeared after snapshot discovery reported it missing."
+}
+
+# A trailing slash maps the source directly onto the destination argument.
+test_missing_snapshot_root_check_uses_the_trailing_slash_mapping() {
+	planning_use_fixture_roots "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
+	planning_setup_env
+	planning_clone_state "$FIXTURE_DIR/incremental" reappeared_direct
+	printf "cannot open '%s': dataset does not exist\n" "$ZXFER_MOCKBIN_DEST_ROOT" >"$STATE_DIR/absent.list"
+	blackbox_prepend_manifest_rule \
+		"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_ROOT	-	1	once" \
+		"list -H $ZXFER_MOCKBIN_DEST_ROOT	absent.list	1	once"
+	planning_run_zxfer "$STATE_DIR" -R "$ZXFER_MOCKBIN_SOURCE_ROOT/" "$ZXFER_MOCKBIN_DEST_ROOT"
+	assertEquals "The reappearing destination argument must stop the pass" 1 $?
+	planning_assert_no_changes
+	planning_assert_failure_report "snapshot discovery" \
+		"Destination dataset [$ZXFER_MOCKBIN_DEST_ROOT] appeared after snapshot discovery reported it missing."
 }
 
 # Invariant: a source listing that succeeds without a single snapshot is an
@@ -2179,8 +2224,7 @@ test_empty_source_listing_fails_closed_before_any_change() {
 		"Failed to retrieve snapshots from the source"
 	assertFalse "the proof must not fall back to full discovery" \
 		"grep -q -- '-s creation' '$ZFS_LOG'"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 
 	: >"$ZFS_LOG"
 	planning_clone_state "$FIXTURE_DIR/noop" empty_full
@@ -2194,8 +2238,7 @@ test_empty_source_listing_fails_closed_before_any_change() {
 		"list -Hr -o name,guid -s creation -t snapshot $ZXFER_MOCKBIN_SOURCE_ROOT"
 	planning_assert_failure_report "snapshot discovery" \
 		"Failed to retrieve snapshots from the source"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant (-x, no-op proof): both sides drop an excluded dataset's records
@@ -2224,14 +2267,13 @@ EOF_PARALLEL
 
 	planning_run_recursive "$STATE_DIR" -j 2 -x child1 -v
 	l_run_status=$?
-	assertEquals "an excluded-only difference must be a proven no-op; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "an excluded-only difference must be a proven no-op" 0 "$l_run_status"
 	assertEquals "the proof must cost exactly the two identity listings; zfs log: $(cat "$ZFS_LOG")" \
 		2 "$(wc -l <"$ZFS_LOG" | tr -d ' ')"
 	assertTrue "-v must report that nothing needs transfer" \
 		"grep -Fqx 'No new snapshots to transfer during discovery for [$ZXFER_MOCKBIN_SOURCE_ROOT].' '$CASE_DIR/zxfer.stdout'"
 
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
+	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
 		fail "Unable to write socket-aware mock ssh."
 	SSH_LOG="$CASE_DIR/ssh_excluded.log"
 	: >"$SSH_LOG"
@@ -2241,8 +2283,7 @@ EOF_PARALLEL
 		planning_run_recursive "$STATE_DIR" -O localhost -j 2 -x child1
 	l_run_status=$?
 	unset MOCK_SSH_LOG
-	assertEquals "an -O excluded-only difference must be a proven no-op; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "an -O excluded-only difference must be a proven no-op" 0 "$l_run_status"
 	assertEquals "the -O proof must cost exactly the two identity listings; zfs log: $(cat "$ZFS_LOG")" \
 		2 "$(wc -l <"$ZFS_LOG" | tr -d ' ')"
 	l_origin_listing=$(grep -- "ssh-origin.sock localhost .*snapshot" "$SSH_LOG")
@@ -2255,29 +2296,25 @@ EOF_PARALLEL
 	: >"$ZFS_LOG"
 	planning_run_recursive "$FIXTURE_DIR/noop" -x "$ZXFER_MOCKBIN_SOURCE_ROOT" -v
 	l_run_status=$?
-	assertEquals "an exclude that matches every dataset must succeed; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "an exclude that matches every dataset must succeed" 0 "$l_run_status"
 	planning_assert_log_has_line \
 		"list -Hr -o name,guid -s creation -t snapshot $ZXFER_MOCKBIN_SOURCE_ROOT"
 	assertEquals "Full discovery must name the source once after exclusions." 1 \
 		"$(grep -Fxc "No new snapshots to transfer during discovery for [$ZXFER_MOCKBIN_SOURCE_ROOT]." "$CASE_DIR/zxfer.stdout")"
 	assertFalse "Full discovery must replace both old no-send lines." \
 		"grep -Eq '^Snapshot discovery for|^No new snapshots to transfer\\.$' '$CASE_DIR/zxfer.stdout'"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 
 	: >"$ZFS_LOG"
 	planning_run_zxfer "$STATE_DIR" -x child1 -v -N \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "-N with an excluded-only difference must succeed; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-N with an excluded-only difference must succeed" 0 "$l_run_status"
 	assertFalse "full discovery must drop excluded records before it reports a delta; stdout: $(cat "$CASE_DIR/zxfer.stdout")" \
 		"grep -q 'Recursive snapshot delta summary' '$CASE_DIR/zxfer.stdout'"
 	assertTrue "-v must report that nothing needs transfer" \
 		"grep -Fqx 'No new snapshots to transfer during discovery for [$ZXFER_MOCKBIN_SOURCE_ROOT].' '$CASE_DIR/zxfer.stdout'"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant (-j): the dataset enumeration that feeds parallel must succeed as
@@ -2290,23 +2327,15 @@ test_parallel_jobs_dataset_enumeration_that_fails_partway_fails_closed() {
 	printf '%s\n' "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_SOURCE_ROOT/child1" \
 		>"$STATE_DIR/src_datasets_partial.list" ||
 		fail "Unable to write the partial enumeration fixture."
-	{
-		printf 'list -Hr -t filesystem,volume -o name %s\tsrc_datasets_partial.list\t1\n' \
-			"$ZXFER_MOCKBIN_SOURCE_ROOT"
-		cat "$STATE_DIR/manifest"
-	} >"$STATE_DIR/manifest.new" ||
-		fail "Unable to prepend the partial enumeration rule."
-	mv "$STATE_DIR/manifest.new" "$STATE_DIR/manifest" ||
-		fail "Unable to install the partial enumeration rule."
+	blackbox_prepend_manifest_rule \
+		"list -Hr -t filesystem,volume -o name $ZXFER_MOCKBIN_SOURCE_ROOT	src_datasets_partial.list	1"
 
 	TMPDIR="$JOB_TMP_DIR" planning_run_recursive "$STATE_DIR" -j 2 -d
 	l_run_status=$?
-	assertEquals "a failed enumeration must stop the -j listing with exit 70; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		70 "$l_run_status"
+	blackbox_assert_status "a failed enumeration must stop the -j listing with exit 70" 70 "$l_run_status"
 	planning_assert_failure_report "snapshot discovery" \
 		"Failed to retrieve snapshots from the source"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 	planning_assert_no_parallel_job_leftovers
 }
 
@@ -2322,26 +2351,14 @@ test_destination_inventory_failures_fail_closed_with_the_listing_diagnostic() {
 
 	for l_inventory_case in "permission denied|13" "|14"; do
 		l_inventory_stderr=${l_inventory_case%|*}
-		rm -rf "$CASE_DIR/fail_calls"
-		mkdir "$CASE_DIR/fail_calls" || fail "Unable to create the fault counter."
 		: >"$ZFS_LOG"
-		(
-			MOCK_FAIL_TOOL=zfs
-			MOCK_FAIL_CALL=1
-			MOCK_FAIL_DIR="$CASE_DIR/fail_calls"
-			MOCK_FAIL_MATCH=$l_inventory_key
-			MOCK_FAIL_STDERR=$l_inventory_stderr
-			MOCK_FAIL_STATUS=${l_inventory_case##*|}
-			export MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH \
-				MOCK_FAIL_STDERR MOCK_FAIL_STATUS
-			planning_run_recursive "$STATE_DIR"
-		)
+		blackbox_run_with_fault zfs 1 "$l_inventory_key" "${l_inventory_case##*|}" \
+			"$l_inventory_stderr" planning_run_recursive "$STATE_DIR"
 		assertEquals "a failed inventory listing must keep its status [stderr:$l_inventory_stderr]" \
 			"${l_inventory_case##*|}" $?
 		assertTrue "the report must carry the listing's stderr, or none [stderr:$l_inventory_stderr]; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
 			"grep -Fqx 'message: Failed to retrieve list of datasets from the destination${l_inventory_stderr:+: $l_inventory_stderr}' '$CASE_DIR/zxfer.stderr'"
-		planning_assert_no_mutations
-		planning_assert_no_send_receive
+		planning_assert_no_changes
 	done
 
 	: >"$ZFS_LOG"
@@ -2350,8 +2367,7 @@ test_destination_inventory_failures_fail_closed_with_the_listing_diagnostic() {
 	assertEquals "an empty inventory must fail the run" 1 $?
 	planning_assert_failure_report "snapshot discovery" \
 		"Staged destination dataset inventory was empty."
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 
 	: >"$ZFS_LOG"
 	planning_clone_state "$FIXTURE_DIR/noop" inventory_missing_pool
@@ -2366,12 +2382,10 @@ test_destination_inventory_failures_fail_closed_with_the_listing_diagnostic() {
 	l_run_status=$?
 	unset MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH \
 		MOCK_FAIL_STDERR MOCK_FAIL_STATUS
-	assertEquals "an unlistable pool must keep the pool probe's status; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		2 "$l_run_status"
+	blackbox_assert_status "an unlistable pool must keep the pool probe's status" 2 "$l_run_status"
 	planning_assert_failure_report "snapshot discovery" \
 		"Destination dataset [$ZXFER_MOCKBIN_DEST_ROOT] is missing and destination pool [$l_missing_pool] could not be listed: cannot open '$l_missing_pool': pool I/O is currently suspended"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant: discovery renders its temp paths into the background pipelines
@@ -2396,8 +2410,7 @@ test_hostile_tmpdir_is_used_literally_by_discovery_pipelines() {
 		planning_run_recursive "$STATE_DIR" -j 2 -x no-such-dataset
 	)
 	l_run_status=$?
-	assertEquals "a hostile TMPDIR must not break the run; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "a hostile TMPDIR must not break the run" 0 "$l_run_status"
 	for l_hostile_suffix in "" /child1 /child2; do
 		planning_assert_log_has_line \
 			"receive $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_hostile_suffix"
@@ -2420,8 +2433,7 @@ test_parallel_jobs_very_verbose_reports_the_delta_profile_and_job_count() {
 
 	TMPDIR="$JOB_TMP_DIR" planning_run_recursive "$STATE_DIR" -j 2 -V
 	l_run_status=$?
-	assertEquals "-j -V must replicate the tree; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-j -V must replicate the tree" 0 "$l_run_status"
 	assertEquals "the delta summary must count exactly the missing snapshots" \
 		"Recursive snapshot delta summary: snapshots_missing_on_destination=3 snapshots_missing_on_source=0 source_datasets=3 destination_extra_datasets=0" \
 		"$(grep '^Recursive snapshot delta summary' "$CASE_DIR/zxfer.stdout")"
@@ -2467,8 +2479,7 @@ test_nonrecursive_destination_listing_diagnostics_are_passed_on() {
 	planning_run_zxfer "$STATE_DIR" -N \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_run_status=$?
-	assertEquals "a listing with a warning must succeed; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "a listing with a warning must succeed" 0 "$l_run_status"
 	assertContains "a successful listing must pass its warning on" \
 		"$(cat "$CASE_DIR/zxfer.stderr")" "zfs: warning: listing is from a degraded pool"
 	assertFalse "a successful listing needs no existence probe" \
@@ -2477,37 +2488,22 @@ test_nonrecursive_destination_listing_diagnostics_are_passed_on() {
 
 	for l_listing_case in \
 		"cannot open '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1': dataset does not exist|1" \
-		"|255"; do
+		"-|255"; do
 		l_listing_stderr=${l_listing_case%|*}
-		rm -rf "$CASE_DIR/fail_calls"
-		mkdir "$CASE_DIR/fail_calls" || fail "Unable to create the fault counter."
 		: >"$ZFS_LOG"
-		(
-			MOCK_FAIL_TOOL=zfs
-			MOCK_FAIL_CALL=1
-			MOCK_FAIL_DIR="$CASE_DIR/fail_calls"
-			MOCK_FAIL_MATCH=$l_listing_key
-			MOCK_FAIL_STATUS=${l_listing_case##*|}
-			export MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH \
-				MOCK_FAIL_STATUS
-			if [ -n "$l_listing_stderr" ]; then
-				MOCK_FAIL_STDERR=$l_listing_stderr
-				export MOCK_FAIL_STDERR
-			fi
-			planning_run_zxfer "$STATE_DIR" -N \
-				"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
-		)
+		blackbox_run_with_fault zfs 1 "$l_listing_key" "${l_listing_case##*|}" \
+			"$l_listing_stderr" planning_run_zxfer "$STATE_DIR" -N \
+			"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 		assertEquals "a failed listing must keep its status [status:${l_listing_case##*|}]" \
 			"${l_listing_case##*|}" $?
 		planning_assert_log_has_line "$l_probe_line"
 		planning_assert_failure_report "snapshot discovery" \
 			"Failed to retrieve snapshot list from the destination."
-		if [ -n "$l_listing_stderr" ]; then
+		if [ "$l_listing_stderr" != "-" ]; then
 			assertContains "the listing's stderr must reach the operator" \
 				"$(cat "$CASE_DIR/zxfer.stderr")" "$l_listing_stderr"
 		fi
-		planning_assert_no_mutations
-		planning_assert_no_send_receive
+		planning_assert_no_changes
 	done
 }
 
@@ -2521,14 +2517,12 @@ test_trailing_slash_source_maps_onto_the_destination_itself() {
 	planning_run_zxfer "$FIXTURE_DIR/noop" -R \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT/" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	l_run_status=$?
-	assertEquals "a trailing-slash no-op must succeed; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "a trailing-slash no-op must succeed" 0 "$l_run_status"
 	planning_assert_log_has_line \
 		"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	assertEquals "the proof must cost exactly the two identity listings; zfs log: $(cat "$ZFS_LOG")" \
 		2 "$(wc -l <"$ZFS_LOG" | tr -d ' ')"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 
 	: >"$ZFS_LOG"
 	planning_clone_state "$FIXTURE_DIR/incremental" trailing_slash
@@ -2538,8 +2532,7 @@ test_trailing_slash_source_maps_onto_the_destination_itself() {
 	planning_run_zxfer "$STATE_DIR" -N \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT/" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	l_run_status=$?
-	assertEquals "a trailing-slash -N run must succeed; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "a trailing-slash -N run must succeed" 0 "$l_run_status"
 	planning_assert_log_has_line \
 		"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	planning_assert_log_has_line \
@@ -2560,8 +2553,7 @@ test_invalid_exclude_pattern_fails_closed_before_any_change() {
 	planning_run_recursive "$FIXTURE_DIR/incremental" -x '['
 	assertNotEquals "an invalid pattern must fail the proof" 0 $?
 	planning_assert_failure_report "snapshot discovery" "message: Failed to "
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 
 	: >"$ZFS_LOG"
 	planning_run_zxfer "$FIXTURE_DIR/incremental" -x '[' -N \
@@ -2569,8 +2561,7 @@ test_invalid_exclude_pattern_fails_closed_before_any_change() {
 	assertNotEquals "an invalid pattern must fail full discovery" 0 $?
 	planning_assert_failure_report "snapshot discovery" \
 		"Failed to filter source snapshots against exclude patterns for recursive delta planning."
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 . "$SHUNIT2_BIN"

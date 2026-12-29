@@ -12,6 +12,7 @@ TESTS_DIR=$(dirname "$0")
 LINT_WORKFLOW_FILE="$ZXFER_ROOT/.github/workflows/lint.yml"
 COVERAGE_WORKFLOW_FILE="$ZXFER_ROOT/.github/workflows/coverage.yml"
 UNIT_WORKFLOW_FILE="$ZXFER_ROOT/.github/workflows/tests.yml"
+INTEGRATION_WORKFLOW_FILE="$ZXFER_ROOT/.github/workflows/integration.yml"
 PERF_WORKFLOW_FILE="$ZXFER_ROOT/.github/workflows/perf.yml"
 PACKAGING_WORKFLOW_FILE="$ZXFER_ROOT/.github/workflows/packaging.yml"
 RUN_LINT_BIN="$ZXFER_ROOT/tests/run_lint.sh"
@@ -123,11 +124,27 @@ test_coverage_workflow_bounds_advisory_kcov_to_production_suites() {
 
 test_unit_workflow_installs_platform_test_prerequisites() {
 	workflow=$(cat "$UNIT_WORKFLOW_FILE")
+	portable_job=$(workflow_job_body "$UNIT_WORKFLOW_FILE" portable-shells)
 
 	assertContains "FreeBSD shunit coverage and Git-backed workflow fixtures require bash and Git in the guest." \
 		"$workflow" "pkg install -y bash git"
 	assertContains "OmniOS uses the same bash wrapper and Git-backed workflow fixtures." \
 		"$workflow" "PKG_SUCCESS_ON_NOP=1 pkg install bash git"
+	assertContains "Only the busybox-ash portable-shell lane should install busybox." \
+		"$portable_job" "if: matrix.shell_kind == 'busybox-ash'"
+}
+
+test_unit_and_integration_workflows_pin_the_vm_releases() {
+	for l_guest in freebsd omnios; do
+		case $l_guest in
+		freebsd) l_release=15.2-zfs ;;
+		omnios) l_release=r151060 ;;
+		esac
+		assertContains "The $l_guest unit job should select $l_release." \
+			"$(workflow_job_body "$UNIT_WORKFLOW_FILE" "shunit2-$l_guest")" "release: \"$l_release\""
+		assertContains "The $l_guest integration job should select $l_release." \
+			"$(workflow_job_body "$INTEGRATION_WORKFLOW_FILE" "integration-$l_guest")" "release: \"$l_release\""
+	done
 }
 
 # shellcheck disable=SC2016,SC2317,SC2329  # Literal workflow expression; invoked indirectly by shunit2.
@@ -135,17 +152,36 @@ test_unit_workflow_bounds_process_heavy_suite_parallelism() {
 	workflow=$(cat "$UNIT_WORKFLOW_FILE")
 	freebsd_job=$(workflow_job_body "$UNIT_WORKFLOW_FILE" shunit2-freebsd)
 	omnios_job=$(workflow_job_body "$UNIT_WORKFLOW_FILE" shunit2-omnios)
+	matrix_jobs=$(workflow_job_body "$UNIT_WORKFLOW_FILE" shunit2 | awk '
+		$1 == "-" && $2 == "os:" { os = $3 }
+		$1 == "unit_jobs:" { print os " " $2 }
+	')
+	serial_suites=$(awk '
+		/^RUNNER_SERIAL_SUITES="$/ { listed = 1; next }
+		listed && /^"$/ { exit }
+		listed { print }
+	' "$ZXFER_ROOT/tests/run_shunit_tests.sh")
 
 	assertNotContains "CI must not launch the entire process-heavy suite inventory concurrently." \
 		"$workflow" "--jobs 30"
 	assertContains "Linux and portable-shell runners should keep the documented four-worker validation default." \
 		"$workflow" "./tests/run_shunit_tests.sh --jobs 4"
-	assertContains "The hosted matrix should retain its four-worker Linux entry." \
-		"$workflow" "unit_jobs: 4"
-	assertContains "macOS should avoid nesting process-heavy suites under a parallel worker." \
-		"$workflow" "unit_jobs: 1"
-	assertContains "Hosted jobs should consume the validated per-platform worker count." \
-		"$workflow" './tests/run_shunit_tests.sh --jobs "${{ matrix.unit_jobs }}"'
+	assertEquals "The hosted matrix should bound Linux to 4 workers and macOS 27 to 3 workers." \
+		'ubuntu-26.04 4
+xcode-27 3' "$matrix_jobs"
+	for l_serial_suite in \
+		test_run_shunit_tests.sh \
+		test_run_coverage.sh \
+		test_zxfer_cleanup_child_wrapper.sh \
+		test_zxfer_exec.sh \
+		test_zxfer_send_receive.sh; do
+		assertContains "The macOS job relies on RUNNER_SERIAL_SUITES isolating $l_serial_suite." \
+			"
+$serial_suites
+" "
+$l_serial_suite
+"
+	done
 	assertContains "FreeBSD should respect its smaller guest CPU allocation." \
 		"$freebsd_job" "./tests/run_shunit_tests.sh --jobs 2"
 	assertContains "OmniOS should respect its smaller guest CPU allocation." \
@@ -156,22 +192,19 @@ test_unit_workflow_bounds_process_heavy_suite_parallelism() {
 
 # shellcheck disable=SC2016,SC2317,SC2329  # Literal workflow expression; invoked indirectly by shunit2.
 test_unit_workflow_runs_tool_suites_on_one_linux_and_one_macos_lane() {
-	matrix_flags=$(workflow_job_body "$UNIT_WORKFLOW_FILE" shunit2 | awk '
-		$1 == "-" && $2 == "os:" { os = $3 }
-		$1 == "unit_flags:" {
-			flags = $0
-			sub(/^[[:space:]]*unit_flags:[[:space:]]*/, "", flags)
-			print os " " flags
-		}
+	hosted_job=$(workflow_job_body "$UNIT_WORKFLOW_FILE" shunit2)
+	hosted_matrix=$(printf '%s\n' "$hosted_job" | awk '$1 == "-" && $2 == "os:" { print $3 }')
+	hosted_command=$(printf '%s\n' "$hosted_job" | awk '
+		$1 == "./tests/run_shunit_tests.sh" { sub(/^[[:space:]]+/, ""); print }
 	')
 
-	assertEquals "Only ubuntu-26.04 and macos-26 should run the tool self-tests in the hosted matrix." \
-		'ubuntu-26.04 ""
-macos-26 ""
-xcode-27 --skip-tool-suites' "$matrix_flags"
-	assertContains "The hosted matrix should pass each lane's runner flags." \
-		"$(workflow_job_body "$UNIT_WORKFLOW_FILE" shunit2)" \
-		'./tests/run_shunit_tests.sh --jobs "${{ matrix.unit_jobs }}" ${{ matrix.unit_flags }}'
+	assertEquals "Only Ubuntu and macOS 27 should run the full hosted suite." \
+		'ubuntu-26.04
+xcode-27' "$hosted_matrix"
+	assertContains "Hosted jobs should run on the selected OS." \
+		"$hosted_job" 'runs-on: ${{ matrix.os }}'
+	assertEquals "Both hosted jobs should run all suites with the platform worker count." \
+		'./tests/run_shunit_tests.sh --jobs "${{ matrix.unit_jobs }}"' "$hosted_command"
 	for l_skip_job in portable-shells shunit2-freebsd shunit2-omnios; do
 		assertContains "The $l_skip_job lane should skip the tool self-tests." \
 			"$(workflow_job_body "$UNIT_WORKFLOW_FILE" "$l_skip_job")" \

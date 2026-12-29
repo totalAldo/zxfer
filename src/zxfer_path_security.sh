@@ -2,7 +2,7 @@
 # BSD HEADER START
 # This file is part of zxfer project.
 
-# Copyright (c) 2024-2026 Aldo Gonzalez
+# Copyright (c) 2024-2027 Aldo Gonzalez
 # Copyright (c) 2013-2019 Allan Jude <allanjude@freebsd.org>
 # Copyright (c) 2010,2011 Ivan Nash Dreckman
 # Copyright (c) 2007,2008 Constantin Gonzalez
@@ -41,12 +41,15 @@
 #   g_zxfer_path_owner_uid_result, g_zxfer_path_link_count_result,
 #   g_zxfer_path_mode_result and g_zxfer_path_permissions_result); the
 #   private-directory record
-#   g_zxfer_private_directory_record_result; and the validated temp root
+#   g_zxfer_private_directory_record_result; the parent-directory,
+#   symlink-refusal, and trust-check results (g_zxfer_path_parent_dir_result,
+#   g_zxfer_symlink_refusal_result, g_zxfer_path_security_reason_result, and
+#   g_zxfer_path_security_message_result); and the validated temp root
 #   g_zxfer_temp_root_candidate_result.
 # reads globals: ZXFER_TAB/ZXFER_LF from zxfer_quoting.sh.
 # mutates caches: g_zxfer_effective_uid, filled once per process.
-# returns via stdout: the owner and mode probes and symlink paths. The
-#   backup-metadata symlink refusal goes to stderr.
+# returns via stdout: expected-owner descriptions and symlink paths. The
+#   backup-metadata symlink refusal wrapper prints to stderr.
 #
 # Every owner, mode and inode read is one `ls -ldin` line, parsed by
 # zxfer_parse_path_metadata_line. Temp roots validate once per run through
@@ -66,6 +69,10 @@ zxfer_reset_path_security_state() {
 	g_zxfer_path_mode_result=""
 	g_zxfer_path_permissions_result=""
 	g_zxfer_private_directory_record_result=""
+	g_zxfer_path_parent_dir_result=""
+	g_zxfer_symlink_refusal_result=""
+	g_zxfer_path_security_reason_result=""
+	g_zxfer_path_security_message_result=""
 	g_zxfer_temp_root_candidate_result=""
 }
 
@@ -94,7 +101,7 @@ EOF
 	for l_metadata_number in "$l_metadata_inode" "$l_metadata_links" \
 		"$l_metadata_owner"; do
 		case $l_metadata_number in
-		'' | *[!0-9]*) return 1 ;;
+		'' | *[!0123456789]*) return 1 ;;
 		esac
 	done
 	# A type character and nine permission characters, then at most one
@@ -159,25 +166,6 @@ zxfer_read_path_metadata() {
 	zxfer_parse_path_metadata_line "$l_metadata_line"
 }
 
-# Purpose: Print the numeric owner UID of an existing path.
-# Usage: zxfer_get_path_owner_uid PATH; returns 1 when PATH does not exist or
-# its metadata cannot be read.
-zxfer_get_path_owner_uid() {
-	[ -e "$1" ] || return 1
-	zxfer_read_path_metadata "$1" || return 1
-	printf '%s\n' "$g_zxfer_path_owner_uid_result"
-}
-
-# Purpose: Print the octal permission bits of an existing path.
-# Usage: zxfer_get_path_mode_octal PATH; prints the `stat -c %a` form (600,
-# or 2700 with the set-group-ID bit) and returns 1 when PATH does not exist or
-# its metadata cannot be read.
-zxfer_get_path_mode_octal() {
-	[ -e "$1" ] || return 1
-	zxfer_read_path_metadata "$1" || return 1
-	printf '%s\n' "$g_zxfer_path_mode_result"
-}
-
 # Purpose: Record one real directory's inode, owner UID and mode from a single
 # metadata read.
 # Usage: zxfer_get_private_directory_security_record DIR; publishes
@@ -198,36 +186,14 @@ zxfer_get_private_directory_security_record() {
 # safe to share: well-formed and either free of group/other write bits or
 # protected by the sticky bit.
 # Usage: zxfer_validate_shared_dir_permission_string PERMS, from the temp-root
-# and trusted-symlink validators; parameter expansion only, no spawns.
+# and trusted-symlink validators; pattern match only, no spawns.
 zxfer_validate_shared_dir_permission_string() {
-	l_perm_str=$1
-
-	case "$l_perm_str" in
-	??????????*) ;;
-	*)
-		return 1
-		;;
+	case $1 in
+	?????????[tT]*) return 0 ;;
+	?????w* | ????????w*) return 1 ;;
+	??????????*) return 0 ;;
+	*) return 1 ;;
 	esac
-	# Single-character slices via parameter expansion: strip N leading
-	# characters, then keep only the first character of the remainder.
-	l_perm_tail=${l_perm_str#?????}
-	l_group_write=${l_perm_tail%"${l_perm_tail#?}"}
-	l_perm_tail=${l_perm_str#????????}
-	l_other_write=${l_perm_tail%"${l_perm_tail#?}"}
-	l_perm_tail=${l_perm_str#?????????}
-	l_sticky_char=${l_perm_tail%"${l_perm_tail#?}"}
-	case "$l_group_write$l_other_write" in
-	*w*)
-		case "$l_sticky_char" in
-		t | T) ;;
-		*)
-			return 1
-			;;
-		esac
-		;;
-	esac
-
-	return 0
 }
 
 # Purpose: Look up the effective user UID once per process.
@@ -238,7 +204,7 @@ zxfer_get_effective_user_uid() {
 	[ -z "${g_zxfer_effective_uid:-}" ] || return 0
 	l_effective_uid_output=$(exec id -u 2>/dev/null) || return 1
 	case $l_effective_uid_output in
-	'' | *[!0-9]*) return 1 ;;
+	'' | *[!0123456789]*) return 1 ;;
 	esac
 	g_zxfer_effective_uid=$l_effective_uid_output
 }
@@ -262,69 +228,68 @@ zxfer_describe_expected_backup_owner() {
 	fi
 }
 
-# Purpose: Refuse a backup metadata path that is, or passes through, an
-# untrusted symlink.
-# Usage: zxfer_require_backup_metadata_path_without_symlinks PATH; returns 0
-# when no component is a symlink, else prints one refusal to stderr and
-# returns 1.
-zxfer_require_backup_metadata_path_without_symlinks() {
+# Purpose: Check that a path neither is nor traverses an untrusted symlink.
+# Usage: zxfer_check_path_without_symlinks PATH [LABEL]; clears
+# g_zxfer_symlink_refusal_result and returns 0 when clean, else sets the refusal
+# message in g_zxfer_symlink_refusal_result and returns 1.
+zxfer_check_path_without_symlinks() {
+	g_zxfer_symlink_refusal_result=""
+	l_symlink_label=${2:-backup metadata}
 	l_backup_metadata_symlink=$(zxfer_find_symlink_path_component "$1") ||
 		return 0
 	if [ "$l_backup_metadata_symlink" = "$1" ]; then
-		printf '%s\n' "Refusing to use backup metadata $1 because it is a symlink." >&2
+		g_zxfer_symlink_refusal_result="Refusing to use $l_symlink_label $1 because it is a symlink."
 	else
-		printf '%s\n' "Refusing to use backup metadata $1 because path component $l_backup_metadata_symlink is a symlink." >&2
+		g_zxfer_symlink_refusal_result="Refusing to use $l_symlink_label $1 because path component $l_backup_metadata_symlink is a symlink."
 	fi
+	return 1
+}
+
+# Purpose: Refuse a backup metadata path that is, or passes through, an
+# untrusted symlink.
+# Usage: zxfer_require_backup_metadata_path_without_symlinks PATH [LABEL];
+# returns 0 when no component is a symlink, else prints one refusal to stderr
+# and returns 1.
+zxfer_require_backup_metadata_path_without_symlinks() {
+	zxfer_check_path_without_symlinks "$1" "${2:-backup metadata}" && return 0
+	printf '%s\n' "$g_zxfer_symlink_refusal_result" >&2
 	return 1
 }
 
 # Purpose: Print the first component of a path that is an untrusted symlink.
 # Usage: zxfer_find_symlink_path_component PATH; returns 1 when there is none.
 # Root-owned top-level system symlinks (zxfer_is_trusted_symlink_path_component)
-# are skipped.
+# are skipped when traversed as ancestors, but always reported if they are the
+# final target path itself.
 zxfer_find_symlink_path_component() {
-	l_find_symlink_path_component_path=$1
+	[ -n "$1" ] || return 1
 
-	[ -n "$l_find_symlink_path_component_path" ] || return 1
-
-	l_remaining=$l_find_symlink_path_component_path
-	l_candidate_path=""
-	while [ -n "$l_remaining" ]; do
-		case "$l_remaining" in
-		/*)
-			if [ "$l_candidate_path" = "" ]; then
-				l_candidate_path="/"
-				l_remaining=${l_remaining#/}
-				continue
-			fi
-			;;
+	l_find_symlink_rest=$1/
+	l_find_symlink_candidate=""
+	case $l_find_symlink_rest in
+	/*)
+		l_find_symlink_candidate=/
+		l_find_symlink_rest=${l_find_symlink_rest#/}
+		;;
+	esac
+	while [ -n "$l_find_symlink_rest" ]; do
+		l_find_symlink_component=${l_find_symlink_rest%%/*}
+		l_find_symlink_rest=${l_find_symlink_rest#*/}
+		[ -n "$l_find_symlink_component" ] || continue
+		case $l_find_symlink_candidate in
+		'') l_find_symlink_candidate=$l_find_symlink_component ;;
+		/) l_find_symlink_candidate=/$l_find_symlink_component ;;
+		*) l_find_symlink_candidate=$l_find_symlink_candidate/$l_find_symlink_component ;;
 		esac
-
-		l_component=${l_remaining%%/*}
-		if [ "$l_component" = "$l_remaining" ]; then
-			l_remaining=""
-		else
-			l_remaining=${l_remaining#*/}
-		fi
-		[ -n "$l_component" ] || continue
-
-		case "$l_candidate_path" in
-		"")
-			l_candidate_path=$l_component
-			;;
-		/)
-			l_candidate_path="/$l_component"
-			;;
-		*)
-			l_candidate_path="$l_candidate_path/$l_component"
-			;;
-		esac
-
-		if [ -L "$l_candidate_path" ]; then
-			if zxfer_is_trusted_symlink_path_component "$l_candidate_path"; then
-				continue
-			fi
-			printf '%s\n' "$l_candidate_path"
+		if [ -L "$l_find_symlink_candidate" ]; then
+			case $l_find_symlink_rest in
+			*[!/]*)
+				if zxfer_is_trusted_symlink_path_component "$l_find_symlink_candidate"; then
+					continue
+				fi
+				;;
+			esac
+			printf '%s\n' "$l_find_symlink_candidate"
 			return 0
 		fi
 	done
@@ -379,52 +344,140 @@ zxfer_validate_temp_root_candidate() {
 	[ -d "$l_candidate_physical" ] || return 1
 	zxfer_parse_path_metadata_line "${l_candidate_output##*"$ZXFER_LF"}" ||
 		return 1
-	if [ "$g_zxfer_path_owner_uid_result" != 0 ]; then
-		zxfer_get_effective_user_uid || return 1
-		[ "$g_zxfer_path_owner_uid_result" = "$g_zxfer_effective_uid" ] ||
-			return 1
-	fi
+	zxfer_backup_owner_uid_is_allowed "$g_zxfer_path_owner_uid_result" ||
+		return 1
 	zxfer_validate_shared_dir_permission_string \
 		"$g_zxfer_path_permissions_result" || return 1
 
 	g_zxfer_temp_root_candidate_result=$l_candidate_physical
 }
 
-# Purpose: Print the parent directory of a path.
-# Usage: zxfer_get_path_parent_dir PATH; prints / for a top-level or
-# slash-free PATH.
-zxfer_get_path_parent_dir() {
-	l_path=$1
-
-	l_parent=${l_path%/*}
-	if [ "$l_parent" = "$l_path" ] || [ "$l_parent" = "" ]; then
-		l_parent=/
-	fi
-
-	printf '%s\n' "$l_parent"
+# Purpose: Publish the parent directory of a path without forking.
+# Usage: zxfer_get_path_parent_dir_into_result PATH; publishes
+# g_zxfer_path_parent_dir_result, using / for a top-level or slash-free PATH.
+zxfer_get_path_parent_dir_into_result() {
+	case $1 in
+	?*/*) g_zxfer_path_parent_dir_result=${1%/*} ;;
+	*) g_zxfer_path_parent_dir_result=/ ;;
+	esac
 }
 
-# Purpose: Check that a backup metadata file is owned by root or the
-# effective user and has mode 0600.
-# Usage: zxfer_check_secure_backup_file PATH [DISPLAY_PATH]; prints the
-# operator message and returns 1 when a check fails or cannot run.
-zxfer_check_secure_backup_file() {
-	l_check_path=$1
-	l_check_display_path=${2:-$l_check_path}
+# Purpose: Report whether PATH contains a "." or ".." component.
+# Usage: zxfer_path_has_dot_component PATH; returns 0 when found, 1 otherwise.
+zxfer_path_has_dot_component() {
+	case $1 in
+	'.' | '..' | ./* | ../* | */. | */.. | */./* | */../*) return 0 ;;
+	esac
+	return 1
+}
 
-	if ! zxfer_read_path_metadata "$l_check_path"; then
-		printf '%s\n' "Cannot determine the owner of backup metadata $l_check_display_path."
-		return 1
+# Purpose: Record a path-security refusal reason and message, then fail.
+# Usage: zxfer_fail_path_security REASON MESSAGE; always returns 1.
+zxfer_fail_path_security() {
+	g_zxfer_path_security_reason_result=$1
+	g_zxfer_path_security_message_result=$2
+	return 1
+}
+
+# Purpose: Format the last path-security refusal for a backup path.
+# Usage: zxfer_format_backup_path_error LABEL PATH; prints the operator message.
+zxfer_format_backup_path_error() {
+	if [ "$g_zxfer_path_security_reason_result" = owner_unknown ]; then
+		printf '%s\n' "Cannot determine the owner of $1 $2."
+	else
+		printf '%s\n' "Refusing to use $1 $2 $g_zxfer_path_security_message_result"
 	fi
-	l_check_owner_uid=$g_zxfer_path_owner_uid_result
-	l_check_mode=$g_zxfer_path_mode_result
-	if ! zxfer_backup_owner_uid_is_allowed "$l_check_owner_uid"; then
-		l_check_expected_owner_desc=$(zxfer_describe_expected_backup_owner)
-		printf '%s\n' "Refusing to use backup metadata $l_check_display_path because it is owned by UID $l_check_owner_uid instead of $l_check_expected_owner_desc."
-		return 1
+}
+
+# Purpose: Read PATH's metadata and verify its owner is root or the effective
+# user.
+# Usage: zxfer_check_trusted_path_owner PATH; publishes metadata results on
+# success, or returns 1 with g_zxfer_path_security_{reason,message}_result.
+zxfer_check_trusted_path_owner() {
+	g_zxfer_path_security_reason_result=""
+	g_zxfer_path_security_message_result=""
+	zxfer_read_path_metadata "$1" ||
+		zxfer_fail_path_security owner_unknown "because its owner could not be determined." || return
+	l_trusted_owner_uid=$g_zxfer_path_owner_uid_result
+	zxfer_backup_owner_uid_is_allowed "$l_trusted_owner_uid" ||
+		zxfer_fail_path_security owner_mismatch \
+			"because it is owned by UID $l_trusted_owner_uid instead of $(zxfer_describe_expected_backup_owner)."
+}
+
+# Purpose: Validate a target path's lexical safety, optional symlink chain, and
+# containing directory (must exist and pass zxfer_validate_temp_root_candidate).
+# Usage: zxfer_check_trusted_parent_path PATH [REQUIRE_ABSOLUTE]
+# [CHECK_SYMLINKS]; both flags default to 1. Publishes
+# g_zxfer_path_parent_dir_result and g_zxfer_path_security_{reason,message}_result.
+zxfer_check_trusted_parent_path() {
+	g_zxfer_path_parent_dir_result=""
+	g_zxfer_path_security_reason_result=""
+	g_zxfer_path_security_message_result=""
+	l_trusted_parent_target=$1
+
+	if [ "${2:-1}" -eq 1 ]; then
+		case $l_trusted_parent_target in
+		/*) ;;
+		*) zxfer_fail_path_security not_absolute "because it is not absolute." || return ;;
+		esac
 	fi
-	if [ "$l_check_mode" != "600" ]; then
-		printf '%s\n' "Refusing to use backup metadata $l_check_display_path because its permissions ($l_check_mode) are not 0600."
-		return 1
+	! zxfer_path_has_dot_component "$l_trusted_parent_target" ||
+		zxfer_fail_path_security dot_component "because it must not contain '.' or '..' path components." || return
+	if [ "${3:-1}" -eq 1 ] &&
+		l_trusted_parent_symlink=$(zxfer_find_symlink_path_component "$l_trusted_parent_target"); then
+		zxfer_fail_path_security symlink "because path component \"$l_trusted_parent_symlink\" is a symlink." || return
 	fi
+	zxfer_get_path_parent_dir_into_result "$l_trusted_parent_target"
+	l_trusted_parent_dir=$g_zxfer_path_parent_dir_result
+	[ -d "$l_trusted_parent_dir" ] ||
+		zxfer_fail_path_security missing_parent "because parent directory \"$l_trusted_parent_dir\" does not exist." || return
+	zxfer_validate_temp_root_candidate "$l_trusted_parent_dir" ||
+		zxfer_fail_path_security untrusted_parent \
+			"because parent directory \"$l_trusted_parent_dir\" is not owned by root or the effective user, or is writable by others without sticky-bit protection."
+}
+
+# Purpose: Validate that PATH is a private regular 0600 file owned by root or
+# the effective user, optionally enforcing a single hard link and narrowing a
+# newly created file to 0600 before re-checking its mode.
+# Usage: zxfer_check_trusted_regular_file PATH [REQUIRE_SINGLE_LINK]
+# [NARROW_NEW_FILE]; returns 0 when valid, or 1 with
+# g_zxfer_path_security_{reason,message}_result.
+zxfer_check_trusted_regular_file() {
+	g_zxfer_path_security_reason_result=""
+	g_zxfer_path_security_message_result=""
+	l_trusted_file_path=$1
+
+	[ ! -L "$l_trusted_file_path" ] ||
+		zxfer_fail_path_security symlink "because it is a symlink." || return
+	[ ! -e "$l_trusted_file_path" ] || [ -f "$l_trusted_file_path" ] ||
+		zxfer_fail_path_security not_regular "because it is not a regular file." || return
+	zxfer_check_trusted_path_owner "$l_trusted_file_path" || return
+	l_trusted_file_links=$g_zxfer_path_link_count_result
+	l_trusted_file_mode=$g_zxfer_path_mode_result
+	if [ "${2:-0}" -eq 1 ]; then
+		case $l_trusted_file_links in
+		1) ;;
+		'' | *[!0123456789]*)
+			zxfer_fail_path_security links_unknown "because its link count could not be determined." || return
+			;;
+		*)
+			zxfer_fail_path_security hard_links "because it has $l_trusted_file_links hard links." || return
+			;;
+		esac
+	fi
+	# Narrow a newly created file only after proving it is a single-link regular
+	# file owned by root or the effective user, since chmod follows symlinks and
+	# a default ACL can widen creation permissions.
+	if [ "${3:-0}" -eq 1 ]; then
+		chmod 600 "$l_trusted_file_path" 2>/dev/null || :
+		if [ -e "$l_trusted_file_path" ] && zxfer_read_path_metadata "$l_trusted_file_path"; then
+			l_trusted_file_mode=$g_zxfer_path_mode_result
+		else
+			l_trusted_file_mode=""
+		fi
+	fi
+	[ -n "$l_trusted_file_mode" ] ||
+		zxfer_fail_path_security mode_unknown "because its permissions could not be determined." || return
+	[ "$l_trusted_file_mode" = "600" ] ||
+		zxfer_fail_path_security mode_mismatch "because its permissions ($l_trusted_file_mode) are not 0600."
 }

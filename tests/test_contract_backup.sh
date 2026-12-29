@@ -36,9 +36,9 @@
 #       test_remote_target_backup_mode_writes_metadata_through_ssh
 #       → `-T -k` publishes both files through ONE rollback-capable pair
 #         write script over the ssh transport, with the same layout and mode.
-#       test_restore_mode_reads_a_current_file_under_the_retired_cksum_name
-#       → `-e` still restores from the read-only retired name
-#         .zxfer_backup_info.<tail>.k<cksum>.<length>.
+#       test_restore_mode_uses_the_retired_cksum_name_only_when_current_is_missing
+#       → `-e` restores from the retired name when the current file is
+#         missing. A malformed current file stops the run before any zfs argv.
 #       test_backup_mode_refuses_a_v1_forwarded_alias_under_the_retired_name
 #       → a v1 forwarded alias at the retired name fails `-k` closed and
 #         writes nothing.
@@ -108,9 +108,8 @@ test_backup_mode_writes_metadata_once_per_run() {
 
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "-k -P no-op must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	blackbox_assert_status "-k -P no-op must exit 0" 0 "$l_run_status"
+	planning_assert_no_changes
 	planning_assert_backup_file_is_current_format "$PRIMARY_FILE" \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	planning_assert_backup_file_is_current_format "$FORWARDED_FILE" \
@@ -132,12 +131,12 @@ test_backup_mode_second_run_rewrites_metadata_in_place() {
 
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "first -k -P run must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "first -k -P run must exit 0" 0 "$l_run_status"
 	printf '#stale-marker\n' >>"$PRIMARY_FILE"
 
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "second -k -P run must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "second -k -P run must exit 0" 0 "$l_run_status"
 	planning_assert_backup_file_is_current_format "$PRIMARY_FILE" \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	planning_assert_backup_file_is_current_format "$FORWARDED_FILE" \
@@ -251,7 +250,7 @@ test_restore_mode_rejects_legacy_layout_and_unsupported_format_version() {
 
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "-k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-k -P must exit 0" 0 "$l_run_status"
 	sed 's/^#format_version:2$/#format_version:999/' "$PRIMARY_FILE" >"$CASE_DIR/bad_version"
 	cat "$CASE_DIR/bad_version" >"$PRIMARY_FILE"
 	: >"$ZFS_LOG"
@@ -272,7 +271,7 @@ test_restore_mode_applies_recorded_properties() {
 
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "-k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-k -P must exit 0" 0 "$l_run_status"
 
 	l_drifted_rows=$(planning_property_rows_with "$(planning_property_default_rows)" \
 		compression gzip local)
@@ -282,7 +281,7 @@ test_restore_mode_applies_recorded_properties() {
 
 	planning_run_backup_zxfer -e
 	l_run_status=$?
-	assertEquals "-e must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-e must exit 0" 0 "$l_run_status"
 	for l_restore_suffix in "" /child1 /child2; do
 		planning_assert_log_has_line \
 			"MUTATE set compression=lz4 $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_restore_suffix"
@@ -300,10 +299,7 @@ test_restore_mode_applies_recorded_properties() {
 # locally through `sh -c`).
 test_remote_target_backup_mode_writes_metadata_through_ssh() {
 	planning_setup_backup_env k_remote
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_backup.log"
-	: >"$SSH_LOG"
+	planning_setup_socket_ssh ssh_backup.log
 	export MOCK_SSH_LOG="$SSH_LOG"
 
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
@@ -311,10 +307,8 @@ test_remote_target_backup_mode_writes_metadata_through_ssh() {
 	l_remote_backup_status=$?
 	unset MOCK_SSH_LOG
 
-	assertEquals "-T -k -P no-op must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_remote_backup_status"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	blackbox_assert_status "-T -k -P no-op must exit 0" 0 "$l_remote_backup_status"
+	planning_assert_no_changes
 	planning_assert_backup_file_is_current_format "$PRIMARY_FILE" \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	planning_assert_backup_file_is_current_format "$FORWARDED_FILE" \
@@ -323,15 +317,14 @@ test_remote_target_backup_mode_writes_metadata_through_ssh() {
 		1 "$(planning_count_remote_script_marker '.zxfer-backup-write')"
 }
 
-# Invariant (-e retired name): a current-format file under the retired name
-# .zxfer_backup_info.<tail>.k<cksum>.<length>, where cksum hashes
-# "srcpool/data<LF>dstpool/back" with no final newline, still restores.
-test_restore_mode_reads_a_current_file_under_the_retired_cksum_name() {
+# The retired name hashes "srcpool/data<LF>dstpool/back" with no final newline.
+test_restore_mode_uses_the_retired_cksum_name_only_when_current_is_missing() {
 	planning_setup_backup_env e_retired
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "-k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
-	mv "$PRIMARY_FILE" "$BACKUP_ROOT/$ZXFER_MOCKBIN_SOURCE_ROOT/.zxfer_backup_info.data.k1095302263.25" ||
+	blackbox_assert_status "-k -P must exit 0" 0 "$l_run_status"
+	l_retired_file="$BACKUP_ROOT/$ZXFER_MOCKBIN_SOURCE_ROOT/.zxfer_backup_info.data.k1095302263.25"
+	mv "$PRIMARY_FILE" "$l_retired_file" ||
 		fail "Unable to rename the metadata file to its retired name."
 	l_drifted_rows=$(planning_property_rows_with "$(planning_property_default_rows)" \
 		compression gzip local)
@@ -341,12 +334,22 @@ test_restore_mode_reads_a_current_file_under_the_retired_cksum_name() {
 
 	planning_run_backup_zxfer -e
 	l_run_status=$?
-	assertEquals "-e must restore from the retired name; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-e must restore from the retired name" 0 "$l_run_status"
 	for l_restore_suffix in "" /child1 /child2; do
 		planning_assert_log_has_line \
 			"MUTATE set compression=lz4 $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_restore_suffix"
 	done
 	assertFalse "restore never writes the current name" "[ -e '$PRIMARY_FILE' ]"
+
+	cp -p "$l_retired_file" "$PRIMARY_FILE" || fail "Unable to copy the current metadata fixture."
+	printf '%s\n' 'malformed row' >>"$PRIMARY_FILE"
+	: >"$ZFS_LOG"
+	planning_run_backup_zxfer -e
+	l_run_status=$?
+	assertEquals "a malformed current file must stop restore even with a valid retired file" 1 "$l_run_status"
+	planning_assert_failure_report "backup metadata read" \
+		"Backup property file $PRIMARY_FILE is malformed. Expected current-format relative-path and properties rows."
+	assertEquals "the refused restore must issue no zfs argv" "" "$(cat "$ZFS_LOG")"
 }
 
 # Invariant (-k retired alias): a version-1 forwarded alias under the retired
@@ -387,7 +390,7 @@ test_backup_mode_forwards_an_alias_below_the_source_root() {
 
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "-k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-k -P must exit 0" 0 "$l_run_status"
 	assertTrue "child1 records the forwarded provenance: $(cat "$PRIMARY_FILE")" \
 		"grep -Fxq 'child1	compression=gzip=local' '$PRIMARY_FILE'"
 	for l_live_key in . child2; do
@@ -401,8 +404,7 @@ test_backup_mode_forwards_an_alias_below_the_source_root() {
 # roots that listing reports are read.
 test_remote_origin_backup_mode_forwards_an_alias_below_the_source_root() {
 	planning_setup_backup_env k_remote_child_alias
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
+	planning_setup_socket_ssh ssh_backup_origin.log
 	l_child=$ZXFER_MOCKBIN_SOURCE_ROOT/child1
 	l_child_alias=$(planning_backup_metadata_file "$BACKUP_ROOT" "$l_child" "$l_child")
 	(umask 077 && mkdir -p "${l_child_alias%/*}") ||
@@ -411,8 +413,6 @@ test_remote_origin_backup_mode_forwards_an_alias_below_the_source_root() {
 		"#source_root:$l_child" "#destination_root:$l_child" \
 		".	compression=gzip=local" >"$l_child_alias"
 	chmod 600 "$l_child_alias"
-	SSH_LOG="$CASE_DIR/ssh_backup_origin.log"
-	: >"$SSH_LOG"
 	export MOCK_SSH_LOG="$SSH_LOG"
 
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
@@ -420,8 +420,7 @@ test_remote_origin_backup_mode_forwards_an_alias_below_the_source_root() {
 	l_remote_origin_status=$?
 	unset MOCK_SSH_LOG
 
-	assertEquals "-O -k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_remote_origin_status"
+	blackbox_assert_status "-O -k -P must exit 0" 0 "$l_remote_origin_status"
 	assertTrue "child1 records the forwarded provenance: $(cat "$PRIMARY_FILE")" \
 		"grep -Fxq 'child1	compression=gzip=local' '$PRIMARY_FILE'"
 	grep -q "^\.	.*compression=lz4=local" "$PRIMARY_FILE" ||
@@ -449,7 +448,7 @@ planning_run_rootless_backup_hop() {
 
 	planning_run_backup_zxfer -k -P -x "^$1\$"
 	l_run_status=$?
-	assertEquals "hop 1 must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "hop 1 must exit 0" 0 "$l_run_status"
 	assertTrue "hop 1 must write the forwarded alias of $3" "[ -f '$FORWARDED_FILE' ]"
 	assertFalse "the alias must have no row for its own root: $(cat "$FORWARDED_FILE")" \
 		"grep -q '^\.	' '$FORWARDED_FILE'"
@@ -469,7 +468,7 @@ test_backup_mode_chains_through_an_alias_without_its_root_row_below_the_source_r
 
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "the chained -k -P run must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "the chained -k -P run must exit 0" 0 "$l_run_status"
 	planning_assert_backup_file_is_current_format "$PRIMARY_FILE" \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 }
@@ -484,7 +483,7 @@ test_backup_mode_forwards_child_rows_from_an_alias_without_its_root_row() {
 
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "the chained -k -P run must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "the chained -k -P run must exit 0" 0 "$l_run_status"
 	grep -q "^\.	.*compression=lz4=local" "$PRIMARY_FILE" ||
 		fail "the root row must keep the live properties: $(cat "$PRIMARY_FILE")"
 	for l_forwarded_key in child1 child2; do
@@ -500,7 +499,7 @@ test_dry_run_backup_mode_previews_only_the_backup_root() {
 
 	planning_run_backup_zxfer -n -v -k -P
 	l_run_status=$?
-	assertEquals "-n -k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-n -k -P must exit 0" 0 "$l_run_status"
 	assertEquals "the preview is the root preparation plus the no-data note" \
 		"Dry run: umask 077; 'mkdir' '-p' '$BACKUP_ROOT'; 'chmod' '700' '$BACKUP_ROOT'
 No property data collected; skipping backup write." "$(cat "$CASE_DIR/zxfer.stdout")"
@@ -515,19 +514,13 @@ test_backup_mode_failure_partway_keeps_the_previous_files() {
 	planning_setup_backup_env k_partial
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "the first -k -P run must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "the first -k -P run must exit 0" 0 "$l_run_status"
 	cp "$PRIMARY_FILE" "$CASE_DIR/primary.before"
 	cp "$FORWARDED_FILE" "$CASE_DIR/forwarded.before"
 
 	planning_clone_state "$FIXTURE_DIR/incremental" k_partial_incremental
 	planning_add_property_transfer_fixtures
-	{
-		printf 'receive*child2*\t-\t1\n'
-		cat "$STATE_DIR/manifest"
-	} >"$STATE_DIR/manifest.new" ||
-		fail "Unable to inject the child2 receive failure."
-	mv "$STATE_DIR/manifest.new" "$STATE_DIR/manifest" ||
-		fail "Unable to install the rewritten manifest."
+	blackbox_prepend_manifest_rule 'receive*child2*	-	1'
 	: >"$ZFS_LOG"
 
 	planning_run_backup_zxfer -k -P
@@ -595,12 +588,10 @@ $l_row"; do
 # argv with the missing-file error.
 test_remote_origin_restore_mode_reads_the_exact_pair_file_through_ssh() {
 	planning_setup_backup_env e_remote_origin
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_restore.log"
+	planning_setup_socket_ssh ssh_restore.log
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "-k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-k -P must exit 0" 0 "$l_run_status"
 	l_drifted_rows=$(planning_property_rows_with "$(planning_property_default_rows)" \
 		compression gzip local)
 	planning_add_property_fixtures_for_rows "$l_drifted_rows" "$l_drifted_rows" \
@@ -609,7 +600,7 @@ test_remote_origin_restore_mode_reads_the_exact_pair_file_through_ssh() {
 
 	planning_run_backup_zxfer_over_ssh -O localhost -e
 	l_run_status=$?
-	assertEquals "-O -e must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-O -e must exit 0" 0 "$l_run_status"
 	for l_restore_suffix in "" /child1 /child2; do
 		planning_assert_log_has_line \
 			"MUTATE set compression=lz4 $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_restore_suffix"
@@ -635,13 +626,11 @@ test_remote_origin_restore_mode_reads_the_exact_pair_file_through_ssh() {
 # ssh, and creates nothing.
 test_remote_target_dry_run_backup_mode_previews_the_directory_program() {
 	planning_setup_backup_env k_dry_run_remote
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_dry_run.log"
+	planning_setup_socket_ssh ssh_dry_run.log
 
 	planning_run_backup_zxfer_over_ssh -n -v -T localhost -k -P
 	l_run_status=$?
-	assertEquals "-n -T -k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-n -T -k -P must exit 0" 0 "$l_run_status"
 	assertEquals "the preview is one ssh line followed by the no-data note" \
 		"No property data collected; skipping backup write." \
 		"$(sed -n '2,$p' "$CASE_DIR/zxfer.stdout")"
@@ -659,8 +648,7 @@ test_remote_target_dry_run_backup_mode_previews_the_directory_program() {
 
 	planning_run_backup_zxfer_over_ssh -n -v -T 'localhost doas' -k -P
 	l_run_status=$?
-	assertEquals "-n -T 'localhost doas' -k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-n -T 'localhost doas' -k -P must exit 0" 0 "$l_run_status"
 	assertEquals "the wrapped preview is still one ssh line" \
 		2 "$(wc -l <"$CASE_DIR/zxfer.stdout" | tr -d ' ')"
 	assertContains "the preview must keep the wrapper token" \
@@ -731,7 +719,7 @@ test_backup_mode_ignores_hostile_inherited_backup_state() {
 	assertEquals "without ZXFER_BACKUP_DIR the dry run previews the default root" \
 		"Dry run: umask 077; 'mkdir' '-p' '/var/db/zxfer'; 'chmod' '700' '/var/db/zxfer'" \
 		"$(sed -n 1p "$CASE_DIR/dry_run.stdout")"
-	assertEquals "-k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$l_run_status"
+	blackbox_assert_status "-k -P must exit 0" 0 "$l_run_status"
 	planning_assert_backup_file_is_current_format "$PRIMARY_FILE" \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	assertFalse "no inherited row may reach the file: $(cat "$PRIMARY_FILE")" \
@@ -751,8 +739,7 @@ test_backup_mode_fails_closed_on_an_alias_with_duplicate_rows() {
 
 	planning_run_backup_zxfer -P
 	l_run_status=$?
-	assertEquals "-P without -k must not read the store; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-P without -k must not read the store" 0 "$l_run_status"
 
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
@@ -772,12 +759,10 @@ test_backup_mode_fails_closed_on_an_alias_with_duplicate_rows() {
 # finds both aliases and each is read once.
 test_backup_mode_forwards_the_nearest_alias_row_across_two_aliases() {
 	planning_setup_backup_env k_two_aliases
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
+	planning_setup_socket_ssh ssh_two_aliases.log
 	planning_write_backup_alias "${ZXFER_MOCKBIN_SOURCE_ROOT%/*}" ".	compression=off=local" \
 		"data	compression=zstd=local" "data/child2	compression=zstd-3=local"
 	planning_write_backup_alias "$ZXFER_MOCKBIN_SOURCE_ROOT" ".	compression=gzip=local"
-	SSH_LOG="$CASE_DIR/ssh_two_aliases.log"
 
 	for l_mode in local origin; do
 		rm -f "$PRIMARY_FILE" "$FORWARDED_FILE"
@@ -787,8 +772,7 @@ test_backup_mode_forwards_the_nearest_alias_row_across_two_aliases() {
 			planning_run_backup_zxfer_over_ssh -O localhost -k -P
 		fi
 		l_run_status=$?
-		assertEquals "$l_mode -k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-			0 "$l_run_status"
+		blackbox_assert_status "$l_mode -k -P must exit 0" 0 "$l_run_status"
 		assertTrue "$l_mode: the root records the -N hop's row: $(cat "$PRIMARY_FILE")" \
 			"grep -Fxq '.	compression=gzip=local' '$PRIMARY_FILE'"
 		assertTrue "$l_mode: child2 records the pool alias's row: $(cat "$PRIMARY_FILE")" \
@@ -809,22 +793,11 @@ test_backup_mode_forwards_the_nearest_alias_row_across_two_aliases() {
 test_backup_mode_records_one_row_per_dataset_after_a_seeded_reconcile() {
 	planning_setup_backup_env k_seeded
 	l_missing_child="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child2"
-	for l_seed_fixture in dst_datasets.list dst_snapshots.list dst_props_tree.list; do
-		grep -v "^$l_missing_child" "$STATE_DIR/$l_seed_fixture" \
-			>"$STATE_DIR/$l_seed_fixture.new" || :
-		mv "$STATE_DIR/$l_seed_fixture.new" "$STATE_DIR/$l_seed_fixture" ||
-			fail "Unable to drop $l_missing_child from $l_seed_fixture."
-	done
-	: >"$STATE_DIR/dst_d1_2.list"
-	printf "cannot open '%s': dataset does not exist\n" "$l_missing_child" \
-		>"$STATE_DIR/missing_child2.list"
-	printf 'list -H %s\tmissing_child2.list\t1\n' "$l_missing_child" \
-		>>"$STATE_DIR/manifest" || fail "Unable to append missing-child rule."
+	blackbox_drop_destination_child child2
 
 	planning_run_backup_zxfer -k -P
 	l_run_status=$?
-	assertEquals "-k -P with a seeded child must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-k -P with a seeded child must exit 0" 0 "$l_run_status"
 	planning_assert_log_has_line "receive -F $l_missing_child"
 	planning_assert_backup_file_is_current_format "$PRIMARY_FILE" \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
@@ -839,13 +812,11 @@ test_backup_mode_records_one_row_per_dataset_after_a_seeded_reconcile() {
 # over -T, and none of it runs.
 test_backup_mode_records_hostile_property_values_literally() {
 	planning_setup_backup_env k_hostile_values
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
+	planning_setup_socket_ssh ssh_hostile.log
 	l_sentinel="$CASE_DIR/value_ran"
 	l_value="\$(touch $l_sentinel)\`touch $l_sentinel\`\\\\t'q"
 	l_rows=$(printf '%s\nuser:note\t%s\tlocal' "$(planning_property_default_rows)" "$l_value")
 	planning_add_property_fixtures_for_rows "$l_rows" "$l_rows" "$l_rows" "$l_rows"
-	SSH_LOG="$CASE_DIR/ssh_hostile.log"
 
 	for l_mode in local remote; do
 		rm -rf "$BACKUP_ROOT"
@@ -855,8 +826,7 @@ test_backup_mode_records_hostile_property_values_literally() {
 			planning_run_backup_zxfer_over_ssh -T localhost -k -P
 		fi
 		l_run_status=$?
-		assertEquals "$l_mode -k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-			0 "$l_run_status"
+		blackbox_assert_status "$l_mode -k -P must exit 0" 0 "$l_run_status"
 		for l_file in "$PRIMARY_FILE" "$FORWARDED_FILE"; do
 			grep -Fq "user:note=$l_value=local" "$l_file" ||
 				fail "$l_mode: the value must be recorded verbatim in $l_file: $(cat "$l_file")"
@@ -870,19 +840,16 @@ test_backup_mode_records_hostile_property_values_literally() {
 # command (a pass-through pfexec stands in for the real one).
 test_remote_target_backup_mode_keeps_a_wrapper_host_spec() {
 	planning_setup_backup_env k_remote_wrapper
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
+	planning_setup_socket_ssh ssh_wrapper.log
 	cat >"$MOCKBIN_DIR/pfexec" <<'EOF'
 #!/bin/sh
 exec "$@"
 EOF
 	chmod +x "$MOCKBIN_DIR/pfexec"
-	SSH_LOG="$CASE_DIR/ssh_wrapper.log"
 
 	planning_run_backup_zxfer_over_ssh -T 'localhost pfexec' -k -P
 	l_run_status=$?
-	assertEquals "-T 'localhost pfexec' -k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_run_status"
+	blackbox_assert_status "-T 'localhost pfexec' -k -P must exit 0" 0 "$l_run_status"
 	planning_assert_backup_file_is_current_format "$PRIMARY_FILE" \
 		"$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	planning_assert_backup_file_is_current_format "$FORWARDED_FILE" \

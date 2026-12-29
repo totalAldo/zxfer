@@ -77,6 +77,9 @@
 #     a differing one is refused before any change.
 #   test_skip_unsupported_probes_only_missing_names_and_warns_about_each_skip
 #   test_skip_unsupported_keeps_volume_and_filesystem_skips_apart
+#   test_skip_unsupported_scans_volume_with_no_snapshots_to_send
+#   test_skip_unsupported_scans_extra_delete_volume_under_R_d_U_P
+#   test_skip_unsupported_nonrecursive_scan_follows_the_property_queue
 #   → -U probes only the names a same-type destination lacks, skips what it
 #     rejects (per dataset type), and -v warns about each skip.
 #   test_freebsd_destination_never_sets_its_read_only_properties
@@ -91,6 +94,10 @@
 #   test_property_read_failures_stop_with_the_dataset_and_the_zfs_diagnostic
 #   test_property_change_failures_stop_at_the_failing_command
 #   test_skip_unsupported_scan_failures_stop_before_any_change
+#   test_skip_unsupported_scan_failure_precedes_migration_and_snapshot
+#   test_skip_unsupported_checks_snapshotless_datasets_before_migration_and_snapshot
+#   test_recursive_snapshot_support_scan_respects_exclusions
+#   test_recursive_snapshot_support_scan_requires_complete_inventory
 #   → each failed read, probe, set, inherit or create stops the run with its
 #     status and one report naming the stage, the step and the diagnostic.
 #   test_restore_row_missing_or_repeated_for_a_dataset_is_a_usage_error
@@ -109,30 +116,17 @@ TESTS_DIR=$(dirname "$0")
 # shellcheck source=tests/helpers/argv_fuzz.sh
 . "$TESTS_DIR/helpers/argv_fuzz.sh"
 
-# Purpose: Put an argv recorder in front of the canned zfs.
+# Purpose: Configure the canned zfs to record mutating argv.
 # Usage: blackbox_properties_record_mutation_argv; each create, set or
 # inherit appends "ARGV <count>" and then one "[argument]" line per argument
 # to ARGV_LOG.
 blackbox_properties_record_mutation_argv() {
 	ARGV_LOG="$CASE_DIR/argv.log"
 	: >"$ARGV_LOG"
-	mv "$MOCKBIN_DIR/zfs" "$MOCKBIN_DIR/zfs.canned" ||
-		fail "Unable to stage the canned zfs behind the argv recorder."
-	cat >"$MOCKBIN_DIR/zfs" <<EOF
-#!/bin/sh
-case "\${1:-}" in
-create | set | inherit)
-	{
-		printf 'ARGV %s\n' "\$#"
-		for recorded_arg in "\$@"; do
-			printf '[%s]\n' "\$recorded_arg"
-		done
-	} >>"$ARGV_LOG"
-	;;
-esac
-exec "$MOCKBIN_DIR/zfs.canned" "\$@"
-EOF
-	chmod +x "$MOCKBIN_DIR/zfs"
+	MOCK_ZFS_ARGV_LOG=$ARGV_LOG
+	MOCK_ZFS_ARGV_VERBS="create:set:inherit"
+	MOCK_ZFS_ARGV_FORMAT="counted"
+	export MOCK_ZFS_ARGV_LOG MOCK_ZFS_ARGV_VERBS MOCK_ZFS_ARGV_FORMAT
 }
 
 # Purpose: Seed STATE_DIR with default property rows plus one local user
@@ -159,7 +153,7 @@ test_soh_property_value_stays_one_set_argument() {
 		"$l_expected_set" "$(cat "$ARGV_LOG")"
 
 	blackbox_properties_add_soh_root_fixture soh_set_remote
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
+	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
 		fail "Unable to write socket-aware mock ssh."
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
 		planning_run_property_pass -T localhost -P
@@ -212,7 +206,7 @@ test_newline_property_value_stays_one_set_argument() {
 		"$l_expected_set" "$(cat "$ARGV_LOG")"
 
 	blackbox_properties_add_multiline_root_fixture newline_set_remote 'a@LF@readonly=off'
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
+	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
 		fail "Unable to write socket-aware mock ssh."
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
 		planning_run_property_pass -T localhost -P
@@ -282,7 +276,7 @@ test_dash_named_properties_are_read_alone_after_end_of_options() {
 		P) planning_run_property_pass -P ;;
 		o) planning_run_property_pass -o compression=gzip ;;
 		O | T)
-			planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
+			zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
 				fail "Unable to write socket-aware mock ssh."
 			SSH_LOG="$CASE_DIR/ssh_$l_dash_mode.log"
 			: >"$SSH_LOG"
@@ -428,16 +422,7 @@ test_soh_property_value_stays_one_create_argument() {
 	l_child_rows=$(printf '%s\ncom.x:note\ta\001-o\001mountpoint=/etc/cron.d\tlocal' "$l_rows")
 	planning_add_property_fixtures_for_rows "$l_rows" "$l_child_rows" "$l_rows" "$l_rows"
 	l_missing_child="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child2"
-	for l_fixture in dst_datasets.list dst_snapshots.list dst_props_tree.list; do
-		grep -v "^$l_missing_child" "$STATE_DIR/$l_fixture" >"$STATE_DIR/$l_fixture.new" || :
-		mv "$STATE_DIR/$l_fixture.new" "$STATE_DIR/$l_fixture" ||
-			fail "Unable to drop $l_missing_child from $l_fixture."
-	done
-	: >"$STATE_DIR/dst_d1_2.list"
-	printf "cannot open '%s': dataset does not exist\n" "$l_missing_child" \
-		>"$STATE_DIR/missing_child2.list"
-	printf 'list -H %s\tmissing_child2.list\t1\n' "$l_missing_child" \
-		>>"$STATE_DIR/manifest" || fail "Unable to append missing-child rule."
+	blackbox_drop_destination_child child2
 	blackbox_properties_record_mutation_argv
 
 	planning_run_property_pass -P
@@ -528,28 +513,13 @@ test_override_missing_on_the_source_fails_before_the_destination_is_touched() {
 		"grep -q '^get .* $ZXFER_MOCKBIN_SOURCE_ROOT\$' '$ZFS_LOG'"
 	assertEquals "no destination property is read or probed; zfs log: $(cat "$ZFS_LOG")" \
 		0 "$(grep -c "^get .* $ZXFER_MOCKBIN_DEST_ROOT" "$ZFS_LOG")"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # ---------------------------------------------------------------------------
 # Plan, create and apply rules, and the failure of each step. The canned zfs
 # never applies a change: a dataset read again after a set, create or inherit
 # answers its old rows unless a case gives it rows of its own.
-
-# Purpose: Put manifest rules ahead of every rule in STATE_DIR (the first
-# matching rule wins).
-# Usage: blackbox_properties_prepend_rules RULE...; each RULE is a whole
-# "pattern<TAB>fixture<TAB>status" line.
-blackbox_properties_prepend_rules() {
-	if ! {
-		printf '%s\n' "$@"
-		cat "$STATE_DIR/manifest"
-	} >"$STATE_DIR/manifest.new" ||
-		! mv "$STATE_DIR/manifest.new" "$STATE_DIR/manifest"; then
-		fail "Unable to prepend manifest rules."
-	fi
-}
 
 # Purpose: Answer the per-dataset reads of one dataset (both value views and
 # the name list) with ROWS, ahead of the shared rules; the recursive listing
@@ -563,7 +533,7 @@ blackbox_properties_answer_live_reads() {
 		! cut -f1 "$STATE_DIR/$l_live_file" >"$STATE_DIR/$l_live_file.names"; then
 		fail "Unable to write the live rows of $1."
 	fi
-	blackbox_properties_prepend_rules \
+	blackbox_prepend_manifest_rule \
 		"get -Hpo property,value,source all $1	$l_live_file	0	${3:-}" \
 		"get -Ho property,value,source all $1	$l_live_file	0	${3:-}" \
 		"get -Ho property all $1	$l_live_file.names	0	${3:-}"
@@ -572,6 +542,7 @@ blackbox_properties_answer_live_reads() {
 # Purpose: Give one dataset its own rows in its side's recursive listing and
 # name list (in place, or appended) and in its per-dataset reads.
 # Usage: blackbox_properties_use_rows src|dst DATASET ROWS
+# Leaves the live row filename in l_live_file and its names in $l_live_file.names.
 blackbox_properties_use_rows() {
 	blackbox_properties_answer_live_reads "$2" "$3"
 	if ! awk -F'\t' -v dataset="$2" -v rows="$STATE_DIR/$l_live_file" '
@@ -589,27 +560,6 @@ blackbox_properties_use_rows() {
 		! cut -f1,2 "$STATE_DIR/$1_props_tree.list" >"$STATE_DIR/$1_props_tree.names"; then
 		fail "Unable to give $2 its own $1 tree rows."
 	fi
-}
-
-# Purpose: Make one destination child missing: drop it from the destination
-# listings, snapshots and property tree, and answer its exact probe with
-# zfs's missing-dataset line.
-# Usage: blackbox_properties_drop_destination_child child1|child2
-blackbox_properties_drop_destination_child() {
-	l_drop_dataset="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/$1"
-	for l_drop_fixture in dst_datasets.list dst_snapshots.list dst_props_tree.list \
-		dst_props_tree.names; do
-		if ! awk -F'\t' -v dataset="$l_drop_dataset" '
-			$1 == dataset || index($1, dataset "@") == 1 { next }
-			{ print }' "$STATE_DIR/$l_drop_fixture" >"$STATE_DIR/$l_drop_fixture.new" ||
-			! mv "$STATE_DIR/$l_drop_fixture.new" "$STATE_DIR/$l_drop_fixture"; then
-			fail "Unable to drop $l_drop_dataset from $l_drop_fixture."
-		fi
-	done
-	: >"$STATE_DIR/dst_d1_${1#child}.list"
-	printf "cannot open '%s': dataset does not exist\n" "$l_drop_dataset" \
-		>"$STATE_DIR/missing_$1.list" || fail "Unable to write the missing-dataset line."
-	blackbox_properties_prepend_rules "list -H $l_drop_dataset	missing_$1.list	1"
 }
 
 # Purpose: Print the MUTATE lines of the zfs log.
@@ -680,7 +630,7 @@ test_property_pass_applies_each_plan_rule_with_one_set_and_one_inherit_per_prope
 		export ZXFER_AWK_UNSUPPORTED_LIST ZXFER_AWK_REMOVE_LIST
 		planning_run_recursive "$STATE_DIR" -P
 	)
-	assertEquals "the -P pass must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$?"
+	blackbox_assert_status "the -P pass must exit 0" 0 "$?"
 	l_expected="MUTATE set compression=lz4 checksum=sha256 com.x:path=D:\\temp $ZXFER_MOCKBIN_DEST_MAPPED_ROOT"
 	for l_child in child1 child2; do
 		l_child="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/$l_child"
@@ -776,7 +726,7 @@ test_override_values_reach_zfs_set_whole_in_order_locally_and_over_T() {
 		"$l_expected" "$(cat "$ARGV_LOG")"
 
 	blackbox_properties_add_override_fixture override_remote
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
+	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
 		fail "Unable to write socket-aware mock ssh."
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
 		planning_run_property_pass -T localhost -P -o "$l_override"
@@ -824,7 +774,7 @@ test_missing_children_are_created_with_their_creation_properties_and_recorded() 
 	l_dst_child2=$(planning_property_rows_with "$l_rows" compression gzip "$l_dst_inherited")
 	l_dst_child2=$(planning_property_rows_with "$l_dst_child2" atime off "$l_dst_inherited")
 	for l_child in child1 child2; do
-		blackbox_properties_drop_destination_child "$l_child"
+		blackbox_drop_destination_child "$l_child"
 	done
 	# What the reconcile after each seed reads back.
 	blackbox_properties_answer_live_reads "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1" "$l_dst_child1"
@@ -836,7 +786,7 @@ test_missing_children_are_created_with_their_creation_properties_and_recorded() 
 		export ZXFER_BACKUP_DIR
 		planning_run_recursive "$STATE_DIR" -k -P -o compression=gzip,atime=off
 	)
-	assertEquals "the -k -P -o pass must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$?"
+	blackbox_assert_status "the -k -P -o pass must exit 0" 0 "$?"
 	l_root=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
 	assertEquals "the root's atime is set and each child is created once" \
 		"MUTATE set atime=off $l_root
@@ -874,7 +824,7 @@ test_override_alone_creates_a_missing_child_with_the_list_and_creation_time_prop
 	planning_setup_env
 	planning_clone_state "$FIXTURE_DIR/noop" override_create
 	planning_add_property_transfer_fixtures
-	blackbox_properties_drop_destination_child child2
+	blackbox_drop_destination_child child2
 	l_child2="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child2"
 	# What the reconcile after the seed reads back.
 	blackbox_properties_answer_live_reads "$l_child2" "$(planning_property_rows_with \
@@ -897,10 +847,10 @@ test_destination_created_after_discovery_is_diffed_not_created() {
 	l_rows=$(planning_property_default_rows)
 	planning_add_property_fixtures_for_rows "$l_rows" "$l_rows" "$l_rows" "$l_rows"
 	l_child2="$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child2"
-	blackbox_properties_drop_destination_child child2
+	blackbox_drop_destination_child child2
 	printf '%s\t96K\t1.0G\t24K\t/%s\n' "$l_child2" "$l_child2" >"$STATE_DIR/child2_exists.list" ||
 		fail "Unable to write the child2 listing."
-	blackbox_properties_prepend_rules "list -H $l_child2	child2_exists.list	0"
+	blackbox_prepend_manifest_rule "list -H $l_child2	child2_exists.list	0"
 	# The reconcile after its seed reads the set value back.
 	blackbox_properties_answer_live_reads "$l_child2" \
 		"$(planning_property_rows_with "$l_rows" compression gzip local)" once
@@ -933,7 +883,7 @@ test_missing_destination_root_is_created_with_its_whole_list_after_its_parent() 
 	l_pool=${ZXFER_MOCKBIN_DEST_ROOT%%/*}
 	printf '%s\n' "$l_pool" >"$STATE_DIR/dst_pool.list" ||
 		fail "Unable to write the pool listing."
-	blackbox_properties_prepend_rules "list -H -o name $l_pool	dst_pool.list	0"
+	blackbox_prepend_manifest_rule "list -H -o name $l_pool	dst_pool.list	0"
 	planning_force_manifest_failure \
 		"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" 1
 	for l_missing in "$ZXFER_MOCKBIN_DEST_ROOT" "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT" \
@@ -941,7 +891,7 @@ test_missing_destination_root_is_created_with_its_whole_list_after_its_parent() 
 		l_missing_file="missing_$(printf '%s' "$l_missing" | tr '/' '_').list"
 		printf "cannot open '%s': dataset does not exist\n" "$l_missing" \
 			>"$STATE_DIR/$l_missing_file" || fail "Unable to write the missing-dataset line."
-		blackbox_properties_prepend_rules "list -H $l_missing	$l_missing_file	1"
+		blackbox_prepend_manifest_rule "list -H $l_missing	$l_missing_file	1"
 	done
 	mkdir -p "$CASE_DIR/fail_calls" || fail "Unable to create the fault counter."
 
@@ -954,7 +904,7 @@ test_missing_destination_root_is_created_with_its_whole_list_after_its_parent() 
 		export MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH MOCK_FAIL_STDERR
 		planning_run_recursive "$STATE_DIR" -P -o casesensitivity=insensitive
 	)
-	assertEquals "the pass must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$?"
+	blackbox_assert_status "the pass must exit 0" 0 "$?"
 	l_root=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
 	l_child_create="-o compression=lz4 -o readonly=off -o atime=off -o normalization=none -o utf8only=off"
 	assertEquals "the parent, the root and each child are created once" \
@@ -972,37 +922,9 @@ blackbox_properties_run_failing() {
 	l_failing_match=$1
 	l_failing_stderr=$2
 	shift 2
-	rm -rf "$CASE_DIR/fail_calls"
-	mkdir "$CASE_DIR/fail_calls" || fail "Unable to create the fault counter."
-	BLACKBOX_PROPERTIES_STATUS=0
-	(
-		MOCK_FAIL_TOOL=zfs
-		MOCK_FAIL_CALL=1
-		MOCK_FAIL_DIR="$CASE_DIR/fail_calls"
-		MOCK_FAIL_MATCH=$l_failing_match
-		MOCK_FAIL_STDERR=$l_failing_stderr
-		export MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH MOCK_FAIL_STDERR
+	blackbox_run_with_fault zfs 1 "$l_failing_match" "" "$l_failing_stderr" \
 		planning_run_recursive "$STATE_DIR" "$@"
-	) </dev/null || BLACKBOX_PROPERTIES_STATUS=$?
-}
-
-# Purpose: Fail unless the last run exited EXPECTED with one runtime failure
-# report naming STAGE and exactly MESSAGE, and started no change after the
-# injected failure (or at all, when none was injected).
-# Usage: blackbox_properties_assert_stopped LABEL EXPECTED STATUS STAGE MESSAGE
-blackbox_properties_assert_stopped() {
-	assertEquals "$1: exit status; stderr: $(cat "$CASE_DIR/zxfer.stderr")" "$2" "$3"
-	for l_stopped_line in "exit_status: $2" "failure_class: runtime" "failure_stage: $4" \
-		"message: $5"; do
-		grep -Fqx -e "$l_stopped_line" "$CASE_DIR/zxfer.stderr" ||
-			fail "$1: missing report line: $l_stopped_line
-stderr: $(cat "$CASE_DIR/zxfer.stderr")"
-	done
-	assertEquals "$1: exactly one failure report" \
-		1 "$(grep -c '^zxfer: failure report begin$' "$CASE_DIR/zxfer.stderr")"
-	assertEquals "$1: no change starts after the failure; zfs log: $(cat "$ZFS_LOG")" "" \
-		"$(awk '/^FAIL / { failed = 1 } /^MUTATE / && (failed || !injected) { print }' \
-			injected="$(grep -c '^FAIL ' "$ZFS_LOG")" "$ZFS_LOG")"
+	BLACKBOX_PROPERTIES_STATUS=$BLACKBOX_FAULT_STATUS
 }
 
 # Purpose: Seed STATE_DIR in CASE_DIR/NAME with the default rows, but no
@@ -1019,7 +941,7 @@ blackbox_properties_add_backfill_fixture() {
 	planning_add_property_fixtures_for_rows "$l_src_rows" "$l_src_rows" "$l_rows" "$l_rows"
 	printf '%s\t%s\t%s\n' casesensitivity sensitive - normalization none - utf8only off - \
 		>"$STATE_DIR/creation_rows.list" || fail "Unable to write the creation rows."
-	blackbox_properties_prepend_rules \
+	blackbox_prepend_manifest_rule \
 		"get -Hpo property,value,source casesensitivity,normalization,utf8only $ZXFER_MOCKBIN_SOURCE_ROOT*	$2	$3"
 }
 
@@ -1042,14 +964,13 @@ test_missing_creation_time_properties_are_read_back_and_enforced() {
 	for l_property in casesensitivity normalization utf8only; do
 		grep "^$l_property	" "$STATE_DIR/creation_rows.list" >"$STATE_DIR/alone_$l_property.list" ||
 			fail "Unable to write the $l_property row."
-		blackbox_properties_prepend_rules \
+		blackbox_prepend_manifest_rule \
 			"get -Hpo property,value,source -- $l_property $ZXFER_MOCKBIN_SOURCE_ROOT*	alone_$l_property.list	0"
 	done
 	blackbox_properties_run_failing \
 		"get -Hpo property,value,source -- utf8only $ZXFER_MOCKBIN_SOURCE_ROOT" \
 		"bad property list: property 'utf8only' does not apply to datasets of this type" -V -P
-	assertEquals "an inapplicable property is left out; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$BLACKBOX_PROPERTIES_STATUS"
+	blackbox_assert_status "an inapplicable property is left out" 0 "$BLACKBOX_PROPERTIES_STATUS"
 	planning_assert_no_mutations
 	assertEquals "after a failed comma-list get, each property is read alone after --" 9 \
 		"$(grep -Ec '^(FAIL 1 zfs )?get -Hpo property,value,source -- [a-z0-9]* ' "$ZFS_LOG")"
@@ -1060,10 +981,10 @@ test_missing_creation_time_properties_are_read_back_and_enforced() {
 	sed 's/^casesensitivity	sensitive/casesensitivity	insensitive/' \
 		"$STATE_DIR/creation_rows.list" >"$STATE_DIR/insensitive_rows.list" ||
 		fail "Unable to write the insensitive rows."
-	blackbox_properties_prepend_rules \
+	blackbox_prepend_manifest_rule \
 		"get -Hpo property,value,source casesensitivity,normalization,utf8only $ZXFER_MOCKBIN_SOURCE_ROOT	insensitive_rows.list	0"
 	planning_run_recursive "$STATE_DIR" -P
-	blackbox_properties_assert_stopped "creation-time mismatch" 1 "$?" "property transfer" \
+	blackbox_assert_stopped "creation-time mismatch" 1 "$?" "property transfer" \
 		'The property "casesensitivity" may only be set\nat filesystem creation time. To modify this property\nyou will need to first destroy target filesystem.'
 	planning_assert_no_send_receive
 }
@@ -1086,7 +1007,7 @@ test_skip_unsupported_probes_only_missing_names_and_warns_about_each_skip() {
 		"$l_dst_rows" "$l_dst_rows"
 	printf "property 'volmode' does not apply to datasets of this type\n" \
 		>"$STATE_DIR/volmode_not_applicable.list" || fail "Unable to write the volmode answer."
-	blackbox_properties_prepend_rules \
+	blackbox_prepend_manifest_rule \
 		"get -Hpo property,value,source volmode $ZXFER_MOCKBIN_DEST_MAPPED_ROOT*	volmode_not_applicable.list	1"
 	planning_add_unsupported_property_fixtures "$l_src_rows" "$l_dst_rows"
 
@@ -1107,48 +1028,142 @@ get -Hpo property,value,source volmode $l_root" \
 		"$(grep -cx 'Destination does not support property volmode=default' "$CASE_DIR/zxfer.stderr")"
 }
 
-# child1 is a volume on both sides, and every dataset has a snapshot to send
-# (-U scans the types of those). The destination volume lacks dedup, so -U
-# probes dedup there and skips it for volumes only: both filesystems get
-# dedup=on, the volume does not.
-test_skip_unsupported_keeps_volume_and_filesystem_skips_apart() {
+test_skip_unsupported_probes_duplicate_names_once_in_first_seen_order() {
 	planning_setup_env
-	planning_clone_state "$FIXTURE_DIR/incremental" unsupported_volume
+	planning_clone_state "$FIXTURE_DIR/incremental" unsupported_duplicate_names
+	l_rows=$(planning_property_default_rows)
+	planning_add_property_fixtures_for_rows "$l_rows" "$l_rows" "$l_rows" "$l_rows"
+	l_source_names=$(printf '%s\n' volmode compression overlay com.x:note volmode checksum overlay)
+	planning_add_unsupported_property_fixtures "$l_source_names" "$l_rows"
+
+	planning_run_property_pass -U
+	l_root=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
+	assertEquals "Probe each missing built-in name once, in source order." \
+		"get -Hpo property,value,source volmode $l_root
+get -Hpo property,value,source overlay $l_root
+get -Hpo property,value,source checksum $l_root" \
+		"$(grep '^get -Hpo property,value,source ' "$ZFS_LOG")"
+}
+
+# Purpose: Make child1 a volume on both sides. Only the destination volume
+# lacks dedup. Use the same name lists for -U probes and live property reads.
+# Usage: blackbox_properties_add_volume_without_dedup after planning_clone_state
+blackbox_properties_add_volume_without_dedup() {
+	l_dst=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
+	l_src=$ZXFER_MOCKBIN_SOURCE_ROOT
 	l_rows=$(planning_property_default_rows)
 	l_src_fs=$(printf '%s\ndedup\ton\tlocal' "$l_rows")
 	l_dst_fs=$(printf '%s\ndedup\toff\tlocal' "$l_rows")
 	planning_add_property_fixtures_for_rows "$l_src_fs" "$l_src_fs" "$l_dst_fs" "$l_dst_fs"
 	l_volume=$(printf '%s\t%s\t%s\n' type volume - volsize 1073741824 local compression lz4 local)
-	blackbox_properties_use_rows src "$ZXFER_MOCKBIN_SOURCE_ROOT/child1" \
-		"$(printf '%s\ndedup\ton\tlocal' "$l_volume")"
-	blackbox_properties_use_rows dst "$ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1" "$l_volume"
-	printf '%s\tfilesystem\n%s\tvolume\n%s\tfilesystem\n' "$ZXFER_MOCKBIN_SOURCE_ROOT" \
-		"$ZXFER_MOCKBIN_SOURCE_ROOT/child1" "$ZXFER_MOCKBIN_SOURCE_ROOT/child2" \
-		>"$STATE_DIR/src_types.list" || fail "Unable to write the source types."
-	printf 'volume\n' >"$STATE_DIR/type_volume.list" || fail "Unable to write the volume type."
-	for l_names in src_fs:"$l_src_fs" dst_fs:"$l_dst_fs" src_volume:"$(printf '%s\ndedup' "$l_volume")" \
-		dst_volume:"$l_volume"; do
-		printf '%s\n' "${l_names#*:}" | cut -f1 >"$STATE_DIR/names_${l_names%%:*}.list" ||
-			fail "Unable to write the ${l_names%%:*} property names."
-	done
+	blackbox_properties_use_rows src "$l_src/child1" "$(printf '%s\ndedup\ton\tlocal' "$l_volume")"
+	l_src_volume_names=$l_live_file.names
+	blackbox_properties_use_rows dst "$l_dst/child1" "$l_volume"
+	l_dst_volume_names=$l_live_file.names
+	printf '%s\tfilesystem\n%s\tvolume\n%s\tfilesystem\n' "$l_src" "$l_src/child1" "$l_src/child2" \
+		>"$STATE_DIR/src_types.list" || fail "Unable to write source types."
+	# Return only the requested types when -N selects a subset of the tree.
+	if ! sed -n '1p' "$STATE_DIR/src_types.list" >"$STATE_DIR/root_type.list" ||
+		! sed -n '2p' "$STATE_DIR/src_types.list" >"$STATE_DIR/child_type.list" ||
+		! sed -n '1,2p' "$STATE_DIR/src_types.list" >"$STATE_DIR/root_child_types.list" ||
+		! sed '2d' "$STATE_DIR/src_types.list" >"$STATE_DIR/fs_types.list"; then
+		fail "Unable to write source type subsets."
+	fi
+	printf 'volume\n' >"$STATE_DIR/type_volume.list" || fail "Unable to write volume type."
 	printf "bad property list: invalid property 'dedup'\n" >"$STATE_DIR/dedup_unknown.list" ||
-		fail "Unable to write the dedup answer."
-	l_src=$ZXFER_MOCKBIN_SOURCE_ROOT
-	l_dst=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
-	blackbox_properties_prepend_rules \
+		fail "Unable to write dedup answer."
+	blackbox_prepend_manifest_rule \
+		"get -Hpo name,value type $l_src	root_type.list	0" \
+		"get -Hpo name,value type $l_src/child1	child_type.list	0" \
+		"get -Hpo name,value type $l_src $l_src/child1	root_child_types.list	0" \
+		"get -Hpo name,value type $l_src $l_src/child2	fs_types.list	0" \
 		"get -Hpo name,value type $l_src*	src_types.list	0" \
-		"get -Hpo property all $l_src	names_src_fs.list	0" \
-		"get -Hpo property all $l_src/child1	names_src_volume.list	0" \
+		"get -Hpo property all $l_src	src_props_root.names	0" \
+		"get -Hpo property all $l_src/child1	$l_src_volume_names	0" \
 		"get -Hpo value type $l_dst/child1	type_volume.list	0" \
-		"get -Hpo property all $l_dst	names_dst_fs.list	0" \
-		"get -Hpo property all $l_dst/child1	names_dst_volume.list	0" \
+		"get -Hpo property all $l_dst	dst_props_root.names	0" \
+		"get -Hpo property all $l_dst/child1	$l_dst_volume_names	0" \
 		"get -Hpo property,value,source dedup $l_dst/child1	dedup_unknown.list	1"
+}
+
+# Ordinary -N must ignore a child that cannot be probed. With -d a child
+# already queued for cleanup also receives properties, even without snapshots.
+test_skip_unsupported_nonrecursive_scan_follows_the_property_queue() {
+	planning_setup_env
+	planning_clone_state "$FIXTURE_DIR/noop" unsupported_N
+	blackbox_properties_add_volume_without_dedup
+	blackbox_run_with_fault zfs 1 "get -Hpo property all $l_src/child1" 73 "permission denied" \
+		planning_run_zxfer "$STATE_DIR" -U -P -N "$l_src" "$ZXFER_MOCKBIN_DEST_ROOT"
+	blackbox_assert_status "An unselected volume cannot block -N" 0 "$?"
+	assertEquals "Only the named source is queried" "get -Hpo name,value type $l_src" \
+		"$(grep '^get -Hpo name,value type ' "$ZFS_LOG")"
+	assertEquals "Only the named destination is changed" "MUTATE set dedup=on $l_dst" \
+		"$(blackbox_properties_mutations)"
+
+	planning_empty_child1_source_listing "" 0
+	: >"$ZFS_LOG"
+	planning_run_zxfer "$STATE_DIR" -d -U -P -N "$l_src" "$ZXFER_MOCKBIN_DEST_ROOT"
+	blackbox_assert_status "Probe the queued volume with -N -d" 0 "$?"
+	assertEquals "The cleanup target joins the parent in the scan" \
+		"get -Hpo name,value type $l_src $l_src/child1" "$(grep '^get -Hpo name,value type ' "$ZFS_LOG")"
+	assertEquals "The destination volume rejects dedup" \
+		"get -Hpo property,value,source dedup $l_dst/child1" "$(grep '^get -Hpo property,value,source dedup ' "$ZFS_LOG")"
+	assertEquals "Only the filesystem can receive dedup" "MUTATE set dedup=on $l_dst" \
+		"$(grep '^MUTATE set ' "$ZFS_LOG")"
+}
+
+# Every dataset has a snapshot to send. Only the filesystems get dedup=on.
+test_skip_unsupported_keeps_volume_and_filesystem_skips_apart() {
+	planning_setup_env
+	planning_clone_state "$FIXTURE_DIR/incremental" unsupported_volume
+	blackbox_properties_add_volume_without_dedup
 
 	planning_run_property_pass -U -P
+	l_dst=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
 	assertEquals "dedup is set on the filesystems only" \
 		"MUTATE set dedup=on $l_dst
 MUTATE set dedup=on $l_dst/child2" "$(blackbox_properties_mutations)"
 	assertEquals "dedup is probed on the destination volume only" \
+		"get -Hpo property,value,source dedup $l_dst/child1" \
+		"$(grep '^get -Hpo property,value,source [^ ]* ' "$ZFS_LOG" | grep -v ' all ')"
+}
+
+# On a no-op recursive pass (nothing to send), -U still scans the full source
+# dataset inventory so a volume child with unsupported dedup is probed and
+# skipped while filesystems receive dedup=on.
+test_skip_unsupported_scans_volume_with_no_snapshots_to_send() {
+	planning_setup_env
+	planning_clone_state "$FIXTURE_DIR/noop" unsupported_noop_volume
+	blackbox_properties_add_volume_without_dedup
+
+	planning_run_property_pass -U -P
+	l_dst=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
+	assertEquals "dedup is set on the filesystems only" \
+		"MUTATE set dedup=on $l_dst
+MUTATE set dedup=on $l_dst/child2" "$(blackbox_properties_mutations)"
+	assertEquals "dedup is probed on the no-send destination volume" \
+		"get -Hpo property,value,source dedup $l_dst/child1" \
+		"$(grep '^get -Hpo property,value,source [^ ]* ' "$ZFS_LOG" | grep -v ' all ')"
+}
+
+# The source volume has no snapshots. It still needs the -U probe, and
+# -d must confirm the empty source before removing its destination snapshots.
+test_skip_unsupported_scans_extra_delete_volume_under_R_d_U_P() {
+	planning_setup_env
+	planning_clone_state "$FIXTURE_DIR/noop" unsupported_RdUP_volume
+	blackbox_properties_add_volume_without_dedup
+	planning_empty_child1_source_listing "" 0
+
+	planning_run_property_pass -d -U -P
+	l_dst=$ZXFER_MOCKBIN_DEST_MAPPED_ROOT
+	planning_assert_no_send_receive
+	assertEquals "Only filesystems get dedup. Recheck the source volume before deleting its replicas." \
+		"MUTATE set dedup=on $l_dst
+MUTATE set dedup=on $l_dst/child2
+list -H -d 1 -o name -t snapshot $ZXFER_MOCKBIN_SOURCE_ROOT/child1
+MUTATE destroy $l_dst/child1@snap3,snap2,snap1" \
+		"$(grep -E '^(MUTATE |list -H -d 1 -o name -t snapshot )' "$ZFS_LOG")"
+	assertEquals "dedup is probed once on the destination volume" \
 		"get -Hpo property,value,source dedup $l_dst/child1" \
 		"$(grep '^get -Hpo property,value,source [^ ]* ' "$ZFS_LOG" | grep -v ' all ')"
 }
@@ -1181,12 +1196,6 @@ MUTATE set $l_set $ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child2" "$(blackbox_properties
 	done
 }
 
-# Purpose: Print how many control bytes other than LF and TAB a file holds.
-# Usage: blackbox_properties_count_control_bytes FILE
-blackbox_properties_count_control_bytes() {
-	LC_ALL=C tr -dc '\001-\010\013-\037\177' <"$1" | wc -c | tr -d ' '
-}
-
 # -v prints, for each changed dataset, the decoded set and inherit lists and
 # each command before it runs: the local zfs command, or over -T the ssh
 # command line. A value holding control bytes is shown escaped in the set and
@@ -1212,7 +1221,7 @@ test_verbose_shows_decoded_lists_and_each_command() {
 					"${l_line%% *}" "$(grep -cxF -e "${l_line#* }" "$CASE_DIR/zxfer.stdout")"
 			done
 		else
-			planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
+			zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
 				fail "Unable to write socket-aware mock ssh."
 			PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
 				planning_run_property_pass -T localhost -v -P
@@ -1247,9 +1256,9 @@ test_verbose_shows_decoded_lists_and_each_command() {
 			"$(grep -cxF -e "$l_line" "$CASE_DIR/zxfer.stderr")"
 	done
 	assertEquals "stdout holds no control byte but LF and TAB" \
-		0 "$(blackbox_properties_count_control_bytes "$CASE_DIR/zxfer.stdout")"
+		0 "$(blackbox_count_control_bytes "$CASE_DIR/zxfer.stdout")"
 	assertEquals "stderr holds no control byte but LF and TAB" \
-		0 "$(blackbox_properties_count_control_bytes "$CASE_DIR/zxfer.stderr")"
+		0 "$(blackbox_count_control_bytes "$CASE_DIR/zxfer.stderr")"
 	l_expected=$(
 		for l_child in child1 child2; do
 			printf '%s\n' 'ARGV 3' '[set]' "[com.x:tag=$l_value]" "[$l_root/$l_child]" \
@@ -1271,7 +1280,7 @@ test_property_reads_fall_back_to_one_dataset_at_a_time() {
 	planning_clone_state "$FIXTURE_DIR/noop" read_nonrecursive
 	planning_add_property_transfer_fixtures
 	planning_run_zxfer "$STATE_DIR" -V -P -N "$l_src" "$ZXFER_MOCKBIN_DEST_ROOT"
-	assertEquals "-N -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$?"
+	blackbox_assert_status "-N -P must exit 0" 0 "$?"
 	l_reads=$(grep '^get ' "$ZFS_LOG")
 	assertEquals "-N reads the dataset of each side alone, name list last" \
 		"get -Hpo property,value,source all $l_src
@@ -1345,7 +1354,7 @@ test_property_read_failures_stop_with_the_dataset_and_the_zfs_diagnostic() {
 	planning_force_manifest_failure \
 		"get -r -t filesystem,volume -Hpo name,property,value,source all $l_src" 1
 	blackbox_properties_run_failing "get -Hpo property,value,source all $l_src" "$l_denied" -P
-	blackbox_properties_assert_stopped "source read" 1 "$BLACKBOX_PROPERTIES_STATUS" \
+	blackbox_assert_stopped "source read" 1 "$BLACKBOX_PROPERTIES_STATUS" \
 		"property transfer" "$l_denied"
 
 	blackbox_properties_add_rows_fixture read_destination
@@ -1353,41 +1362,41 @@ test_property_read_failures_stop_with_the_dataset_and_the_zfs_diagnostic() {
 		"get -r -t filesystem,volume -Hpo name,property,value,source all $ZXFER_MOCKBIN_DEST_ROOT" 1
 	blackbox_properties_run_failing "get -Hpo property,value,source all $l_dst" \
 		"cannot open '$l_dst': permission denied" -P
-	blackbox_properties_assert_stopped "destination read" 1 "$BLACKBOX_PROPERTIES_STATUS" \
+	blackbox_assert_stopped "destination read" 1 "$BLACKBOX_PROPERTIES_STATUS" \
 		"property transfer" \
 		"Failed to retrieve destination properties for [$l_dst]: cannot open '$l_dst': permission denied"
 
 	blackbox_properties_add_rows_fixture repeated_name
 	blackbox_properties_use_rows dst "$l_dst" "$(printf '%s\ncompression\tgzip\tlocal' "$l_rows")"
 	planning_run_zxfer "$STATE_DIR" -P -R "$l_src" "$ZXFER_MOCKBIN_DEST_ROOT"
-	blackbox_properties_assert_stopped "repeated destination name" 1 "$?" "property transfer" \
+	blackbox_assert_stopped "repeated destination name" 1 "$?" "property transfer" \
 		"Failed to retrieve destination properties for [$l_dst]: Failed to parse the properties of dataset [$l_dst]: the zfs get property list is malformed, repeats a name, or does not match the values."
 
 	blackbox_properties_add_multiline_root_fixture lone_read 'a@LF@b'
 	: >"$ZFS_LOG"
 	blackbox_properties_run_failing "get -Ho property,value,source -- com.x:note $l_src" \
 		"$l_denied" -P
-	blackbox_properties_assert_stopped "lone re-read" 1 "$BLACKBOX_PROPERTIES_STATUS" \
+	blackbox_assert_stopped "lone re-read" 1 "$BLACKBOX_PROPERTIES_STATUS" \
 		"property transfer" "Failed to read property [com.x:note] of dataset [$l_src]: $l_denied"
 
 	blackbox_properties_add_backfill_fixture creation_read - 1
 	blackbox_properties_run_failing "get -Hpo property,value,source -- casesensitivity $l_src" \
 		"permission denied" -P
-	blackbox_properties_assert_stopped "creation-time property read" 1 \
+	blackbox_assert_stopped "creation-time property read" 1 \
 		"$BLACKBOX_PROPERTIES_STATUS" "property transfer" \
 		"Failed to retrieve required creation-time property [casesensitivity] for dataset [$l_src]: permission denied"
 
 	blackbox_properties_add_rows_fixture snapshot_type
 	blackbox_properties_use_rows src "$l_src" "$(planning_property_rows_with "$l_rows" type snapshot -)"
 	planning_run_zxfer "$STATE_DIR" -P -R "$l_src" "$ZXFER_MOCKBIN_DEST_ROOT"
-	blackbox_properties_assert_stopped "source type" 1 "$?" "property transfer" \
+	blackbox_assert_stopped "source type" 1 "$?" "property transfer" \
 		"Invalid source dataset type for [$l_src]: snapshot"
 
 	blackbox_properties_add_rows_fixture empty_volsize
 	blackbox_properties_use_rows src "$l_src" \
 		"$(printf '%s\t%s\t%s\n' type volume - volsize - - compression lz4 local)"
 	planning_run_zxfer "$STATE_DIR" -P -R "$l_src" "$ZXFER_MOCKBIN_DEST_ROOT"
-	blackbox_properties_assert_stopped "zvol size" 1 "$?" "property transfer" \
+	blackbox_assert_stopped "zvol size" 1 "$?" "property transfer" \
 		"Failed to retrieve source zvol size for [$l_src]: empty volsize"
 }
 
@@ -1405,41 +1414,41 @@ test_property_change_failures_stop_at_the_failing_command() {
 
 	blackbox_properties_add_rows_fixture set_failure "" "" "$l_root_differs"
 	blackbox_properties_run_failing "set *" "cannot set property for '$l_dst': permission denied" -P
-	blackbox_properties_assert_stopped "set" 1 "$BLACKBOX_PROPERTIES_STATUS" \
+	blackbox_assert_stopped "set" 1 "$BLACKBOX_PROPERTIES_STATUS" \
 		"property transfer" "Error when setting properties on destination filesystem."
 
 	blackbox_properties_add_rows_fixture inherit_failure "" "$l_child_inherits"
 	blackbox_properties_run_failing "inherit *" \
 		"cannot inherit compression for '$l_dst/child1': permission denied" -P
-	blackbox_properties_assert_stopped "inherit" 1 "$BLACKBOX_PROPERTIES_STATUS" \
+	blackbox_assert_stopped "inherit" 1 "$BLACKBOX_PROPERTIES_STATUS" \
 		"property transfer" "Error when inheriting properties on destination filesystem."
 
 	blackbox_properties_add_rows_fixture create_failure
-	blackbox_properties_drop_destination_child child2
+	blackbox_drop_destination_child child2
 	blackbox_properties_run_failing "create *" "cannot create '$l_dst/child2': permission denied" -P
-	blackbox_properties_assert_stopped "create" 1 "$BLACKBOX_PROPERTIES_STATUS" \
+	blackbox_assert_stopped "create" 1 "$BLACKBOX_PROPERTIES_STATUS" \
 		"property transfer" "Error when creating destination filesystem."
 
 	blackbox_properties_add_rows_fixture probe_failure
-	blackbox_properties_drop_destination_child child2
+	blackbox_drop_destination_child child2
 	blackbox_properties_run_failing "list -H $l_dst/child2" \
 		"cannot open '$l_dst/child2': permission denied" -P
-	blackbox_properties_assert_stopped "existence probe" 1 "$BLACKBOX_PROPERTIES_STATUS" \
+	blackbox_assert_stopped "existence probe" 1 "$BLACKBOX_PROPERTIES_STATUS" \
 		"property transfer" \
 		"Failed to determine whether destination dataset [$l_dst/child2] exists: cannot open '$l_dst/child2': permission denied"
 
 	blackbox_properties_add_rows_fixture create_parent_read
-	blackbox_properties_drop_destination_child child1
+	blackbox_drop_destination_child child1
 	blackbox_properties_run_failing "get -Hpo property,value,source all $l_dst" \
 		"cannot open '$l_dst': permission denied" -o compression=gzip
-	blackbox_properties_assert_stopped "parent read for a create" 1 \
+	blackbox_assert_stopped "parent read for a create" 1 \
 		"$BLACKBOX_PROPERTIES_STATUS" "property transfer" \
 		"Failed to retrieve parent destination properties for [$l_dst]: cannot open '$l_dst': permission denied"
 
 	blackbox_properties_add_rows_fixture inherit_parent_read "" "$l_child_inherits" "$l_root_differs"
 	blackbox_properties_run_failing "get -Hpo property,value,source all $l_dst" \
 		"cannot open '$l_dst': permission denied" -P
-	blackbox_properties_assert_stopped "parent read for an inherit" 1 \
+	blackbox_assert_stopped "parent read for an inherit" 1 \
 		"$BLACKBOX_PROPERTIES_STATUS" "property transfer" \
 		"Failed to reconcile inherited child properties for destination [$l_dst/child1]."
 }
@@ -1462,7 +1471,7 @@ test_skip_unsupported_scan_failures_stop_before_any_change() {
 			"$l_scan_dst" "$l_scan_dst"
 		planning_add_unsupported_property_fixtures "$l_scan_src" "$l_scan_dst"
 		blackbox_properties_run_failing "$l_scan_match" "$l_scan_stderr" -U -P
-		blackbox_properties_assert_stopped "$l_scan_name" 1 "$BLACKBOX_PROPERTIES_STATUS" \
+		blackbox_assert_stopped "$l_scan_name" 1 "$BLACKBOX_PROPERTIES_STATUS" \
 			"snapshot discovery" "$l_scan_message"
 	done <<EOF
 source_types|get -Hpo name,value type *|permission denied|Failed to retrieve source dataset types for unsupported-property scan: permission denied
@@ -1475,12 +1484,139 @@ EOF
 	assertEquals "every failure row ran" 6 "$l_scan_rows"
 }
 
+# A failed -U probe must leave the source and services alone, even when
+# the requested snapshot would be the only new work on a matching tree.
+test_skip_unsupported_scan_failure_precedes_migration_and_snapshot() {
+	planning_setup_env
+	if ! planning_write_mock_svcadm "$MOCKBIN_DIR/svcadm" || [ ! -x "$MOCKBIN_DIR/svcadm" ]; then
+		fail "The migration case requires the mock svcadm."
+		return 1
+	fi
+	l_src=$ZXFER_MOCKBIN_SOURCE_ROOT
+	for l_mode in migration snapshot matching; do
+		case $l_mode in
+		migration) set -- incremental -m -c svc:/site/test ;;
+		snapshot) set -- incremental -s -P ;;
+		matching) set -- noop -s ;;
+		esac
+		planning_clone_state "$FIXTURE_DIR/$1" "$l_mode"
+		shift
+		printf 'yes\n' >"$STATE_DIR/mounted_yes.list"
+		printf '%s\t%s\t0\n' "get -Ho value mounted *" mounted_yes.list "unmount *" - \
+			>>"$STATE_DIR/manifest"
+		: >"$ZFS_LOG"
+		l_scan_status=0
+		blackbox_run_with_fault zfs 1 "get -Hpo name,value type $l_src $l_src/child1 $l_src/child2" \
+			73 "permission denied" planning_run_recursive "$STATE_DIR" -U "$@" || l_scan_status=$?
+		blackbox_assert_stopped "$l_mode" 73 "$l_scan_status" "snapshot discovery" \
+			"Failed to retrieve source dataset types for unsupported-property scan: permission denied"
+		planning_assert_no_changes
+		assertEquals "$l_mode must leave services and mounts alone" "" \
+			"$(grep -E '^(svcadm |unmount )' "$ZFS_LOG")"
+	done
+}
+
+# Only the volume has snapshots until -m or -s snapshots its parent. Also
+# reverse the roles to check a volume about to get its first snapshot.
+test_skip_unsupported_checks_snapshotless_datasets_before_migration_and_snapshot() {
+	planning_setup_env
+	if ! planning_write_mock_svcadm "$MOCKBIN_DIR/svcadm" || [ ! -x "$MOCKBIN_DIR/svcadm" ]; then
+		fail "The migration case requires the mock svcadm."
+		return 1
+	fi
+	for l_mode in Nm Rm Rs volume cleanup; do
+		planning_clone_state "$FIXTURE_DIR/noop" "unsupported_$l_mode"
+		blackbox_properties_add_volume_without_dedup
+		l_probe=$l_src
+		l_inventory_count=1
+		case $l_mode in
+		Nm)
+			set -- -m -c svc:/site/test -N
+			l_inventory_count=0
+			;;
+		Rm) set -- -m -c svc:/site/test -R ;;
+		Rs) set -- -s -P -R ;;
+		cleanup) set -- -s -P -d -R ;;
+		volume)
+			set -- -s -P -R
+			l_probe=$l_src/child1
+			;;
+		esac
+		for l_side in src dst; do
+			case $l_mode:$l_side in
+			volume:*) grep -v '/child1@' "$STATE_DIR/${l_side}_snapshots.list" ;;
+			cleanup:dst) cat "$STATE_DIR/dst_snapshots.list" ;;
+			*) grep '/child1@' "$STATE_DIR/${l_side}_snapshots.list" ;;
+			esac >"$STATE_DIR/$l_side.before" ||
+				fail "Unable to select the matching snapshots."
+		done
+		printf 'yes\n' >"$STATE_DIR/mounted.list"
+		blackbox_prepend_manifest_rule \
+			"list -Hr -o name,guid -s creation -t snapshot $l_src	src.before	0	once" \
+			"list -Hr -o name,guid -t snapshot $l_dst	dst.before	0" \
+			"get -Ho value mounted $l_src	mounted.list	0" \
+			"unmount $l_src	-	0"
+
+		: >"$ZFS_LOG"
+		blackbox_run_with_fault zfs 1 "get -Hpo property all $l_probe" 73 "permission denied" \
+			planning_run_zxfer "$STATE_DIR" -U "$@" "$l_src" "$ZXFER_MOCKBIN_DEST_ROOT"
+		blackbox_assert_stopped "$l_mode" 73 "$?" "snapshot discovery" \
+			"Failed to retrieve source property list for dataset [$l_probe]: permission denied"
+		planning_assert_no_changes
+		assertEquals "$l_mode must leave services and mounts alone" "" \
+			"$(grep -E '^(svcadm |unmount )' "$ZFS_LOG")"
+		assertEquals "$l_mode should only list recursive datasets once, including with -d" "$l_inventory_count" \
+			"$(grep -Fxc "list -Hr -t filesystem,volume -o name $l_src" "$ZFS_LOG")"
+	done
+}
+
+test_recursive_snapshot_support_scan_respects_exclusions() {
+	planning_setup_env
+	planning_clone_state "$FIXTURE_DIR/noop" unsupported_exclusions
+	blackbox_properties_add_volume_without_dedup
+	for l_exclude in "^$l_src$|/child2$" "$l_src"; do
+		: >"$ZFS_LOG"
+		blackbox_run_with_fault zfs 1 "get -Hpo property all $l_src" 73 "permission denied" \
+			planning_run_recursive "$STATE_DIR" -s -P -U -x "$l_exclude"
+		blackbox_assert_status "An excluded root cannot block -s -U" 0 "$?"
+		l_expected=""
+		[ "$l_exclude" = "$l_src" ] || l_expected="get -Hpo name,value type $l_src/child1"
+		assertEquals "Only the selected datasets need a type check, once" "$l_expected" \
+			"$(grep '^get -Hpo name,value type ' "$ZFS_LOG")"
+	done
+}
+
+test_recursive_snapshot_support_scan_requires_complete_inventory() {
+	planning_setup_env
+	l_src=$ZXFER_MOCKBIN_SOURCE_ROOT
+	for l_inventory_case in failed rootless outside; do
+		planning_clone_state "$FIXTURE_DIR/noop" "unsupported_$l_inventory_case"
+		l_inventory_status=1
+		l_message="Failed to validate the source dataset inventory for recursive snapshot preflight."
+		case $l_inventory_case in
+		failed)
+			printf '%s\n' "$l_src" >"$STATE_DIR/src_datasets.list"
+			blackbox_prepend_manifest_rule \
+				"list -Hr -t filesystem,volume -o name $l_src	src_datasets.list	73"
+			l_inventory_status=73
+			l_message="Failed to retrieve source dataset inventory for recursive snapshot preflight."
+			;;
+		rootless) printf '%s/child1\n' "$l_src" >"$STATE_DIR/src_datasets.list" ;;
+		outside) printf '%s-other\n' "$l_src" >>"$STATE_DIR/src_datasets.list" ;;
+		esac
+		: >"$ZFS_LOG"
+		planning_run_recursive "$STATE_DIR" -s -P -U
+		blackbox_assert_stopped "$l_inventory_case" "$l_inventory_status" "$?" "snapshot discovery" "$l_message"
+		planning_assert_no_changes
+	done
+}
+
 # -e restores each dataset from its own row of the backup file: a dataset
 # whose row is missing, or repeated, is a usage error before any change.
 test_restore_row_missing_or_repeated_for_a_dataset_is_a_usage_error() {
 	planning_setup_backup_env restore_rows
 	planning_run_backup_zxfer -k -P
-	assertEquals "-k -P must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" 0 "$?"
+	blackbox_assert_status "-k -P must exit 0" 0 "$?"
 	cp "$PRIMARY_FILE" "$CASE_DIR/backup.saved" || fail "Unable to keep the backup file."
 	l_pair="filesystem $ZXFER_MOCKBIN_SOURCE_ROOT/child1 and destination $ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child1"
 

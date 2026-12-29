@@ -36,6 +36,8 @@
 #         labeled and profiled by the role it serves.
 #       test_remote_host_spec_needing_shell_syntax_is_a_usage_error_before_any_ssh
 #       → quotes or a backslash in a host spec exit 2 before ssh or zfs.
+#       test_remote_repeated_host_options_validate_every_spec_and_use_the_last
+#       → a later -O or -T can replace a valid host but cannot hide a bad one.
 #       test_remote_ssh_policy_environment_shapes_every_ssh_argv
 #       → ambient config drops the managed -o options; the managed policy
 #         leads every master, command and close argv.
@@ -72,18 +74,15 @@ TESTS_DIR=$(dirname "$0")
 # 1 for destination-side calls). The minimal mock ssh rejects -M.
 test_remote_target_discovery_succeeds_with_very_verbose() {
 	planning_setup_env
-	zxfer_mockbin_write_minimal_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write minimal mock ssh."
-	SSH_LOG="$CASE_DIR/ssh.log"
-	export MOCK_SSH_LOG="$SSH_LOG"
+	planning_setup_socket_ssh
+	export MOCK_SSH_LOG="$SSH_LOG" MOCK_SSH_REJECT_CONTROL_MASTER=1
 
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
 		planning_run_recursive "$FIXTURE_DIR/noop" -V -O localhost -T localhost
 	l_remote_noop_status=$?
-	unset MOCK_SSH_LOG
+	unset MOCK_SSH_LOG MOCK_SSH_REJECT_CONTROL_MASTER
 
-	assertEquals "-V remote no-op must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_remote_noop_status"
+	blackbox_assert_status "-V remote no-op must exit 0" 0 "$l_remote_noop_status"
 	assertTrue "the -T destination snapshot listing must have run over ssh" \
 		"grep -q \"'list' '-Hr' '-o' 'name,guid' '-t' 'snapshot' '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT'\" '$SSH_LOG'"
 	for l_remote_noop_role in origin target; do
@@ -93,8 +92,7 @@ test_remote_target_discovery_succeeds_with_very_verbose() {
 	done
 	assertFalse "without control-socket support no command may name a socket" \
 		"grep -q -- '-S ' '$SSH_LOG'"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant: a clean remote-origin pull no-op opens the origin's ssh control
@@ -103,10 +101,7 @@ test_remote_target_discovery_succeeds_with_very_verbose() {
 # once at exit.
 test_remote_origin_pull_noop_opens_master_first_and_probes_once() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_pull_noop.log"
-	: >"$SSH_LOG"
+	planning_setup_socket_ssh ssh_pull_noop.log
 	export MOCK_SSH_LOG="$SSH_LOG"
 
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
@@ -114,8 +109,7 @@ test_remote_origin_pull_noop_opens_master_first_and_probes_once() {
 	l_pull_noop_status=$?
 	unset MOCK_SSH_LOG
 
-	assertEquals "-O pull no-op must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_pull_noop_status"
+	blackbox_assert_status "-O pull no-op must exit 0" 0 "$l_pull_noop_status"
 	planning_assert_ssh_commands_multiplexed 1
 	assertTrue "the origin master must use the origin role socket" \
 		"grep -q -- '-M -S [^ ]*/ssh-origin.sock -fN localhost' '$SSH_LOG'"
@@ -123,8 +117,7 @@ test_remote_origin_pull_noop_opens_master_first_and_probes_once() {
 		1 "$(planning_count_remote_script_marker 'ZXFER_REMOTE_CAPS_V2')"
 	assertTrue "the source listing must run over the origin master" \
 		"grep -q -- 'ssh-origin.sock localhost .*snapshot' '$SSH_LOG'"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant: a clean -T push no-op opens the target's master before its first
@@ -133,10 +126,7 @@ test_remote_origin_pull_noop_opens_master_first_and_probes_once() {
 # reads it), and closes the master once at exit.
 test_remote_target_push_noop_opens_master_first_and_probes_once() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_push_noop.log"
-	: >"$SSH_LOG"
+	planning_setup_socket_ssh ssh_push_noop.log
 	export MOCK_SSH_LOG="$SSH_LOG"
 
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
@@ -144,8 +134,7 @@ test_remote_target_push_noop_opens_master_first_and_probes_once() {
 	l_push_noop_status=$?
 	unset MOCK_SSH_LOG
 
-	assertEquals "-T push no-op must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_push_noop_status"
+	blackbox_assert_status "-T push no-op must exit 0" 0 "$l_push_noop_status"
 	planning_assert_ssh_commands_multiplexed 1
 	assertTrue "the target master must use the target role socket" \
 		"grep -q -- '-M -S [^ ]*/ssh-target.sock -fN localhost' '$SSH_LOG'"
@@ -155,8 +144,7 @@ test_remote_target_push_noop_opens_master_first_and_probes_once() {
 		1 "$(grep -c -- "ssh-target.sock localhost .*'list' '-Hr' '-o' 'name,guid' '-t' 'snapshot' '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT'" "$SSH_LOG")"
 	assertEquals "a no-op must not list the destination dataset inventory" \
 		0 "$(grep -c -- "'filesystem,volume'" "$SSH_LOG")"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant: with distinct -O and -T host specs each role opens its own master
@@ -166,18 +154,14 @@ test_remote_target_push_noop_opens_master_first_and_probes_once() {
 # capability probe, since both roles ask that host the same questions.
 test_remote_origin_and_target_noop_open_one_master_per_host_spec() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_both_noop.log"
-	: >"$SSH_LOG"
+	planning_setup_socket_ssh ssh_both_noop.log
 	export MOCK_SSH_LOG="$SSH_LOG"
 
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
 		planning_run_recursive "$FIXTURE_DIR/noop" -O localhost -T 127.0.0.1
 	l_both_noop_status=$?
 
-	assertEquals "-O -T no-op must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_both_noop_status"
+	blackbox_assert_status "-O -T no-op must exit 0" 0 "$l_both_noop_status"
 	planning_assert_ssh_commands_multiplexed 2
 	assertEquals "each host must cost exactly one capability probe round trip" \
 		2 "$(planning_count_remote_script_marker 'ZXFER_REMOTE_CAPS_V2')"
@@ -194,15 +178,13 @@ test_remote_origin_and_target_noop_open_one_master_per_host_spec() {
 	l_same_noop_status=$?
 	unset MOCK_SSH_LOG
 
-	assertEquals "-O -T no-op to one host spec must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_same_noop_status"
+	blackbox_assert_status "-O -T no-op to one host spec must exit 0" 0 "$l_same_noop_status"
 	planning_assert_ssh_commands_multiplexed 1
 	assertFalse "one host spec must not open a second master" \
 		"grep -q -- 'ssh-target.sock' '$SSH_LOG'"
 	assertEquals "one host spec must cost exactly one capability probe round trip" \
 		1 "$(planning_count_remote_script_marker 'ZXFER_REMOTE_CAPS_V2')"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # Invariant: when a long TMPDIR would push the control-socket path past the
@@ -213,10 +195,7 @@ test_remote_origin_and_target_noop_open_one_master_per_host_spec() {
 # accept the 0700 TMPDIR they made and a root-owned sticky default root.
 test_remote_noop_under_a_long_tmpdir_removes_its_short_socket_directory() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_long_tmpdir.log"
-	: >"$SSH_LOG"
+	planning_setup_socket_ssh ssh_long_tmpdir.log
 	l_long_component="zxfer-long-tmpdir-component-00000000000000000000000000000"
 	l_long_tmpdir="$CASE_DIR/$l_long_component/$l_long_component"
 	mkdir -p "$l_long_tmpdir" || fail "Unable to create the long TMPDIR."
@@ -234,8 +213,8 @@ test_remote_noop_under_a_long_tmpdir_removes_its_short_socket_directory() {
 		planning_run_recursive "$FIXTURE_DIR/noop" -O localhost
 	)
 	l_long_tmpdir_status=$?
-	l_long_socket=$(awk '$1 == "-M" || index($0, " -M -S ") {
-		for (i = 1; i < NF; i++) if ($i == "-S") { print $(i + 1); exit }
+	l_long_socket=$(awk '$1 == "master" {
+		for (i = 2; i < NF; i++) if ($i == "-S") { print $(i + 1); exit }
 	}' "$SSH_LOG")
 	l_long_socket_dir=${l_long_socket%/*}
 	# ssh binds SOCKET plus a dot and 16 random characters, then renames it.
@@ -249,8 +228,7 @@ test_remote_noop_under_a_long_tmpdir_removes_its_short_socket_directory() {
 			l_long_socket_parent_is_default=yes
 	done
 
-	assertEquals "-O no-op under a long TMPDIR must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_long_tmpdir_status"
+	blackbox_assert_status "-O no-op under a long TMPDIR must exit 0" 0 "$l_long_tmpdir_status"
 	planning_assert_ssh_commands_multiplexed 1
 	assertNotNull "the origin master must name its control socket" \
 		"$l_long_socket"
@@ -275,10 +253,7 @@ test_remote_noop_under_a_long_tmpdir_removes_its_short_socket_directory() {
 # any MOCK_FAIL_* variables first: a prefix assignment on a function call is
 # not exported on FreeBSD sh.
 planning_run_remote_target_push() {
-	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh.log"
-	: >"$SSH_LOG"
+	planning_setup_socket_ssh
 	MOCK_SSH_LOG=$SSH_LOG
 	export MOCK_SSH_LOG
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
@@ -297,12 +272,10 @@ test_remote_target_destination_listing_failure_fails_closed() {
 		"list -Hr -o name,guid -t snapshot $ZXFER_MOCKBIN_DEST_MAPPED_ROOT" 2
 
 	planning_run_remote_target_push
-	assertEquals "a failed -T destination snapshot listing must keep the zfs exit status; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		2 "$PLANNING_RUN_STATUS"
+	blackbox_assert_status "a failed -T destination snapshot listing must keep the zfs exit status" 2 "$PLANNING_RUN_STATUS"
 	assertEquals "the listing must have run over the target master" \
 		1 "$(grep -c -- "ssh-target.sock localhost .*'list' '-Hr' '-o' 'name,guid' '-t' 'snapshot' '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT'" "$SSH_LOG")"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 	planning_assert_failure_report "snapshot discovery" \
 		"Failed to retrieve snapshot list from the destination."
 }
@@ -324,16 +297,14 @@ test_remote_target_ssh_failure_during_discovery_fails_closed() {
 
 	planning_run_remote_target_push
 	unset MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH
-	assertEquals "an ssh failure during -T discovery must exit with ssh's status; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		255 "$PLANNING_RUN_STATUS"
+	blackbox_assert_status "an ssh failure during -T discovery must exit with ssh's status" 255 "$PLANNING_RUN_STATUS"
 	assertEquals "exactly the listing's ssh call must have failed" \
 		1 "$(grep -c '^fail	' "$SSH_LOG")"
 	assertEquals "no existence probe may follow an undelivered listing" \
 		0 "$(grep -c -- "'list' '-H' '$ZXFER_MOCKBIN_DEST_MAPPED_ROOT'" "$SSH_LOG")"
 	assertContains "ssh's diagnostic must reach stderr" \
 		"$(cat "$CASE_DIR/zxfer.stderr")" "Connection to localhost closed by remote host."
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 	planning_assert_failure_report "snapshot discovery" \
 		"Failed to retrieve snapshot list from the destination."
 }
@@ -354,8 +325,7 @@ test_remote_target_bootstraps_a_missing_destination_root() {
 	planning_run_remote_target_push
 	unset MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH \
 		MOCK_FAIL_STDERR MOCK_FAIL_STATUS
-	assertEquals "a missing -T root whose pool exists must be bootstrapped; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$PLANNING_RUN_STATUS"
+	blackbox_assert_status "a missing -T root whose pool exists must be bootstrapped" 0 "$PLANNING_RUN_STATUS"
 	assertEquals "the pool probe must run once, over the target master" \
 		1 "$(grep -c -- "ssh-target.sock localhost .*'list' '-H' '-o' 'name' '$l_missing_pool'" "$SSH_LOG")"
 	assertEquals "the dataset inventory must run once, over the target master" \
@@ -382,10 +352,8 @@ test_remote_target_missing_root_with_an_unlistable_pool_fails_closed() {
 	planning_run_remote_target_push
 	unset MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH \
 		MOCK_FAIL_STDERR MOCK_FAIL_STATUS
-	assertEquals "an unlistable -T pool must keep the pool probe's status; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		2 "$PLANNING_RUN_STATUS"
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	blackbox_assert_status "an unlistable -T pool must keep the pool probe's status" 2 "$PLANNING_RUN_STATUS"
+	planning_assert_no_changes
 	planning_assert_failure_report "snapshot discovery" \
 		"Destination dataset [$ZXFER_MOCKBIN_DEST_ROOT] is missing and destination pool [$l_missing_pool] could not be listed"
 }
@@ -432,10 +400,7 @@ EOF
 # connection or zfs call.
 test_remote_invalid_ssh_policy_fails_at_startup_without_very_verbose() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_invalid_policy.log"
-	: >"$SSH_LOG"
+	planning_setup_socket_ssh ssh_invalid_policy.log
 	export MOCK_SSH_LOG="$SSH_LOG"
 	export ZXFER_SSH_USER_KNOWN_HOSTS_FILE=relative_known_hosts
 
@@ -448,7 +413,7 @@ test_remote_invalid_ssh_policy_fails_at_startup_without_very_verbose() {
 	planning_assert_failure_report "cli validation" \
 		"ZXFER_SSH_USER_KNOWN_HOSTS_FILE must be an absolute path."
 	assertEquals "only the control-socket support probe may reach ssh" \
-		"-M -V" "$(cat "$SSH_LOG")"
+		"version	-M -V" "$(cat "$SSH_LOG")"
 	assertFalse "no zfs command may run" "[ -s '$ZFS_LOG' ]"
 }
 
@@ -458,10 +423,7 @@ test_remote_invalid_ssh_policy_fails_at_startup_without_very_verbose() {
 # exit -- no per-command reconnect or per-command handshake regression.
 test_remote_origin_pull_incremental_opens_master_once() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_pull_incr.log"
-	: >"$SSH_LOG"
+	planning_setup_socket_ssh ssh_pull_incr.log
 	export MOCK_SSH_LOG="$SSH_LOG"
 
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
@@ -469,8 +431,7 @@ test_remote_origin_pull_incremental_opens_master_once() {
 	l_pull_incr_status=$?
 	unset MOCK_SSH_LOG
 
-	assertEquals "-O pull incremental must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_pull_incr_status"
+	blackbox_assert_status "-O pull incremental must exit 0" 0 "$l_pull_incr_status"
 	for l_pull_suffix in "" /child1 /child2; do
 		planning_assert_log_has_line \
 			"receive $ZXFER_MOCKBIN_DEST_MAPPED_ROOT$l_pull_suffix"
@@ -498,12 +459,9 @@ test_remote_origin_pull_incremental_opens_master_once() {
 # pool, so the property diff compared the source with itself.
 test_remote_target_property_pass_reads_destination_properties_over_ssh() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
+	planning_setup_socket_ssh ssh_remote_props.log
 	planning_clone_state "$FIXTURE_DIR/noop" remote_props
 	planning_add_property_transfer_fixtures
-	SSH_LOG="$CASE_DIR/ssh_remote_props.log"
-	: >"$SSH_LOG"
 	export MOCK_SSH_LOG="$SSH_LOG"
 
 	PATH="$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")" \
@@ -511,11 +469,9 @@ test_remote_target_property_pass_reads_destination_properties_over_ssh() {
 	l_remote_props_status=$?
 	unset MOCK_SSH_LOG
 
-	assertEquals "-T -P no-op must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_remote_props_status"
+	blackbox_assert_status "-T -P no-op must exit 0" 0 "$l_remote_props_status"
 	planning_assert_property_reads_routed_by_side T
-	planning_assert_no_mutations
-	planning_assert_no_send_receive
+	planning_assert_no_changes
 }
 
 # ---------------------------------------------------------------------------
@@ -569,8 +525,9 @@ planning_profile_counter() {
 # support probe starts with the given ssh options.
 # Usage: planning_assert_every_ssh_argv_leads_with <options>
 planning_assert_every_ssh_argv_leads_with() {
-	l_lead_total=$(grep -c -v -x -- '-M -V' "$SSH_LOG")
-	l_lead_matching=$(awk -v lead="$1 -" 'index($0, lead) == 1' "$SSH_LOG" | awk 'END { print NR }')
+	l_lead_total=$(awk -F '\t' '$1 != "version" { n++ } END { print n + 0 }' "$SSH_LOG")
+	l_lead_matching=$(awk -F '\t' -v lead="$1 -" \
+		'$1 != "version" && index($2, lead) == 1 { n++ } END { print n + 0 }' "$SSH_LOG")
 	assertEquals "every ssh argv but the support probe must lead with: $1; ssh log: $(cat "$SSH_LOG")" \
 		"$l_lead_total" "$l_lead_matching"
 	assertNotEquals "zxfer must have run ssh" 0 "$l_lead_total"
@@ -585,11 +542,8 @@ planning_assert_every_ssh_argv_leads_with() {
 # with its host spec and profiles each once, on that role's side.
 test_remote_wrapper_host_specs_wrap_every_remote_command_of_their_role() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
+	planning_setup_socket_ssh ssh_wrapper.log
 	planning_write_mock_doas
-	SSH_LOG="$CASE_DIR/ssh_wrapper.log"
-	: >"$SSH_LOG"
 	l_target_spec="127.0.0.1 env ZXFER_WRAPPED=1"
 
 	planning_run_remote_zxfer "$FIXTURE_DIR/incremental" -V -O "localhost doas" \
@@ -657,10 +611,7 @@ test_remote_wrapper_host_specs_wrap_every_remote_command_of_their_role() {
 # labeled and profiled as target-side although its host spec also matches -O.
 test_remote_shared_host_very_verbose_labels_and_profiles_each_command_by_its_role() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_shared_verbose.log"
-	: >"$SSH_LOG"
+	planning_setup_socket_ssh ssh_shared_verbose.log
 
 	planning_run_remote_zxfer "$FIXTURE_DIR/incremental" -V -O localhost -T localhost \
 		-R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
@@ -669,8 +620,7 @@ test_remote_shared_host_very_verbose_labels_and_profiles_each_command_by_its_rol
 	l_source_commands=$(printf '%s\n' "$l_commands" | grep -c -F -- "$ZXFER_MOCKBIN_SOURCE_ROOT")
 	l_destination_commands=$(printf '%s\n' "$l_commands" | grep -c -F -- "$ZXFER_MOCKBIN_DEST_ROOT")
 
-	assertEquals "-V -O -T one-host incremental must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_shared_status"
+	blackbox_assert_status "-V -O -T one-host incremental must exit 0" 0 "$l_shared_status"
 	planning_assert_ssh_commands_multiplexed 1
 	assertEquals "the one master must be labeled origin/target" 1 \
 		"$(grep -c -F 'Opening ssh control socket [origin/target: localhost]: ' "$CASE_DIR/zxfer.stderr")"
@@ -692,9 +642,7 @@ test_remote_shared_host_very_verbose_labels_and_profiles_each_command_by_its_rol
 # error with exit status 2 before zxfer runs ssh or zfs.
 test_remote_host_spec_needing_shell_syntax_is_a_usage_error_before_any_ssh() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_quoted_spec.log"
+	planning_setup_socket_ssh ssh_quoted_spec.log
 
 	for l_spec_case in "-O|localhost \"doas\"" "-T|localhost 'doas'" "-T|localhost pf\\exec"; do
 		l_spec_option=${l_spec_case%%|*}
@@ -714,6 +662,35 @@ test_remote_host_spec_needing_shell_syntax_is_a_usage_error_before_any_ssh() {
 	done
 }
 
+# A later empty host selects local operation. It must never turn an earlier
+# malformed remote request into a local replication.
+test_remote_repeated_host_options_validate_every_spec_and_use_the_last() {
+	planning_setup_env
+	planning_setup_socket_ssh ssh_repeated_spec.log
+
+	for l_spec_option in -O -T; do
+		for l_replacement in "" localhost; do
+			: >"$SSH_LOG"
+			: >"$ZFS_LOG"
+			planning_run_remote_zxfer "$FIXTURE_DIR/noop" "$l_spec_option" 'localhost "doas"' \
+				"$l_spec_option" "$l_replacement" -R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
+			assertEquals "$l_spec_option [$l_replacement] must not hide an invalid host" 2 "$?"
+			assertContains "the failure must occur during option parsing" \
+				"$(cat "$CASE_DIR/zxfer.stderr")" "failure_stage: cli parse"
+			assertFalse "invalid $l_spec_option must stop before ssh or zfs" \
+				"[ -s '$SSH_LOG' ] || [ -s '$ZFS_LOG' ]"
+		done
+	done
+
+	: >"$SSH_LOG"
+	planning_run_remote_zxfer "$FIXTURE_DIR/noop" -O old-origin -T old-target \
+		-O localhost -T localhost -R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
+	blackbox_assert_status "repeated valid host options must succeed" 0 "$?"
+	planning_assert_ssh_commands_multiplexed 1
+	assertFalse "only the last host for each role may reach ssh" \
+		"grep -q -e old-origin -e old-target '$SSH_LOG'"
+}
+
 # Invariant (ssh policy): the ZXFER_SSH_* policy shapes every ssh argv zxfer
 # builds: the masters, every remote command and pipeline, and the closes.
 # ZXFER_SSH_USE_AMBIENT_CONFIG=yes drops the managed -o options, ignoring the
@@ -722,10 +699,7 @@ test_remote_host_spec_needing_shell_syntax_is_a_usage_error_before_any_ssh() {
 # every argv, in that order.
 test_remote_ssh_policy_environment_shapes_every_ssh_argv() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_policy.log"
-	: >"$SSH_LOG"
+	planning_setup_socket_ssh ssh_policy.log
 	l_known_hosts="$CASE_DIR/known_hosts"
 
 	(
@@ -735,12 +709,11 @@ test_remote_ssh_policy_environment_shapes_every_ssh_argv() {
 		planning_run_remote_zxfer "$FIXTURE_DIR/incremental" -O localhost \
 			-R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 	)
-	assertEquals "an ambient-config pull must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$?"
+	blackbox_assert_status "an ambient-config pull must exit 0" 0 "$?"
 	planning_assert_log_has_line "receive $ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child2"
 	planning_assert_ssh_commands_multiplexed 1
 	assertEquals "ambient ssh config must add no -o option to any argv; ssh log: $(cat "$SSH_LOG")" \
-		0 "$(grep -c '^-o ' "$SSH_LOG")"
+		0 "$(awk -F '\t' '$2 ~ /(^| )-o / { n++ } END { print n + 0 }' "$SSH_LOG")"
 
 	: >"$SSH_LOG"
 	: >"$ZFS_LOG"
@@ -753,8 +726,7 @@ test_remote_ssh_policy_environment_shapes_every_ssh_argv() {
 		planning_run_remote_zxfer "$FIXTURE_DIR/incremental" -O localhost -T 127.0.0.1 \
 			-R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 	)
-	assertEquals "a managed-policy push and pull must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$?"
+	blackbox_assert_status "a managed-policy push and pull must exit 0" 0 "$?"
 	planning_assert_log_has_line "receive $ZXFER_MOCKBIN_DEST_MAPPED_ROOT/child2"
 	planning_assert_ssh_commands_multiplexed 2
 	planning_assert_every_ssh_argv_leads_with \
@@ -769,52 +741,34 @@ test_remote_ssh_policy_environment_shapes_every_ssh_argv() {
 # shellcheck disable=SC2089,SC2090  # the quotes are part of the planted wrappers
 test_remote_hosts_ignore_inherited_transport_and_capability_state() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_inherited.log"
-	: >"$SSH_LOG"
-	l_records="zfs$(printf '\t')0$(printf '\t')/planted/zfs"
+	planning_setup_socket_ssh ssh_inherited.log
+	l_tab=$(printf '\t')
+	l_records="zfs${l_tab}0${l_tab}/planted/zfs"
 
 	(
-		g_zxfer_ssh_origin_spec=localhost
-		g_zxfer_ssh_origin_host=planted.invalid
-		g_zxfer_ssh_origin_wrapper="'planted-wrapper'"
+		g_zxfer_ssh_shell_host_result=planted.invalid
+		g_zxfer_ssh_wrapper_result="'planted-wrapper'"
 		g_ssh_origin_control_socket="$CASE_DIR/planted-origin.sock"
-		g_zxfer_ssh_target_spec=127.0.0.1
-		g_zxfer_ssh_target_host=planted.invalid
-		g_zxfer_ssh_target_wrapper="'planted-wrapper'"
 		g_ssh_target_control_socket="$CASE_DIR/planted-target.sock"
 		g_zxfer_ssh_transport_ready=1
 		g_zxfer_ssh_policy_options=""
-		g_origin_remote_capabilities_host=localhost
-		g_origin_remote_capabilities_tools=zfs
-		g_origin_remote_capabilities_os=PlantedOS
-		g_origin_remote_capabilities_tool_records=$l_records
-		g_target_remote_capabilities_host=127.0.0.1
-		g_target_remote_capabilities_tools=zfs
-		g_target_remote_capabilities_os=PlantedOS
-		g_target_remote_capabilities_tool_records=$l_records
+		g_zxfer_remote_os_cache="localhost${l_tab}PlantedOS
+127.0.0.1${l_tab}PlantedOS"
+		g_zxfer_remote_tool_cache="localhost${l_tab}${l_records}
+127.0.0.1${l_tab}${l_records}"
 		g_origin_cmd_zfs=/planted/zfs
 		g_target_cmd_zfs=/planted/zfs
-		export g_zxfer_ssh_origin_spec g_zxfer_ssh_origin_host \
-			g_zxfer_ssh_origin_wrapper g_ssh_origin_control_socket \
-			g_zxfer_ssh_target_spec g_zxfer_ssh_target_host \
-			g_zxfer_ssh_target_wrapper g_ssh_target_control_socket \
+		export g_zxfer_ssh_shell_host_result g_zxfer_ssh_wrapper_result \
+			g_ssh_origin_control_socket g_ssh_target_control_socket \
 			g_zxfer_ssh_transport_ready g_zxfer_ssh_policy_options \
-			g_origin_remote_capabilities_host g_origin_remote_capabilities_tools \
-			g_origin_remote_capabilities_os \
-			g_origin_remote_capabilities_tool_records \
-			g_target_remote_capabilities_host g_target_remote_capabilities_tools \
-			g_target_remote_capabilities_os \
-			g_target_remote_capabilities_tool_records \
+			g_zxfer_remote_os_cache g_zxfer_remote_tool_cache \
 			g_origin_cmd_zfs g_target_cmd_zfs
 		planning_run_remote_zxfer "$FIXTURE_DIR/noop" -O localhost -T 127.0.0.1 \
 			-R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 	)
 	l_inherited_status=$?
 
-	assertEquals "-O -T no-op with planted globals must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_inherited_status"
+	blackbox_assert_status "-O -T no-op with planted globals must exit 0" 0 "$l_inherited_status"
 	planning_assert_ssh_commands_multiplexed 2
 	assertEquals "no planted value may reach ssh; ssh log: $(cat "$SSH_LOG")" \
 		0 "$(grep -c planted "$SSH_LOG")"
@@ -830,10 +784,7 @@ test_remote_hosts_ignore_inherited_transport_and_capability_state() {
 # separate socket directory is made and TMPDIR ends empty.
 test_remote_noop_under_a_short_tmpdir_keeps_its_socket_in_the_run_root() {
 	planning_setup_env
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_short_tmpdir.log"
-	: >"$SSH_LOG"
+	planning_setup_socket_ssh ssh_short_tmpdir.log
 	# A short private TMPDIR under /tmp keeps the socket path below the
 	# sun_path limit whatever the suite's own temp root.
 	l_short_tmpdir=$(mktemp -d /tmp/zxfer-contract.XXXXXX) ||
@@ -847,8 +798,8 @@ test_remote_noop_under_a_short_tmpdir_keeps_its_socket_in_the_run_root() {
 			-R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 	)
 	l_short_status=$?
-	l_short_socket=$(awk '$1 == "-M" || index($0, " -M -S ") {
-		for (i = 1; i < NF; i++) if ($i == "-S") { print $(i + 1); exit }
+	l_short_socket=$(awk '$1 == "master" {
+		for (i = 2; i < NF; i++) if ($i == "-S") { print $(i + 1); exit }
 	}' "$SSH_LOG")
 	l_short_socket_root=${l_short_socket%/*}
 	case ${l_short_socket_root##*/} in
@@ -857,8 +808,7 @@ test_remote_noop_under_a_short_tmpdir_keeps_its_socket_in_the_run_root() {
 	*) l_short_root_kind=unknown ;;
 	esac
 
-	assertEquals "-O no-op under a short TMPDIR must exit 0; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-		0 "$l_short_status"
+	blackbox_assert_status "-O no-op under a short TMPDIR must exit 0" 0 "$l_short_status"
 	planning_assert_ssh_commands_multiplexed 1
 	assertEquals "the origin socket must sit in a directory directly under TMPDIR: $l_short_socket" \
 		"$(cd -P "$l_short_tmpdir" && pwd)" "${l_short_socket_root%/*}"
@@ -876,28 +826,18 @@ test_remote_noop_under_a_short_tmpdir_keeps_its_socket_in_the_run_root() {
 # trap-cleanup report.
 test_remote_master_close_at_exit_treats_a_gone_master_as_closed() {
 	planning_setup_env
-	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_close.log"
+	planning_setup_socket_ssh ssh_close.log
 
 	for l_close_case in gone failed; do
 		: >"$SSH_LOG"
 		: >"$ZFS_LOG"
-		rm -rf "$CASE_DIR/fail_calls"
-		mkdir -p "$CASE_DIR/fail_calls" || fail "Unable to create the fault counter."
-		(
-			MOCK_FAIL_TOOL=ssh
-			MOCK_FAIL_CALL=1
-			MOCK_FAIL_DIR="$CASE_DIR/fail_calls"
-			MOCK_FAIL_MATCH='* -O exit *'
-			export MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH
-			if [ "$l_close_case" = gone ]; then
-				MOCK_FAIL_STDERR="Control socket connect($CASE_DIR/ssh-origin.sock): Connection refused"
-				export MOCK_FAIL_STDERR
-			fi
+		l_close_stderr=-
+		if [ "$l_close_case" = gone ]; then
+			l_close_stderr="Control socket connect($CASE_DIR/ssh-origin.sock): Connection refused"
+		fi
+		blackbox_run_with_fault ssh 1 '* -O exit *' "" "$l_close_stderr" \
 			planning_run_remote_zxfer "$FIXTURE_DIR/noop" -O localhost -T 127.0.0.1 \
-				-R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
-		)
+			-R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 		l_close_status=$?
 
 		assertEquals "[$l_close_case] exactly the origin close must have failed; ssh log: $(cat "$SSH_LOG")" \
@@ -906,8 +846,7 @@ test_remote_master_close_at_exit_treats_a_gone_master_as_closed() {
 			1 "$(awk -F '\t' '$1 == "control" && / -O exit 127\.0\.0\.1$/' "$SSH_LOG" | awk 'END { print NR }')"
 		planning_assert_no_mutations
 		if [ "$l_close_case" = gone ]; then
-			assertEquals "a master already gone at exit must count as closed; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-				0 "$l_close_status"
+			blackbox_assert_status "a master already gone at exit must count as closed" 0 "$l_close_status"
 			assertNotContains "a clean close must not report a failure" \
 				"$(cat "$CASE_DIR/zxfer.stderr")" "zxfer: failure report begin"
 		else
@@ -926,21 +865,11 @@ test_remote_master_close_at_exit_treats_a_gone_master_as_closed() {
 # at exit and the failed origin socket is never used again.
 test_remote_origin_master_failure_still_closes_the_target_master() {
 	planning_setup_env
-	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_origin_master_failure.log"
-	: >"$SSH_LOG"
-	mkdir -p "$CASE_DIR/fail_calls" || fail "Unable to create the fault counter."
+	planning_setup_socket_ssh ssh_origin_master_failure.log
 
-	(
-		MOCK_FAIL_TOOL=ssh
-		MOCK_FAIL_CALL=1
-		MOCK_FAIL_DIR="$CASE_DIR/fail_calls"
-		MOCK_FAIL_MATCH='* -M -S * localhost'
-		export MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR MOCK_FAIL_MATCH
+	blackbox_run_with_fault ssh 1 '* -M -S * localhost' "" - \
 		planning_run_remote_zxfer "$FIXTURE_DIR/incremental" -O localhost -T 127.0.0.1 \
-			-R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
-	)
+		-R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 	l_master_status=$?
 
 	assertEquals "a failed origin master must fail the run" 1 "$l_master_status"
@@ -965,28 +894,18 @@ test_remote_origin_master_failure_still_closes_the_target_master() {
 # otherwise.
 test_remote_failed_capability_preload_is_probed_again() {
 	planning_setup_env
-	zxfer_mockbin_write_socket_ssh "$MOCKBIN_DIR/ssh" ||
-		fail "Unable to write socket-aware mock ssh."
-	SSH_LOG="$CASE_DIR/ssh_preload.log"
+	planning_setup_socket_ssh ssh_preload.log
 
 	for l_preload_mode in quiet -v; do
 		: >"$SSH_LOG"
-		rm -rf "$CASE_DIR/fail_calls"
-		mkdir -p "$CASE_DIR/fail_calls" || fail "Unable to create the fault counter."
 		set -- -O localhost -R "$ZXFER_MOCKBIN_SOURCE_ROOT" "$ZXFER_MOCKBIN_DEST_ROOT"
 		[ "$l_preload_mode" = quiet ] || set -- "$l_preload_mode" "$@"
 		# Calls 1 and 2 are the support probe and the master open.
-		(
-			MOCK_FAIL_TOOL=ssh
-			MOCK_FAIL_CALL=3
-			MOCK_FAIL_DIR="$CASE_DIR/fail_calls"
-			export MOCK_FAIL_TOOL MOCK_FAIL_CALL MOCK_FAIL_DIR
+		blackbox_run_with_fault ssh 3 "" "" - \
 			planning_run_remote_zxfer "$FIXTURE_DIR/noop" "$@"
-		)
 		l_preload_status=$?
 
-		assertEquals "[$l_preload_mode] a failed startup probe must not fail the run; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-			0 "$l_preload_status"
+		blackbox_assert_status "[$l_preload_mode] a failed startup probe must not fail the run" 0 "$l_preload_status"
 		assertEquals "[$l_preload_mode] the failed third call must be the capability probe; ssh log: $(cat "$SSH_LOG")" \
 			1 "$(sed -n '3p' "$SSH_LOG" | sed "s/' 'd//g" |
 				awk -F '\t' '$1 == "fail" && index($0, "ZXFER_REMOTE_CAPS_V2")' | awk 'END { print NR }')"
@@ -1003,32 +922,6 @@ test_remote_failed_capability_preload_is_probed_again() {
 	done
 }
 
-# Purpose: Put an ssh stand-in in front of the socket-aware mock ssh (moved
-# to ssh.socket) that answers zxfer's capability probe with the contents of
-# $CASE_DIR/capability_answer and logs it to SSH_LOG. The probe is found by
-# its marker once the `d` chunk boundaries are removed.
-# Usage: planning_write_capability_answering_ssh
-planning_write_capability_answering_ssh() {
-	planning_write_socket_mock_ssh "$MOCKBIN_DIR/ssh.socket" ||
-		fail "Unable to write socket-aware mock ssh."
-	cat >"$MOCKBIN_DIR/ssh" <<EOF
-#!/bin/sh
-for answer_arg in "\$@"; do
-	answer_command=\$answer_arg
-done
-answer_script=\$(printf '%s' "\${answer_command:-}" | sed "s/' 'd//g")
-case \$answer_script in
-*ZXFER_REMOTE_CAPS_V2*)
-	[ -z "\${MOCK_SSH_LOG:-}" ] || printf '%s\n' "\$*" >>"\$MOCK_SSH_LOG"
-	cat "$CASE_DIR/capability_answer"
-	exit 0
-	;;
-esac
-exec "$MOCKBIN_DIR/ssh.socket" "\$@"
-EOF
-	chmod +x "$MOCKBIN_DIR/ssh"
-}
-
 # Invariant (capability answers): a malformed answer, here one in the retired
 # V1 framing, is never used: zxfer asks the OS and zfs through direct probes
 # under the secure PATH, and the run succeeds. A well-formed answer that
@@ -1036,8 +929,9 @@ EOF
 # run before any zfs call with a dependency report naming the host.
 test_remote_capability_answers_decide_between_direct_probes_and_dependency_errors() {
 	planning_setup_env
-	planning_write_capability_answering_ssh
-	SSH_LOG="$CASE_DIR/ssh_capability_answers.log"
+	planning_setup_socket_ssh ssh_capability_answers.log
+	MOCK_SSH_CAPABILITY_RESPONSE_FILE="$CASE_DIR/capability_answer"
+	export MOCK_SSH_CAPABILITY_RESPONSE_FILE
 	l_secure_path=$(zxfer_mockbin_secure_path_env "$MOCKBIN_DIR")
 
 	for l_answer_case in retired missing unqueryable; do
@@ -1054,8 +948,7 @@ test_remote_capability_answers_decide_between_direct_probes_and_dependency_error
 
 		if [ "$l_answer_case" = retired ]; then
 			sed "s/' 'd//g" "$SSH_LOG" >"$CASE_DIR/ssh_capability_answers.joined"
-			assertEquals "a malformed answer must fall back to direct probes; stderr: $(cat "$CASE_DIR/zxfer.stderr")" \
-				0 "$l_answer_status"
+			blackbox_assert_status "a malformed answer must fall back to direct probes" 0 "$l_answer_status"
 			assertEquals "the OS must come from one direct uname probe under the secure PATH; ssh log: $(cat "$SSH_LOG")" \
 				1 "$(grep -c -F -- "PATH='\\''$l_secure_path'\\''; export PATH; uname 2>/dev/null" \
 					"$CASE_DIR/ssh_capability_answers.joined")"

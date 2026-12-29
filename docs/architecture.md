@@ -21,7 +21,7 @@ needs. Their mechanism details are reference material below; the
 | --- | --- | --- |
 | Session | `zxfer_main`, `zxfer_session_run`, `zxfer_trap_exit` | Validated options, endpoint policy, trusted helpers, temp-root provenance, SSH masters and owned process handles |
 | Pass | `zxfer_run_zfs_mode_loop`, `zxfer_run_zfs_mode` | Completed discovery records, dataset inventories, property caches and the send/destroy marker read by `-Y` |
-| Dataset | `zxfer_process_source_dataset` | Selected prepared snapshot plan and source slice, guarded delete/transfer work and property changes; receive completion can outlive the call under `-j` |
+| Dataset | `zxfer_process_source_dataset` | Selected prepared snapshot plan, guarded delete/transfer work and property changes; receive completion can outlive the call under `-j` |
 
 ### Session
 
@@ -35,15 +35,23 @@ pending migration services, then emits profiling and failure output.
 
 Replication validates roots and prepares backup storage. A dry run takes a
 preview-only branch without live discovery. A live pass loads `-e` metadata
-when requested, discovers snapshot identities and inventories, then runs any
-required `-U` unsupported-property scan. Only the first pass takes the `-s`
-snapshot or performs `-m` preparation; replication coordinates service
-stopping, mount checks, unmounts,
-snapshot creation and rediscovery, using migration services for stop/recovery.
+when requested and discovers snapshot identities and inventories. A required
+`-U` support scan runs before `zxfer_maybe_capture_preflight_snapshot` handles
+the first pass's `-s` or `-m`. It checks the named source for `-N`, the
+source inventory for `-R` and any additional `-d` property targets.
+Before a recursive snapshot, discovery lists filesystems and volumes so
+the check includes datasets without snapshots. It validates the root before
+applying `-x` and shares the live listing with `-d`.
+Migration stops requested SMF services and
+prepares mounts. After one snapshot, rediscovery repeats the scan only if
+the source, extra cleanup or destination dataset lists changed.
 
-Replication numbers datasets and prepares their snapshot plans and source
-slices once. The snapshot-only `-g` preflight refuses divergence and protected
-delete candidates before any destination mutation, then the ready queue runs.
+Replication numbers the full queue and its snapshot-only `-g` projection
+together. One `ZXFER_SNAPSHOT_PLAN_AWK` invocation prepares plans for the
+numbered datasets. Preflight and execution use the same positions, discovery
+generation and dataset pairs. Under `-g`, preflight checks for divergence and
+protected deletions before the ready queue can change the destination.
+Each destroy has its own fresh age check.
 Once jobs finish, replication reconciles seeded datasets' properties and
 publishes buffered `-k` metadata. Services
 stopped for `-m` restart at pass end. `-Y` repeats only when send/destroy work
@@ -77,135 +85,164 @@ module or a chain of setters.
   listed in its manifest order
 - [../src/zxfer_path_security.sh](../src/zxfer_path_security.sh): owner, mode,
   link count and inode read from one `ls -ldin` line, the effective-UID memo, the
-  single-subshell TMPDIR candidate check, and symlink-aware trusted-path
-  validation for the backup metadata and `ZXFER_ERROR_LOG` paths
+  single-subshell TMPDIR candidate check, and shared symlink-aware trusted-owner,
+  trusted-parent, and regular-file guards (`zxfer_check_trusted_*`,
+  `zxfer_path_has_dot_component`, `zxfer_fail_path_security`,
+  `zxfer_format_backup_path_error`) for backup metadata and `ZXFER_ERROR_LOG`
 - [../src/zxfer_quoting.sh](../src/zxfer_quoting.sh): literal token splitting,
-  single-quote escaping, and argv-to-shell rendering primitives; the
-  line-control constants, `zxfer_split_begin`/`zxfer_split_end`, and the
-  `*_into_result` helpers run in the current shell without command
-  substitutions
+  single-quote escaping, literal substring replacement
+  (`zxfer_replace_all_into_result`), `LC_ALL=C` save/restore
+  (`zxfer_lc_all_c_begin`/`zxfer_lc_all_c_end`), quoting-state reset, and
+  argv-to-shell rendering primitives; the line-control constants,
+  `zxfer_split_begin`/`zxfer_split_end`, and the `*_into_result` helpers run in
+  the current shell without command substitutions
 - [../src/zxfer_reporting.sh](../src/zxfer_reporting.sh): structured failure
-  reporting and its validated `ZXFER_ERROR_LOG` append, report-value
-  escaping, verbose output helpers, usage errors, and operator-facing status
-- [../src/zxfer_profile.sh](../src/zxfer_profile.sh): the `-V` counters
-  (plain globals that each producer bumps inline and the session reset
+  reporting and its validated `ZXFER_ERROR_LOG` append (delegating trusted
+  parent and file checks to `zxfer_path_security.sh`), unified
+  single-`LC_ALL=C`-scope bounded in-shell report-value escaping and token
+  quoting (`zxfer_escape_or_quote_report_value`) for `\`, TAB, CR, and LF (with
+  AWK fallback escaping C0, DEL, and raw or UTF-8 `C2 80`-`C2 9F` C1 control
+  bytes while preserving valid UTF-8), in-shell `*_into_result` command
+  renderers, verbose output helpers, usage errors, and operator-facing status
+- [../src/zxfer_profile.sh](../src/zxfer_profile.sh): the 40 active `-V`
+  counters (plain globals that each producer bumps inline and the session reset
   zeroes first), the attribution rules for zfs and ssh calls, stage timers
   that read the clock in the current shell, and the end-of-run summary
+  (`zxfer_profile_emit_summary`, which reuses the shutdown clock reading when
+  provided)
 - [../src/zxfer_exec.sh](../src/zxfer_exec.sh): the single `eval` site that
   runs a rendered command (`zxfer_execute_rendered_shell_command`), the
   once-per-process choice of background isolation (`setsid`, shell job
-  control, or the cleanup wrapper), background shell spawning, and the
-  process-group signals; it has no remote-capability or snapshot-state
-  dependency
+  control, or the cleanup wrapper), background shell spawning, process-group
+  signals, short-lived cleanup-PID tracking (with O(1) record lookup), and
+  bounded poll-based grace teardown (`zxfer_wait_for_teardown_grace`); it has
+  no remote-capability, runtime, or snapshot-state dependency
 - [../src/zxfer_dependencies.sh](../src/zxfer_dependencies.sh): secure PATH
   computation, in-shell required-tool lookup (`zxfer_find_tool_in_path`,
   executable regular files only), helper command defaults, and resolved-path
   normalization and validation; it does not coordinate remote lookup
 - [../src/zxfer_runtime.sh](../src/zxfer_runtime.sh): TMPDIR selection, the
-  validated per-run temp root, runtime artifact allocation/reuse/readback, and
-  short-lived cleanup-PID rows. Default selection publishes the path validator's
-  candidate result directly for runtime and short SSH socket directories;
-  named file workspaces share exclusive allocation and batched release,
-  with an explicit exception for a published cache
+  validated per-run temp root, and runtime artifact allocation/reuse/readback.
+  Default selection publishes the path validator's candidate result directly
+  for runtime and short SSH socket directories; callers reuse direct-child
+  files across passes and truncate them in-shell, with whole-root removal at
+  exit
 - [../src/zxfer_ssh_transport.sh](../src/zxfer_ssh_transport.sh): validated
-  host/wrapper parsing (`-O`/`-T` host specs parsed once per value), the ssh
-  policy validated once per run, ssh argv assembled per call with the role's
-  control socket and the remote command retained in dispatcher scratch,
-  direct argv invocation versus rendered shell-pipeline
-  channels, the csh-safe `sh -c` rendering, an argv-preserving zfs role runner
-  and renderer, active remote ZFS routing, and the per-run control sockets
-  with the short socket directory it creates and removes when a long TMPDIR
-  would pass the `sun_path` limit. Renderers publish the canonical quoting
-  result (`g_zxfer_shell_command_result`), including csh-safe programs and
-  backup dry-run previews; callers retain it before any further rendering.
-  Wrapper-aware preparation still encloses the whole remote
-  pipeline in `sh -c` before the dispatcher adds `doas` or `pfexec`.
-- [../src/zxfer_remote_hosts.sh](../src/zxfer_remote_hosts.sh): local/remote CLI
-  command-head resolution and quoting, remote helper resolution, one fail-closed capability probe per host and requested tool
-  set, kept for the run in one in-memory slot per role (origin, target), either
-  of which answers a lookup for the same host and tools, resolved remote
-  OS/tool selections, and the option gate of the fast no-op proof; it
-  consumes the SSH transport API but does not own transport state
-- [../src/zxfer_cli.sh](../src/zxfer_cli.sh): option defaults, `getopts`
-  parsing, local `-z`/`-Z` command preparation before any SSH connection,
-  and the combination checks of `zxfer_consistency_check`, which
-  also runs the `-o` reader of the property transfer module
+  host/wrapper parsing, the ssh policy validated once per run, ssh argv
+  assembled per call with the role's control socket and direct open/close
+  socket helpers, direct argv invocation versus rendered shell-pipeline
+  channels, the csh-safe `sh -c` rendering (also triggered for remote `zfs`
+  commands with a newline or any rendered argument exceeding 768 bytes under
+  `LC_ALL=C`), an argv-preserving zfs role runner and renderer,
+  `zxfer_run_zfs_cmd_capturing_stderr` (routing outermost remote `-V`
+  `Running remote command [...]` traces to caller stderr on FD 6 via
+  `g_zxfer_ssh_echoV_to_fd6` without double rendering, closing FD 6 with `6>&-`
+  before executing `ssh`, and resetting the flag in `zxfer_trap_exit`).
+  `zxfer_zfs_command_for_role` selects the endpoint once for execution,
+  rendering or tracing. Each SSH dispatch validates and splits its host spec
+  once. The module also owns active remote ZFS routing, per-run control sockets (with the short socket directory created and
+  removed when a long or multibyte TMPDIR would pass the 104-byte `sun_path`
+  limit measured under `LC_ALL=C`), local/remote CLI command-head resolution
+  and quoting (`zxfer_resolve_cli_command_safe`), remote helper resolution,
+  fail-closed capability probes (capturing stderr in reusable
+  `g_zxfer_remote_probe_stderr_file`) stored in append-only per-host tables
+  (`g_zxfer_remote_os_cache` and `g_zxfer_remote_tool_cache`, so incremental
+  probes ask only for missing tools without cache thrashing and equal `-O`/`-T`
+  specs probe once), and the option gate of the fast no-op proof. Renderers
+  publish the canonical quoting result (`g_zxfer_shell_command_result`),
+  callers retain it before any further rendering, and
+  `zxfer_get_remote_command_context_label_into_result` formats remote context
+  labels in the current shell. Wrapper-aware preparation still encloses the
+  whole remote pipeline in `sh -c` before the dispatcher adds `doas` or
+  `pfexec`
 - [../src/zxfer_destination_state.sh](../src/zxfer_destination_state.sh): the
   in-shell destination existence probe, the validated destination dataset
   inventory and a linear cache of later observations (their only writer),
   fork-free source-to-destination dataset mapping, and the depth-1 live
   listing of a dataset this run changed
 - [../src/zxfer_backup_metadata.sh](../src/zxfer_backup_metadata.sh): the
-  `-k`/`-e` property backup metadata module: exact-keyed storage layout, the
-  local and rendered-remote directory/write/read/storage-listing protections,
-  rows buffered in memory and published at completed property checkpoints and
-  run end, per-dataset forwarded provenance (each alias read at most once per
-  run), and the `-e` restore lookup: the file is validated once per live
-  pass, before discovery. Both readers build the same compact index and
-  private payload files; each dataset reads only its selected row
+  `-k`/`-e` property backup metadata module: exact-keyed storage layout, local
+  and rendered-remote directory/write/read/storage-listing protections
+  (multi-directory remote preparation in one prelude and pure-POSIX
+  `zxfer_read_remote_ls_meta` without remote `awk`), rows buffered in memory
+  and published at completed property checkpoints and run end, per-dataset
+  forwarded provenance (each alias read at most once per run), and the `-e`
+  restore lookup validated once per live pass before discovery. Both readers
+  use one single-pass AWK loader (`zxfer_load_backup_metadata_view`) to build
+  the same compact index and private payload files; each dataset reads only its
+  selected row
 - [../src/zxfer_property_state.sh](../src/zxfer_property_state.sh): the
   name-list property parser (`ZXFER_PROPERTY_NORMALIZE_AWK`: per-dataset merge
   and recursive prefetch, trusting only a unique-headed run of one-line
   records from the first line), lone re-reads of every other property, the
   row store (one file per property list in a private directory under the run
-  root) and the per-iteration property tables that index it, with targeted
-  destination invalidation, live normalized lookups, argv decoding, and
-  required creation-time property backfill. Reads reuse one private workspace
-  stem (the skeleton) and its `.machine`, `.human`, `.error` and `.wanted`
-  siblings; the row directory has its own lifetime
+  root) and the per-iteration property tables that index it, with in-shell
+  targeted/subtree destination invalidation, live normalized lookups, argv
+  decoding, and required creation-time property backfill. Reads reuse five
+  run-root scratch files (name list, machine view, human view, stderr capture,
+  and recursive dataset filter); the row directory has its own lifetime
 - [../src/zxfer_property_transfer.sh](../src/zxfer_property_transfer.sh):
   the property pass: readonly and noninheritable defaults, the `-o` reader
   (CLI validation prepares the override policy before any zfs command;
   a malformed item or a property named twice is a usage error), the
-  readonly policy prepared after endpoint initialization, the `-U` destination-support scan,
-  source collection (with `-e` restore) and create-time metadata, one plan
-  `awk` per dataset (derive the apply and creation lists with the
-  readonly/`-I`/`-U` filters, validate all creation constraints, then use named
-  root/child decisions over ordered encoded records and first-provenance maps
-  to emit selected actions), destination creation, set/inherit execution, child-inherit
-  adjustment, and the linear per-dataset `zxfer_transfer_properties` flow
+  readonly policy prepared after endpoint initialization, the `-U` destination-support scan
+  (typed probes before `-s`/`-m`, repeated if rediscovery changes the inventory),
+  source collection (with `-e` restore) and create-time metadata, unified
+  property planning (`ZXFER_PROPERTY_PLAN_AWK`) for both lazy batch
+  planning (`zxfer_prepare_batch_property_plans` /
+  `zxfer_try_use_prepared_property_plan`, emitting fileless `0:SROW:DROW`
+  zero-action no-op hits when `-V` is off) over
+  `>= 2` existing prefetched `(source_row, dest_row)` pairs and single-dataset
+  planning, single-pass plan validation and `-V` display
+  (`zxfer_load_property_plan`), in-shell late parent resolution
+  (`zxfer_resolve_parent_property_plan`), destination creation, direct
+  set/inherit execution (with `--` before dash-leading `-*` `zfs inherit`
+  names), and the linear per-dataset `zxfer_transfer_properties` flow
 - [../src/zxfer_snapshot_discovery.sh](../src/zxfer_snapshot_discovery.sh):
-  source and destination listing commands and their registered background
-  producers, destination-listing normalization, the fast no-op proof and full
-  discovery (a `-T` destination is listed like a local one), diffing, the
-  record files planning reads, and the work lists (the only writer of the
-  source, source-inventory and destination-delete lists, including the `-N`
-  and `-n` lists)
-- [../src/zxfer_migration_services.sh](../src/zxfer_migration_services.sh):
-  Solaris/illumos SMF service stopping, restart and recovery. Replication
-  coordinates `-m` preparation and calls these service operations; this module
-  does not call back into replication
+  unified single-owner snapshot discovery (`zxfer_run_snapshot_discovery`),
+  source and destination listing commands (keeping recursive destination
+  discovery on fast-stat `list -Hr -o name,guid -t snapshot` even under `-d` so
+  OpenZFS preserves `ZFS_ITER_SIMPLE`), the registered background source
+  producer, foreground destination listing and normalization (shared by the fast
+  no-op proof and full discovery), diffing, reusable run-root record/scratch
+  files and the source, source-inventory and destination-delete lists for
+  live runs. Replication seeds the dry-run preview separately
 - [../src/zxfer_send_receive.sh](../src/zxfer_send_receive.sh): pipeline
   construction and dispatch, the `-D` progress stage, compression and ssh
   wrapping, job limits and destination-ancestry serialization, status-file
-  completion, receive finalization and bounded abort handling. Pipelines are
-  rendered in the current shell so a `-j` job shell needs no zxfer function
+  completion, receive finalization and bounded poll-based abort handling
+  sharing `zxfer_wait_for_teardown_grace`. Pipelines are rendered in the
+  current shell so a `-j` job shell needs no zxfer function
 - [../src/zxfer_snapshot_plan.sh](../src/zxfer_snapshot_plan.sh):
-  pass-level grouped snapshot planning (common snapshot, transfer range,
-  capped divergence summary, and file-backed `-d` delete records), with one
-  keyed sort and one shared planner traversal per queue. For each dataset,
-  the planner marks the exact destination identities it encounters on the source.
-  Unmarked destination identities supply the delete records. Source slices
-  support live rechecks using the same algorithm. Malformed identity is
-  deferred to the dataset boundary.
-  It also owns one batched creation-time query
-  per delete plan that decides rollback eligibility and `-g`, deletion with
-  its safety rechecks, the divergence contract, the live re-plan of a dataset
-  whose `-d` destroy ran, and reusable run-scoped plan, creation-time and
-  slice scratch files. `zxfer_publish_snapshot_transfer_plan` is the only
-  writer of the published plan; a seed receive records its new anchor
-  through it
+  single-pass AWK snapshot planning (`ZXFER_SNAPSHOT_PLAN_AWK`) over the
+  oldest-first source cache and destination cache (common snapshot, transfer
+  range, capped divergence summary, file-backed `-d` `delete<TAB>PATH` records,
+  and the `-g` delete-plan manifest on stdout). Deferred malformed-identity
+  failures still report at the dataset boundary. Lazy creation-time
+  batching (`zxfer_prepare_snapshot_delete_creation_state` /
+  `zxfer_query_snapshot_creation_batch`) queries `zfs get -H -o name,value -p
+  creation` in batches of up to 128 paths when `-d` schedules deletions.
+  Only `-g` preflight shares queries across plans and reads the clock once.
+  Each destroy refreshes the required creation times for its own dataset
+  and checks the clock again under `-g`. Also owns deletion with safety
+  rechecks, the divergence contract, live re-planning after a `-d` destroy, and
+  reusable run-scoped plan scratch files. `zxfer_publish_snapshot_transfer_plan`
+  is the only writer of the published plan; a seed receive records its new
+  anchor through it
 - [../src/zxfer_replication.sh](../src/zxfer_replication.sh): the pass roots,
-  `-m` preparation (service stopping, mount checks, source unmounts, snapshot
-  and rediscovery),
-  the `-s`/`-m` snapshot (and the flag that keeps later `-Y` passes from
-  taking it or repeating the `-m` preparation), the numbered dataset
-  iteration list, the `-g`
-  pre-pass, the rollback, seed and send of each dataset, its failure stage,
-  the post-seed property pass, the per-pass send/destroy marker used by `-Y`,
-  and orchestration across discovery, planning, and transfer
-- [../src/zxfer_session.sh](../src/zxfer_session.sh): final composition root for
-  owner resets, CLI-to-execution-context startup, remote connection
+  `-m` mount checks and source unmounts, Solaris/illumos SMF service
+  stopping, restart and exit recovery
+  (`zxfer_stopsvcs`, `zxfer_restore_migration_services_*`, `zxfer_relaunch`),
+  the shared `-s`/`-m` snapshot and rediscovery (and the flag that keeps later `-Y` passes from
+  taking it or repeating `-m` preparation), combined full-queue and `-g`
+  snapshot-work projection (`ZXFER_REPLICATION_ITERATION_AWK`), the `-g`
+  pre-pass, rollback, seed and send of each dataset, its failure stage, the
+  post-seed property pass, the per-pass send/destroy marker used by `-Y`, and
+  orchestration across discovery, planning, and transfer
+- [../src/zxfer_session.sh](../src/zxfer_session.sh): CLI option defaults,
+  `getopts` parsing, local `-z`/`-Z` codec preparation, combination checks
+  (`zxfer_consistency_check`, invoking the `-o` reader), and final composition
+  root for owner resets, execution-context startup, remote connection
   preparation, trap registration, ordered shutdown, and top-level execution
 
 [../src/zxfer_cleanup_child_wrapper.sh](../src/zxfer_cleanup_child_wrapper.sh)
@@ -222,8 +259,8 @@ The startup path is intentionally explicit:
 2. `zxfer_reset_session_state()` in
    [../src/zxfer_session.sh](../src/zxfer_session.sh) calls each module's
    owner reset once, in a fixed order, and only assigns. It resets dependency
-   commands first (`zxfer_reset_dependency_state()`), because the ssh and
-   remote-host resets read `g_cmd_ssh` and `g_cmd_zfs`. Inherited process,
+   commands first (`zxfer_reset_dependency_state()`), because the remote-host
+   reset reads `g_cmd_zfs`. Inherited process,
    SSH, path, and migration-service handles are dropped without acting on
    them, so an exported `g_*` value can never grant cleanup ownership, and
    the effective-UID and ssh-policy memos start empty, so an exported value
@@ -242,8 +279,11 @@ The startup path is intentionally explicit:
    [../src/zxfer_backup_metadata.sh](../src/zxfer_backup_metadata.sh), and
    [../src/zxfer_property_state.sh](../src/zxfer_property_state.sh).
 5. `zxfer_prepare_remote_host_connections()` resolves ssh, opens each remote
-   role's control master through `zxfer_open_ssh_control_sockets()` (ssh
-   transport), then preloads each host's capabilities over it (remote hosts),
+   role's control master through `zxfer_open_ssh_control_sockets()`, then
+   preloads each host's capabilities over it (both in SSH transport,
+   passing an explicit quiet flag outside `-v`/`-V` so ordinary probe stderr
+   stays suppressed while fatal `zxfer_throw_error` diagnostics and failure
+   reports still reach stderr),
    so no later remote command opens its own connection when control sockets
    are supported. Equal `-O` and `-T` specs share the origin's master and one
    probe.
@@ -255,12 +295,13 @@ The startup path is intentionally explicit:
    codec, then publishes the complete context directly; no publication helper
    or scratch copies sit between preparation and the endpoint globals.
 
-Command preparation flows from CLI/session to remote-host resolution, then to
-dependency lookup and path validation. `zxfer_resolve_cli_command_safe()` in
-remote hosts preserves the command's arguments around its resolved head;
-`zxfer_refresh_compression_commands()` in CLI prepares both local codecs after
-parsing, before remote connection setup. Dependency mechanisms never call back
-into remote-host coordination.
+Command preparation flows from session to SSH transport's remote-host
+resolution, then to dependency lookup and path validation.
+`zxfer_resolve_cli_command_safe()` in `src/zxfer_ssh_transport.sh` preserves the
+command's arguments around its resolved head;
+`zxfer_refresh_compression_commands()` in `src/zxfer_session.sh` prepares both
+local codecs after CLI parsing, before remote connection setup. Dependency
+mechanisms never call back into remote-host coordination.
 
 Resolved executable paths and lookup diagnostics use
 `g_zxfer_required_tool_result`, including path normalization and lazy local SSH
@@ -281,21 +322,21 @@ child helpers overwriting them. Ordinary `l_*` assignments still have shell-wide
 scope; changing a prefix does not create local state. Single-caller wrappers
 can be inlined when this makes the behavior easier to follow.
 
-Property planning publishes a validated action file of tagged, encoded
-create/set/inherit records and a completion marker. The dataset operation reads
-that file for creation or apply; small counts stay in shell state. Snapshot planning
-keeps its shared transfer and verification results, but derives destination
-snapshot presence in the existing AWK batch rather than retaining a second
-copy of every destination record. Restore row loading consumes the validated
-metadata contents directly; the restore cache retains its roots and row index
-for lookups, without a separate copy of the file contents. Table and restore
+Property planning publishes ordered actions in
+`g_zxfer_property_plan_actions_result` after validating the entire private
+plan. An empty list means there are no property commands. Creation can still
+require a dataset with no explicit properties. Snapshot planning retains
+active transfer identities across live verification and derives destination
+snapshot presence while preparing each plan. The backup loader publishes
+validated roots and row indexes directly to the restore or alias cache.
+Table and restore
 lookups publish the row reader's `g_zxfer_property_row_payload_result` directly;
 their callers retain it before another lookup. The property operation keeps
 its raw and effective views across later helper calls.
 
 The stable `tests/test_helper.sh` entry point loads every module in manifest
 order and owns only test lifecycle and process capture. Domain helpers such as
-backup renderers and environment-driven fake tools are opt-in fixture modules
+property fixtures and environment-driven fake tools are opt-in fixture modules
 sourced only by their owning suites; this keeps fixture functions from
 becoming an implicit global test API.
 
@@ -305,14 +346,10 @@ All run-private transient state lives under one per-run 0700 temp root,
 created with a single `mktemp -d` after TMPDIR is validated once (single-pass
 physical resolution plus owner/mode checks). Allocators in
 [../src/zxfer_runtime.sh](../src/zxfer_runtime.sh) hand out
-`<prefix>.<counter>` children by redirection or `mkdir`; there is no per-file
-registration or unregistration ceremony for contained children. A named file
-workspace reserves a primary file as its stem and creates `STEM.NAME` siblings
-through the same exclusive 0600 allocator. All files remain direct children
-of the private root; no extra directory or allocation process is needed.
-Allocation skips a family with a retained sibling, including when a subshell's
-counter changes did not reach its parent, and cleans partial returned failures.
-The count-based file-group API uses the same allocator. Runtime
+`<prefix>.<counter>` direct children by redirection or `mkdir`; there is no
+per-file registration or unregistration ceremony for contained children, and
+callers reuse their run-root scratch files across passes via
+`zxfer_ensure_runtime_artifact_file` and in-shell truncation. Runtime
 records the exact root, validated physical parent, and a security record
 (inode, owner uid, and mode 0700 plus any special bit, such as the 2700 a
 set-group-ID TMPDIR gives) taken right after its own `mktemp -d`;
@@ -343,40 +380,29 @@ metadata publication (0600 stage files beside the targets, atomic renames,
 and a recovery copy for detected pair-publication failures) lives in
 [`../src/zxfer_backup_metadata.sh`](../src/zxfer_backup_metadata.sh).
 
-Snapshot artifacts also have narrower owners above the allocator. Full
-discovery and the fast recursive no-op proof each retain a named workspace stem
-and its allocated path list in distinct owner scratch. Helpers receive concrete
-paths such as `STEM.error`, `STEM.sorted` and `STEM.raw` in their arguments.
-The fast proof's one owner,
-`zxfer_try_fast_recursive_noop_discovery`, keeps timers, PIDs and statuses in
-distinct `l_fast_noop_owner_*` scratch names; its helpers never write them.
-Full discovery has the same ownership model in `zxfer_run_full_snapshot_discovery`,
-with four core workspace files, a raw file when the proof did not supply one,
-and distinct `l_full_owner_*` timer/status scratch.
-It coordinates destination collection, source validation,
-publication and release directly. Substantive helpers receive their resources
-explicitly; cleanup runs from one terminal path in the owner. Its destination
-inventory decision also governs record retention: after a successful inventory
-attempt, retain the record files; nonrecursive runs retain them even without an
-inventory attempt. There is no second work predicate or cached retention flag.
-Published record caches,
-the raw destination-listing handoff, and the registered source PID keep their
-shared ownership because later planning or EXIT teardown needs them. Validation returns its status
-and diagnostic before that release. Full discovery defers release when its
-source producer is unreaped; EXIT teardown stops registered producers before
-removing the root. The fast proof parses its completed destination status record once,
-using it both to retain a successful listing for fallback and to validate the
-proof. Discovery owns the flat source/destination record files
-that survive for later lookups. The snapshot plan module owns a reusable plan
-file, a reusable creation-time file and a reusable slice file, the
-destination-state module the reusable depth-1 listing file, and discovery a
-reusable destination-listing stderr file; all five are reused
-for the whole run (across datasets or passes), are not cleared by a
-per-dataset state reset, and are reused only when they lie under the run's
-private temp root.
-`zxfer_ensure_runtime_artifact_file` in runtime reuses or allocates their paths
-through the same artifact-path result. Each domain keeps its durable path;
-runtime does not adopt its lifecycle. A live destination listing's path remains
+Discovery owns the lifetime of its run-root scratch files.
+`zxfer_collect_snapshot_records` launches and waits for a tracked source
+producer in each mode. It times one foreground destination listing and
+reuses both raw and sorted destination records if a fast proof needs a
+creation-ordered retry. The raw file retains all records even when `-x`
+filters the comparison. On success, discovery retains the record caches
+after inventory collection and for nonrecursive runs. On return,
+`zxfer_run_snapshot_discovery` truncates spent files in the shell. Each
+path must still qualify for reuse before truncation. A pending producer can
+still write to these files, so in that case the exit trap owns teardown.
+
+Several
+modules keep reusable run-root scratch files across datasets or passes:
+snapshot planning owns reusable plan scratch files; destination state owns the
+reusable depth-1 listing file; discovery owns its reusable listing, sort,
+delta, and error scratch files; SSH transport owns reusable
+`g_zxfer_remote_probe_stderr_file`; property state owns five reusable read
+files; and property transfer owns reusable `g_zxfer_property_input_file` and
+action-plan files. None are cleared by per-dataset state resets, and each is
+reused only when it is an existing, non-symlink regular file directly under the
+run's private temp root (`zxfer_ensure_runtime_artifact_file`). Each domain
+keeps its durable path; runtime does not adopt its lifecycle and whole-root
+removal cleans them at exit. A live destination listing's path remains
 available after failure for reuse, so planning consumes its contents only after
 the listing succeeds. Cache lookup and live existence probes share one result,
 consumed immediately. The validated inventory is retained once; later
@@ -394,42 +420,71 @@ failure advances to another ancestor. Finding a higher ancestor's child does not
 original destination absent. If the walk cannot prove absence, the first
 parent's diagnostic is retained and replication stops before mutation.
 
-`zxfer_build_replication_iteration_list` prepares the full dataset queue once
-per live pass, including property-only work. `zxfer_prepare_snapshot_plans`
-keys both record files by queue position and sorts the keyed rows. Its grouped
-consumer uses the same planning algorithm as a single live recheck, writing
-`BASE.N.p` (prepared plan) and `BASE.N.s` (source rows, newest first). The key
-index holds one entry per queued dataset; planner arrays hold only the current
-dataset's snapshots and are cleared between groups with POSIX entry deletion.
-Two files are open at a time, under umask 077. No destination input slice is
-needed after its plan is prepared. Plans retain exact common/pending identities
-and ordered deletion records on disk. A fixed-order summary block follows them:
-range endpoints, destroy argument, destination presence, source count and
-divergence count, then an explicit completion marker at EOF. Whole-line reads
-preserve empty values and literal record tabs without shell evaluation. The
-loader rejects partial blocks, invalid counts/presence and trailing data, and
-starts no AWK process for a prepared plan. The shell loads range endpoints, source
-count, destination presence, a divergence count with at most three examples,
-and the single destroy argument; it does not rebuild snapshot lists. The
-planner no longer stores a pending-record array. Creation-time queries read
-only tagged deletion records, in batches of at most 128 paths (common first),
-and grandfather protection considers them in their original order. The destroy
-argument retains the reverse deletion order and remains one command.
+`zxfer_copy_filesystems` builds the snapshot work list once per live pass from
+source deltas and, under `-d`, datasets with extra destination snapshots.
+`zxfer_build_replication_iteration_list` builds both the full numbered queue
+(prepending the source dataset inventory on recursive property passes) and the
+snapshot-only `-g` projection (`g_zxfer_replication_preflight_list_result`) in
+one `ZXFER_REPLICATION_ITERATION_AWK` pass. Empty and single-dataset queues
+stay in the shell. For larger queues, the shell checks both section boundaries
+and the final marker before publishing either list. The projection keeps the
+original positions even when it skips property-only datasets.
 
-The snapshot-only `-g` preflight projects its original delta-list ordering onto
-those queue positions, excluding property-only work. Preflight and execution
-load the same immutable plans without launching a planner per dataset. A
-GUID-less row records `error<TAB>3` in its dataset's plan instead of aborting
-preparation: normal execution reports it when that dataset is reached, after
-any earlier successful transfers; `-g` reports it before any mutation. File or
-preparation failures publish no pass plans. Plans are used only while source,
-destination and record-file provenance match. Every `-Y` pass rebuilds them.
-Unselected callers and explicit live destination listings use the single-
-dataset driver of the same algorithm. Active common/first/final records and
-their eligibility-file path are published separately, so a live verification
-cannot overwrite them. Two reusable scratch plans alternate when a direct
-caller's active plan occupies one; prepared plans remain immutable. This bounds
-scratch-file retention across passes without copying active record payloads.
+`zxfer_prepare_snapshot_plans` runs `ZXFER_SNAPSHOT_PLAN_AWK` once over the
+oldest-first source records and the destination cache under `umask 077`. AWK
+walks each source history in reverse and checks every plan file close. It
+writes `BASE.POSITION.p` files and, for `-g`, emits the delete manifest
+(`g_zxfer_snapshot_delete_plans`) on stdout. Each file begins with the
+discovery generation and source/destination pair. Ordered identities and
+deletions precede a six-line summary and a final marker. Whole-line reads
+preserve empty fields and literal tabs. The loader checks provenance, counts,
+destination presence, destroy targets, completeness and EOF without another
+AWK process. See [private records](./data-formats.md) for the full grammar.
+
+When `-d` schedules deletions and either a common snapshot or `-g` is active,
+`zxfer_prepare_snapshot_delete_creation_state` batches eligible plans into
+`zfs get -H -o name,value -p creation` queries of up to 128 paths each.
+The shell matches small responses by name. For more than eight requests
+in one batch, AWK indexes the response by name. Both paths return one row
+per requested snapshot in plan order, including missing results.
+During `-g` preflight, the shell splits each batch at the recorded plan
+boundaries and appends the results to private
+`BASE.POSITION.p.c` files. Evaluation reads only the selected plan's table
+and matches each row to its expected snapshot name. A plan can span batches,
+and datasets can be evaluated in any order. Preflight shares one
+`date +%s` reading.
+
+Before each destroy that needs creation times, `zxfer_delete_snaps`
+queries only the current dataset. While an earlier dataset transfers, a
+common snapshot can disappear or another snapshot can replace a deletion
+candidate. Missing or invalid creation times stop the destroy. The fresh
+times determine rollback eligibility. With `-g`,
+`zxfer_evaluate_snapshot_delete_epochs` finishes all lookups and determines
+the oldest candidate before reading the clock.
+Only a refusal needs to walk the successive oldest candidates to report
+the first protected snapshot in plan order. This covers both elapsed time
+and a replacement under the same name since preflight. The destroy argument
+retains the reverse deletion order and remains one command.
+
+Preflight and execution load the same immutable plans without launching a
+planner per dataset. A GUID-less row records `error<TAB>3` in its dataset's
+plan instead of aborting preparation: normal execution reports it when that
+dataset is reached, after any earlier successful transfers. With `-g`, the
+snapshot-work preflight reports it before destination dataset execution.
+Backup-directory setup and a requested source snapshot may already have run.
+File or preparation failures publish no pass plans. Plans and creation times
+share the same pass check on generation and record paths. Every
+`-Y` pass rebuilds them. Live rechecks reuse `ZXFER_SNAPSHOT_PLAN_AWK` in
+single-dataset mode against a live depth-1 destination listing. The batch
+planner retains a separate oldest-first source history only for datasets
+with source snapshots and planned `-d` deletions. Each recheck reads just
+that history, including identities older than the common snapshot. A
+divergence marker carries the discovery generation and queue position so
+an out-of-order `-j` completion can find its own history.
+Active common/first/final records and their
+eligibility-file path are published separately, so a live verification cannot
+overwrite them. Two reusable scratch plans alternate when a direct caller's
+active plan occupies one; prepared plans remain immutable.
 
 Before each send, only a dataset whose snapshots this run's `-d` destroy
 changed is listed again: `zxfer_reconcile_live_destination_snapshot_state` in
@@ -443,10 +498,11 @@ is insufficient. If none matches, the range begins at the old anchor and is
 republished without a common snapshot, so the seed refuses a snapshotted destination,
 or re-seeds an emptied one from the anchor with `-F`. Before a full receive
 into a dataset the existence cache calls missing, the seed probes it live once
-more. A change another tool makes to the destination after discovery is not
-seen until the next pass: an incremental receive whose base was pruned fails
-without changing the destination, and a full receive refuses a dataset that
-has gained snapshots. The post-receive divergence check also lists its
+more. If the mapped root was missing at snapshot discovery, a positive probe
+before property changes or a seed must match a dataset already created or
+received by this pass. Otherwise zxfer stops because it has no snapshot
+history for that target. These checks cannot prevent changes between a
+probe and the receive. The post-receive divergence check also lists its
 dataset at depth 1.
 
 `zxfer_zfs_send_receive` prepares and dispatches the pipeline directly.
@@ -475,8 +531,8 @@ started from a subshell (bash; FreeBSD sh, dash and ksh93 use the wrapper when
 process group whose ID is the spawned child's PID. Otherwise
 [../src/zxfer_cleanup_child_wrapper.sh](../src/zxfer_cleanup_child_wrapper.sh)
 provides bounded direct-child cleanup and token-validated descendant cleanup.
-Abort sends TERM, allows a bounded grace period, then escalates with KILL and
-reaps. Group cleanup covers pipeline stages even when the job-shell leader
+Abort sends TERM, polls with `zxfer_wait_for_teardown_grace` for a bounded
+grace period, then escalates with KILL and reaps. Group cleanup covers pipeline stages even when the job-shell leader
 has already exited. A job that has recorded its exit status gets only a
 process-group signal, and the bare-PID fallback is used only while the PID is
 still in zxfer's own process group, so a recycled PID is never signalled.
@@ -499,7 +555,8 @@ remain in their assigned group. Shells may reap children internally before
 an explicit `wait`, so retained PID records alone are not a universal
 protection against PID reuse. Cleanup failures propagate through the session's
 structured failure path, including managed SSH control-socket close failures.
-Short-lived helpers use the same spawn scopes and the runtime cleanup registry.
+Short-lived helpers use the same spawn scopes and `zxfer_exec.sh`'s cleanup-PID
+registry with O(1) lookup and bounded poll-based grace teardown.
 
 ## Error Log Append
 
@@ -549,25 +606,29 @@ the program's exit status.
 The renderer publishes only `g_zxfer_shell_command_result`; it writes no
 stdout, so callers retain the result before another render.
 Remote zfs commands are rendered from argv; when an argument contains a
-newline the command uses the same chunked form, so argument boundaries,
-including empty arguments, survive a csh login shell.
+newline or any rendered argument exceeds 768 bytes (measured in bytes under
+`LC_ALL=C`), the command uses the same chunked `sh -c` form, so argument
+boundaries, empty arguments, and overlong values survive a csh login shell
+below its 1020-byte word limit.
 `ZXFER_SECURE_PATH`, `ZXFER_SECURE_PATH_APPEND`, resolved helper paths, and
 `ZXFER_BACKUP_DIR` reject tab, carriage-return, and line-feed bytes before that
 rendering, so transport compatibility cannot translate trusted configuration.
+`ZXFER_BACKUP_DIR` and backup directory guards also strip trailing slashes and
+refuse the filesystem root or `.`/`..` path components before symlink,
+ownership, or `chmod 700` checks locally and remotely.
 
 One accepted capability response is parsed once and checked for framing,
 requested-tool coverage, duplicate records, statuses, and helper-path shape.
-Only then are the OS and validated tool records stored in that role's slot,
-keyed by host and requested tool set. The slots retain no raw wire response;
-ZFS status remains in its tool record. Later OS and tool lookups select either
-role's matching slot and consume its fields directly, without copying them
-into active parser scratch or running another probe or parse: a probe depends only on the host spec and
-the scope, and equal `-O` and `-T` specs ask the same scope (the union of
-both roles'), so that host is probed once. A failed probe or a response that
-fails validation fills no slot, and its caller falls back to a direct probe.
-A tool outside the host's scope is probed as "zfs TOOL", and a tool without
-a record gets one direct probe. Secure PATH and ssh policy cannot change
-within a run, so they are not part of the key.
+Only then are any newly discovered OS and validated tool records appended to
+`g_zxfer_remote_os_cache` (`HOST<TAB>OS`) and `g_zxfer_remote_tool_cache`
+(`HOST<TAB>TOOL<TAB>STATUS<TAB>PATH`) without overwriting earlier entries. The
+tables retain no raw wire response; ZFS status remains in its tool record.
+Later OS and tool lookups read those tables directly: an incremental miss
+probes only tools not yet cached for that host (preventing cache thrashing
+under `-O -j -z`), and equal `-O` and `-T` specs share one host key so that
+host is probed once. A failed probe or a response that fails validation mutates
+neither table, and its caller falls back to a direct probe. Secure PATH and ssh
+policy cannot change within a run, so they are not part of the key.
 
 ## Recursive Property Prefetch
 
@@ -622,44 +683,50 @@ Each side's table is an index of `ROW<TAB>DATASET` lines, newest first, so a
 lookup takes the dataset's first index line and reads that row alone,
 whatever the size of every other list; a row file that is missing or lacks
 its final line feed is a miss, which only forces a live read. The `-e`
-restore rows live in the same directory (prefix `r`, one index line per
-relative key), stored when each live pass validates the backup file. A
+restore rows live in a separate private directory (prefix `r`, one index
+line per relative key) populated during validation on each live pass. A
 destination receive puts a tombstone line ahead of the dataset's rows, and a
 create, set or inherit also strips its descendants' lines.
 
 The dataset property operation backfills the live source properties once and
 uses that view for planning and `-k` capture. With `-e`, it plans from a
 separate restored view and fills missing creation-time properties from the
-live view when available. The planner's internal API takes six
-dataset inputs: initial-root flag, destination-exists flag, type, source view,
-destination view and unsupported-property policy. Both flags are explicit 0/1
-values; an empty destination view still represents an existing dataset when
-its flag is 1. Run-wide `-P`, validated `-o`, readonly and `-I` policies come
-from session state rather than being repeated in each call. The operation
-retains destination values across helper calls alongside its source views.
-The property planner reads
-encoded source, destination and override lists from one reusable private input
-file; only its path crosses the environment. One batched AWK writes selected
-create/set/inherit action records, retaining the first source and override value
-needed for late parent reconciliation. A checked close and final record precede
-publication of the small action/override counts. Full diagnostic CSV views are
-retained only under `-V`; ordinary runs never transport six result lists.
+live view when available. When `-U` is active,
+`zxfer_calculate_unsupported_properties` scans the full source dataset
+inventory (`g_recursive_source_dataset_list` when recursive, plus unseen `-d`
+extra datasets on property passes) so every filesystem or volume type that
+properties touch is checked even when it has no snapshots to send.
 
-The operation retains its plan path while parent reads replace shared read
-results. One parent-resolution AWK rewrites a reusable work file with explicit
-creation and reconciliation rules: child creation drops an inheritable override
-only if the actual parent supplies its value; existing-child reconciliation also
-preserves matching inheritable override requests. Reads still occur after prior
-mutations and cache invalidation. It processes original sets before inherits to
-preserve each resulting command order. Working memory is limited to the current
-dataset; the three scratch files are reused across datasets and passes, and the
-run root owns their release.
+`zxfer_plan_property_changes IS_INITIAL HAS_DESTINATION TYPE SOURCE_PVS DEST_PVS`
+takes two explicit 0/1 flags, a type and two encoded views. An existing
+destination can have an empty view. The type selects the prepared `-U` policy.
+Single and batch planning share a private input file and the
+[validated action format](./data-formats.md#batched-property-plan).
 
-One command consumer decodes selected rows into individual arguments for create
-and the single batched set, then executes ordered individual inherits. It keeps
-`create -p` property-free, volume sizes explicit, remote argument boundaries,
-and mutation invalidation. `-v`/`-V` diagnostic lists are reconstructed only for
-display. Raw/effective property reads, capture, and backup format v2 are unchanged.
+Without `-e`, two or more prefetched existing pairs can share a lazy batch.
+`zxfer_prepare_batch_property_plans` stages overrides, both row indexes and
+the destination inventory in `g_zxfer_property_input_file`. Under `umask 077`,
+`ZXFER_PROPERTY_PLAN_AWK` checks each file close and writes an index to
+stdout. The shell validates and keeps that index. A zero position represents
+a fileless no-op when no diagnostic is needed and `-V` is off.
+
+`zxfer_try_use_prepared_property_plan` checks policy, endpoint mapping and
+both current row references. A hit can avoid reading the source row unless
+`-k` or the initial `-o` check needs it. Missing destinations, restores,
+required live backfill and stale rows use single-dataset planning.
+`zxfer_load_property_plan` validates selected files at the dataset's turn,
+rejects creation in batch mode and replays deferred warnings or errors.
+A corrupt selected file stops the run.
+
+AWK checks creation constraints and classifies actions using the first
+record's provenance. Each action carries its decision for a child with a
+parent. Only a `parent` decision needs a value comparison. The shell resolves
+it against the current parent after any preceding mutations. A matching
+parent can supply a creation override or allow an existing child to inherit.
+`zxfer_execute_property_plan` decodes values into distinct arguments, batches
+sets ahead of ordered inherits and invalidates affected cache rows.
+Creation keeps volume sizes explicit and `create -p` property-free. The
+operation retains the raw live view separately for backup format v2.
 
 ## Execution Lifecycle Diagrams
 
@@ -667,9 +734,9 @@ The following Mermaid diagrams describe the current execution path through the
 launcher plus the main orchestration modules. They intentionally use the real
 function boundaries so operators and contributors can line the diagrams up with
 [`../zxfer`](../zxfer),
+[`../src/zxfer_exec.sh`](../src/zxfer_exec.sh),
 [`../src/zxfer_runtime.sh`](../src/zxfer_runtime.sh),
 [`../src/zxfer_ssh_transport.sh`](../src/zxfer_ssh_transport.sh),
-[`../src/zxfer_remote_hosts.sh`](../src/zxfer_remote_hosts.sh),
 [`../src/zxfer_destination_state.sh`](../src/zxfer_destination_state.sh),
 [`../src/zxfer_snapshot_discovery.sh`](../src/zxfer_snapshot_discovery.sh),
 [`../src/zxfer_snapshot_plan.sh`](../src/zxfer_snapshot_plan.sh),
@@ -693,7 +760,7 @@ flowchart TD
     D --> D1["Bootstrap awk from the built-in secure PATH"]
     D1 --> D2["Register zxfer_trap_exit() for EXIT and signals"]
     D2 --> D3["Run zxfer_init_session_environment()"]
-    D3 --> E["Parse flags and prepare local codecs in CLI with zxfer_read_command_line_switches()"]
+    D3 --> E["Parse flags and prepare local codecs in session with zxfer_read_command_line_switches()"]
     E --> F["Validate combinations and prepare the -o policy with zxfer_consistency_check()"]
     F --> G["When -O or -T is configured: open each role's ssh control master (a -T spec equal to -O shares the origin's; sockets go under the run root, or a short zxfer.ssh.XXXXXX directory when a long TMPDIR would pass sun_path), then probe each remote host's capabilities once over it into in-memory state"]
     G --> H["In session: set local codec defaults, prepare and publish each endpoint with zxfer_init_variables(), then prepare destination readonly policy"]
@@ -703,16 +770,17 @@ flowchart TD
     K --> L["Name the -m snapshot first, then prepare the ZXFER_BACKUP_DIR root when -k is enabled (dry runs preview it)"]
     L --> M{"Dry run?"}
     M -- "yes" --> N["Preview-only path: seed a minimal source list and skip live discovery"]
-    M -- "no" --> O["Initialize live replication context"]
-    O --> P["Optional -e restore metadata load before discovery"]
-    P --> Q["Run zxfer_get_zfs_list() to cache source and destination state"]
-    Q --> Q1["Source snapshot listing runs as a tracked background helper and later waits by PID"]
-    Q1 --> R["Optional unsupported-property probing when -U has later work to filter"]
-    R --> S["First pass only: optional preflight snapshot via -s or migration prep via -m"]
-    S --> U["Run zxfer_copy_filesystems()"]
+    M -- "no" --> P["Optional -e restore metadata load"]
+    P --> Q["Discover snapshot records and inventories"]
+    Q --> R["Run required -U checks for -N or -R and extra -d targets. Before a recursive snapshot include datasets without snapshots"]
+    R --> S{"First pass with -s or -m?"}
+    S -- "yes" --> S1["Prepare -m services and mounts if needed, take one snapshot, then rediscover"]
+    S1 --> R1["Repeat -U checks if inventories changed"]
+    R1 --> U["Build the snapshot work list in zxfer_copy_filesystems()"]
+    S -- "no" --> U
     N --> V{"Repeat pass?"}
-    U --> U1["Number queue; prepare range summaries, exact identities and source slices in one traversal"]
-    U1 --> T["-g preflight: load snapshot-work plans in original order, refuse divergence and protected deletes before execution"]
+    U --> U1["Build full queue and -g projection together; prepare all snapshot plans in one single-pass ZXFER_SNAPSHOT_PLAN_AWK"]
+    U1 --> T["Check the same numbered plans for -g divergence and protected deletions"]
     T --> W["Fill a ready queue with background send/receive jobs, skipping blocked destination descendants while independent work exists"]
     W --> X["Reap completed send jobs, then run deferred post-seed property reconcile"]
     X --> Y["Relaunch services after -m if needed"]
@@ -725,33 +793,35 @@ flowchart TD
 
 ### Snapshot Discovery And No-Op Proof
 
-`zxfer_get_zfs_list()` owns the initial source and destination view used by
-later delete, seed, send, and property decisions. Snapshot records stay
-identity-aware at this layer: source and destination snapshot lists use
-`zfs list -Hr -o name,guid -t snapshot`, and destination records are normalized
-by rewriting only the leading destination dataset prefix.
+`zxfer_get_zfs_list()` delegates to one unified owner,
+`zxfer_run_snapshot_discovery()`, which owns the initial source and destination
+view used by later delete, seed, send, and property decisions. Snapshot records
+stay identity-aware at this layer: both source and destination listings use
+`zfs list -Hr -o name,guid -t snapshot` (keeping recursive discovery restricted
+to fast-stat properties so OpenZFS stays on `ZFS_ITER_SIMPLE` /
+`dsl_dataset_fast_stat()` even under `-d`), and destination records are
+normalized by rewriting only the leading destination dataset prefix.
 
 For eligible recursive runs — local sources and remote-origin `-O` pulls
-alike — `zxfer_try_fast_recursive_noop_discovery()` attempts a
-clean no-op proof before the heavier creation-order source discovery path.
-Eligibility is intentionally narrow
-(`zxfer_fast_recursive_noop_options_are_eligible`): `-R` must be active, `-T`
-must be absent, and snapshot creation, migration, property transfer or
-restore, backup metadata, and property overrides must be inactive.
-The proof starts one recursive source `name,guid` producer even when `-j` is
-configured, starts one normalized destination `name,guid` producer, sorts both
-streams into regular files under the per-run temp root, and compares those
-files directly with `cmp -s`. `-U` unsupported-property filtering and `-g`
-grandfather protection can remain enabled because a proven no-op leaves no
-source transfer queue, destination delete queue, or property/create work to
-consume those checks. A mismatch, missing destination, excluded-dataset
-uncertainty, or stream failure falls back to full discovery or fails through the
-same staged stderr paths used by the normal discovery flow. A proven clean no-op
-never runs the creation-order source listing. When the proof declines after a
-successful destination listing, full discovery normalizes that raw listing
-instead of listing again. A full-discovery listing checks destination
-existence only when the listing itself fails. The destination producer writes
-one status line for its list, normalize, and sort stages.
+alike — `zxfer_run_snapshot_discovery()` attempts a clean no-op proof before
+the heavier creation-order source discovery path. Eligibility is intentionally
+narrow (`zxfer_fast_recursive_noop_options_are_eligible`): `-R` must be active,
+`-T` must be absent, and snapshot creation, migration, property transfer or
+restore, backup metadata, and property overrides must be inactive. The unified
+owner starts one recursive source `name,guid` producer in the background (even
+when `-j` is configured), runs the destination listing once in the foreground
+(normalizing and sorting into reusable run-root files without a background
+destination producer or `.status`/handoff globals), waits for the fast source
+producer, and compares the sorted files directly with `cmp -s`. `-U`
+unsupported-property filtering and `-g` grandfather protection can remain
+enabled because a proven no-op leaves no source transfer queue, destination
+delete queue, or property/create work to consume those checks. A proven clean
+no-op never runs the creation-order source listing. On a mismatch, missing
+destination, or excluded-dataset uncertainty, the same owner falls through
+directly to full creation-order source discovery while reusing the already
+completed raw and sorted destination files. The delta step applies `-x`
+to both sorted streams. A full-discovery listing checks destination existence only when the
+listing itself fails.
 
 A `-T` destination takes the same full-discovery path as a local one. Every
 destination `zfs list` goes through `zxfer_run_destination_zfs_cmd`, which
@@ -765,19 +835,43 @@ zfs never returns) says nothing about the dataset, so the run stops with
 that status without probing over the same connection. After the diff, the
 recursive dataset inventory is listed only when later work reads it
 (transfers, `-d` deletes, property work), so a clean `-T` no-op lists no
-inventory; a missing destination root is bootstrapped only after the live
+inventory; `zxfer_collect_destination_dataset_inventory` streams the inventory
+directly into shell memory (reusing `g_zxfer_destination_listing_error_file`
+while recording parent `-V` counters and the remote SSH command); a missing
+destination root is bootstrapped only after the live
 pool probe lists its pool. Snapshot-list stderr precedes the `Failed to
 retrieve snapshot list from the destination.` report, locally and over `-T`.
 
-Full discovery compares the two sorted listings produced by the source and
-destination stages. It allocates filtered copies only for `-x`. One AWK pass
-extracts transfer datasets, extra destination datasets and any needed source
-inventory. It emits one tagged row per consecutive dataset in each list. A
-C-locale unique sort orders the dataset names, including parents and children.
-The current shell publishes each list without splitting names on spaces. Empty recursive work skips extraction
-entirely. Record exclusions retain AWK's regex semantics and dataset exclusions
-retain grep's regex semantics. Snapshot identity validation and the live-source
-inventory guard for `-d` still precede any destructive work.
+If the exact probe confirmed that the mapped root was absent, discovery
+staged empty snapshot files. Before publishing the dataset inventory, zxfer
+rejects any row naming that root or a descendant. An unrelated sibling with
+the same name prefix is safe. This check requires no additional ZFS calls.
+
+Full discovery diffs the two sorted listings produced by the source and
+destination stages directly with `LC_ALL=C comm -3` (treating an empty diff
+as a no-op without a preceding `cmp -s` pass). It allocates filtered copies
+only for `-x`. One unified
+helper (`zxfer_collect_snapshot_delta_lists`) splits the diff into `.missing`
+and `.extra` files with `close()`-checked writes, extracts tagged transfer,
+extra, and optional source-inventory dataset rows in the same AWK pass,
+publishes `"MISSING EXTRA"` counts in `g_zxfer_snapshot_delta_counts_result`,
+and runs one `LC_ALL=C sort -u` to order the dataset names (including parents
+and children). The current shell publishes each list without splitting names on
+spaces, and skips extraction when recursive work is empty.
+`zxfer_set_g_recursive_source_list` passes those explicit missing/extra counts
+to `zxfer_report_recursive_snapshot_delta`, which verifies readability of both
+files (falling back to `awk` so vanished or unreadable files fail closed),
+fast-paths empty readable files to 0/0, and counts final post-filter/-prune
+dataset lists in the shell. Transient discovery files are truncated in-shell
+(`zxfer_truncate_discovery_transient_files`) instead of invoking per-pass `rm`
+helpers, and the raw oldest-first source file is retained directly as
+`g_zxfer_source_snapshot_record_cache_file` without reversing lines.
+For `-x`, AWK matches the pattern against the source dataset name after
+mapping destination records back to the source. Snapshot names and GUIDs
+are outside the match. Under `-R -d`, the live source inventory excludes
+destination-only datasets from cleanup. Under `-N`, the named dataset
+replaces the normal transfer list, but `-d` can still add descendants with
+extra destination snapshots to the same per-dataset queue.
 
 Source listing builders publish the canonical `g_zxfer_shell_command_result`.
 The producer launcher retains the completed command before further rendering,
@@ -786,40 +880,48 @@ builder preserves its diagnostic or empty result and status; partial render
 output is cleared. Parallel accounting follows the selected producer: the fast
 proof always runs one recursive listing, while a successful full listing uses
 parallel exactly when `-j` exceeds one. No separate parallel-use flag is kept.
-Both source launchers use `zxfer_start_source_snapshot_producer`. The fast
-pipeline filters exclusions when requested. After both listings match and the
-producers succeed, the proof checks the sorted source file for snapshots.
-Full discovery tees creation-ordered output. Both share sort, ordered stage-status
-validation, command recording, spawn and cleanup registration. Status files
-retain their existing private allocation and lifetime; the first failed or
-unreadable stage wins over sort's status. Listing builders still own compressed
-and parallel success sentinels, and source/destination discovery still overlaps.
+`zxfer_launch_source_listing` uses `zxfer_start_source_snapshot_producer`
+for both modes. The fast pipeline filters exclusions when requested.
+After both listings match and the
+producer succeeds, the proof checks the sorted source file for snapshots.
+Full discovery tees creation-ordered output. Both share sort, ordered
+stage-status validation, command recording, spawn and cleanup registration.
+Status files retain their existing private allocation and lifetime; the first
+failed or unreadable stage wins over sort's status. Listing builders still own
+compressed and parallel success sentinels, and source/destination discovery
+still overlaps.
 
 ```mermaid
 flowchart TD
-    A["zxfer_get_zfs_list()"] --> B{"Fast recursive no-op proof eligible?"}
-    B -- "yes" --> C["Start one source name,guid snapshot producer"]
-    C --> D["Start normalized destination name,guid snapshot producer"]
-    D --> E["Sort both streams into per-run temp files"]
-    E --> E1["Wait for both producers and parse the destination status record once; retain a successful raw listing for fallback"]
-    E1 --> F{"Sorted identity records are identical?"}
-    F -- "yes" --> F1["Validate producer results and check the sorted source file for snapshots"]
-    F1 --> G["Publish clean no-op; EXIT removes the proof files"]
-    F -- "different" --> H["Release proof scratch, retain the reusable listing, then run full discovery"]
-    F1 -- "missing destination or excluded empty source" --> H
-    C -- "fatal launch failure" --> E2["Operation owner releases proof scratch and reports the original diagnostic/status; EXIT tears down registered producers and removes the root"]
-    D -- "fatal launch failure" --> E2
-    F -- "comparison failure" --> E2
-    F1 -- "validation failure" --> E2
-    B -- "no (-T, -P, -k, ...)" --> H
-    H --> H1["Full discovery owner retains a named workspace and timer/status scratch; start the creation-order source listing as a registered background producer (fanned out through parallel with -j)"]
-    H1 --> L["Reuse the proof's raw destination listing, or list the destination through zxfer_run_destination_zfs_cmd, locally or over the -T master (exact existence probe only on a zfs failure; ssh's 255 stops the run), then normalize its prefixes"]
-    L --> M["Wait for the source producer by PID, then diff the sorted listings and sort one tagged row per dataset and role"]
-    M --> M1["For recursive -d delete work, list source datasets and exclude target-only datasets with a notice; failed or rootless inventories stop the run"]
-    M1 --> I{"Transfers, -d deletes, or property work pending?"}
-    I -- "yes" --> J["Validate and retain the destination inventory once, clearing earlier observation rows (live pool probe when the root is missing)"]
-    I -- "no" --> N["Retain validated record files after a successful inventory attempt, or for any nonrecursive run; otherwise release them"]
-    J --> N
+    A["zxfer_run_snapshot_discovery()"] --> B["Choose fast proof when eligible, otherwise full discovery"]
+    B --> C["Launch one tracked source producer for this mode"]
+    C --> D{"Destination records already staged?"}
+    D -- "no" --> E["List destination in foreground, normalize and sort once"]
+    D -- "yes" --> F["Wait for source by PID"]
+    E --> F
+    F --> G{"Fast proof?"}
+    G -- "yes" --> H{"cmp sorted identities"}
+    H -- "different" --> R["Switch to full creation order, retaining destination files"]
+    R --> C
+    H -- "equal" --> I{"Source succeeded and has snapshots, destination root present?"}
+    I -- "yes" --> J["Clean no-op"]
+    I -- "missing root or filtered empty source" --> R
+    G -- "no" --> K["Require successful nonempty source, compare deltas and check recursive -d source inventory"]
+    K --> L["Collect destination inventory for pending work"]
+    L --> L1{"Inventory contradicts a missing mapped root?"}
+    L1 -- "yes" --> N
+    L1 -- "no" --> L2["Retain needed record caches"]
+    J --> M["Release spent scratch after reaping"]
+    L2 --> M
+    C -- "failure" --> N["Preserve failure status and diagnostic"]
+    E -- "failure" --> N
+    L -- "failure" --> N
+    H -- "comparison error" --> N
+    I -- "source failure or unfiltered empty source" --> N
+    K -- "failure" --> N
+    N --> O{"Source still pending?"}
+    O -- "yes" --> P["Leave files for exit trap after producer teardown"]
+    O -- "no" --> M
 ```
 
 ### Per-Dataset Replication Lifecycle
@@ -830,23 +932,25 @@ Each dataset in the iteration list flows through one orchestration pass in
 
 ```mermaid
 flowchart TD
-    A["Start zxfer_process_source_dataset(source) with failure_stage replication"] --> B["Map source to actual destination and select its prepared plan"]
-    B --> C["Validate and load the prepared summary without AWK; report deferred identity failures at this dataset boundary"]
+    A["zxfer_process_source_dataset(source, property_pass, position)"] --> B["Map source to destination and pass position to snapshot planning"]
+    B --> C["Check pass, dataset pair and summary, then report any deferred identity failure"]
     C --> D["Load common snapshot, first/final pending records and capped divergence summary"]
     D --> D1["Refuse destination snapshots that share a source snapshot's name but not its guid, unless -d and -F are both set (then warn and converge)"]
     D1 --> E{"-d enabled?"}
-    E -- "yes" --> F["Read ordered delete records; query creation times in 128-path batches (-g and rollback), then issue one destroy"]
+    E -- "yes" --> F["Refresh this dataset's creation times for rollback or -g. With -g check the oldest candidate against the clock before destroy"]
     E -- "no" --> G{"Property pass required?"}
     F --> G
     G -- "yes" --> H["Run zxfer_transfer_properties() under failure_stage property transfer: collect source properties, check -o against the initial source, create a missing destination or plan and apply property changes, and buffer -k metadata when enabled; then failure_stage replication again"]
     G -- "no" --> I["Skip property phase"]
-    H --> J["After a -d destroy, require a successful live depth-1 listing before re-planning; require exact membership in the original common/pending identities; otherwise keep the discovery plan"]
+    H --> J["After a -d destroy, compare the live depth-1 listing with this dataset's source history. Require the new anchor to match an original common or pending identity"]
     I --> J
     J --> K{"Any snapshots remain to send?"}
     K -- "no" --> X["Dataset pass complete"]
     K -- "yes" --> K1["With -F, roll back to the last common snapshot when the -d destroy deleted newer snapshots"]
     K1 --> L{"Need bootstrap seed?"}
-    L -- "yes" --> M["Seed first snapshot into missing or empty destination"]
+    L -- "yes" --> M1{"Unexpected dataset in a tree discovered missing?"}
+    M1 -- "yes" --> M2["Stop before the full receive"]
+    M1 -- "no" --> M["Seed first snapshot into missing or empty destination"]
     L -- "no" --> N["Keep existing destination head"]
     M --> O{"More snapshots remain after seed?"}
     N --> P["Send remaining snapshot range"]
@@ -892,7 +996,8 @@ A chained `-k` run takes each dataset's provenance from the nearest forwarded
 alias at or above it that has a row for it; an invalid alias anywhere on that
 path stops the run. An alias without a row for its own root, which `-k` writes
 when `-x` excludes the source root, is valid. Each alias root is looked up at most once per run and its
-rows are kept in memory for later datasets and the post-seed pass. `-O` runs
+index stays in memory while its private row files serve later datasets
+and the post-seed pass. `-O` runs
 first list the origin's storage directories with one ssh call, then read each
 listed root once.
 
@@ -928,13 +1033,16 @@ sequenceDiagram
     Discovery->>Source: source snapshot listing
     Discovery->>Target: overlapping destination snapshot listing
     Discovery-->>Repl: proven no-op or validated work lists and record files
+    opt property support scan required
+        Repl->>Repl: check -U before any source changes
+    end
     opt first-pass snapshot or migration requested
-        Repl->>Repl: first-pass -s/-m preparation and rediscovery when requested
+        Repl->>Repl: prepare -s/-m, rediscover, repeat -U if inventories changed
     end
     opt dataset work remains
         Repl->>Repl: full queue and grouped snapshot plans, then snapshot-only -g preflight
         loop ready dataset
-            Repl->>Repl: load range summary and perform guarded file-backed deletes
+            Repl->>Repl: load range summary and refresh rollback and -g checks before deletion
             opt property pass requested
                 Repl->>Source: read properties
                 Repl->>Target: create, set or inherit allowed properties
@@ -952,28 +1060,29 @@ sequenceDiagram
     Session-->>Operator: success or structured failure report
 ```
 
-On a fast-proof mismatch, full discovery reuses a successful raw destination
-listing. With `-j`, full source discovery can fan out per-dataset listings
+On a fast-proof mismatch, full discovery reuses the raw destination listing
+and its sorted normalized view. The latter may already have exclusions
+applied. With `-j`, full source discovery can fan out per-dataset listings
 through parallel; remote-origin parallel is resolved only when needed. A `-T`
 listing's SSH status 255 stops the run without an existence probe over the
 failed connection. Under `-z`, the source compresses and the destination
 decompresses using their resolved helpers. The stream passes through zxfer
 when both endpoints are remote.
 
-SSH control sockets and remote capability state are strictly per-run but have
-separate owners. `zxfer_ssh_transport.sh` owns the short
-`ssh-<role>.sock` paths under the private temp root (or, when a long TMPDIR
-would push them past the `sun_path` limit, in a `zxfer.ssh.XXXXXX` directory
-it creates under the default temp root and removes itself), managed options,
-host-wrapper parsing, and socket cleanup.
-`zxfer_remote_hosts.sh` owns the in-memory validated capability slots and
-resolved remote helpers. Each slot holds its host, requested tools, OS, and
-validated tool records; either role can select it for a matching lookup. Masters open during startup,
-before the first remote command; a `-T` spec equal to the `-O` spec reuses the
-origin master. Nothing is shared between concurrent zxfer processes, so no
-socket locks, leases, or capability cache files exist to coordinate; session
-trap cleanup closes each opened master once with `-O exit` before removing the
-socket directory and the temp root.
+SSH control sockets and remote capability state are strictly per-run and both
+live in [../src/zxfer_ssh_transport.sh](../src/zxfer_ssh_transport.sh). The
+transport layer owns the short `ssh-<role>.sock` paths under the private temp
+root (or, when a long TMPDIR would push them past the `sun_path` limit, in a
+`zxfer.ssh.XXXXXX` directory it creates under the default temp root and removes
+itself), managed options, host-wrapper parsing, and direct socket open/close
+cleanup. The capability layer owns the append-only in-memory tables
+(`g_zxfer_remote_os_cache` and `g_zxfer_remote_tool_cache`) and resolved remote
+helpers, so incremental misses probe only missing tools without cache thrashing
+and equal `-O`/`-T` specs share one host key and one origin master. Nothing is
+shared between concurrent zxfer processes, so no socket locks, leases, or
+capability cache files exist to coordinate; session trap cleanup closes each
+opened master once with `-O exit` before removing the socket directory and the
+temp root.
 
 ### Example: Diverged Destination With `-d`, `-F`, And `-Y`
 
@@ -984,7 +1093,8 @@ or other divergence and the operator wants deletion plus convergence loops.
 flowchart TD
     A["Start pass against existing destination dataset"] --> B["Inspect source and destination snapshot identities"]
     B --> C["Find last common snapshot"]
-    C --> D["Delete destination-only snapshots when -d is enabled"]
+    C --> C1["Read current creation times for rollback or -g and stop on failed or incomplete queries"]
+    C1 --> D["Delete destination-only snapshots when -d is enabled"]
     D --> E{"Were newer destination snapshots deleted?"}
     E -->|yes| F["Mark rollback eligibility for the last common snapshot"]
     E -->|no| G["No rollback needed"]
@@ -1016,36 +1126,37 @@ This describes the property-management branch for `-k` backup and `-e`
 restore, including the deferred reconcile path used after an initial seed into
 an empty destination.
 
-Metadata reads use one checked staging file and one shared loader. Validation
-retains keys and counts; a second pass writes payload rows individually, keeping
-payload memory proportional to the largest row. Restore refreshes retire the
-previous view. Forwarded aliases retain their own directories and positive or
-negative memo entries for the session, so property-pass resets cannot overwrite
-them. Publication follows successful validation and every checked row write.
+Metadata reads use one checked staging file and one single-pass shared loader
+(`zxfer_load_backup_metadata_view`), validating headers/keys and materializing
+payload rows in one AWK pass into a private directory while keeping payload
+memory proportional to the largest row. Publication follows successful
+validation and every checked row write. The loader publishes directly into
+the pass's restore cache or the session's alias memo. Restore refreshes
+retire the previous view. Forwarded
+aliases retain their own directories and positive or negative memo entries for
+the session, so property-pass resets cannot overwrite them.
 
 ```mermaid
 flowchart LR
     R["Local or remote guarded read"] --> S["Complete capture in reusable private staging"]
     S --> V["Validate v2 grammar, root mapping and requested-row status"]
-    V --> W["Materialize private row directory; check writes and close"]
-    W --> I["Publish compact index; duplicate keys use tombstones"]
-    I --> E["-e: replace this pass's restore view"]
-    I --> K["-k: retain alias view for the session"]
+    V --> W["Check writes and closes in the private row directory"]
+    W --> E["-e replaces the pass restore view and index"]
+    W --> K["-k retains the alias directory and index for the session"]
     E --> L["Read the selected payload row"]
     K --> L
 ```
 
 ```mermaid
 flowchart LR
-    A["Enter zxfer_transfer_properties()"] --> B["Load live source properties"]
-    B --> C{"-e restore mode?"}
-    C -- "yes" --> D["Retain the exact restored row from the validated backup"]
-    D --> F["Validate live source metadata and backfill the live view, then the restored view if present"]
-    C -- "no" --> F
-    F --> G["Check every -o property against the initial source, before any destination property is read or changed (-d may already have destroyed destination-only snapshots)"]
-    G --> I{"Does the destination exist (recursive listing, else a live probe)?"}
-    I -- "no" --> J["Plan with destination-exists=0 and session policy: stage encoded inputs, write selected create actions in one AWK, validate the file, and create the destination (a child drops inheritable -o overrides its parent already supplies)"]
-    I -- "yes" --> K["Retain destination properties and plan with destination-exists=1 and session policy: stage encoded inputs, check all creation constraints before named root/child decisions emit actions in one AWK; validate the file, resolve child inheritance against the late parent read, then apply set and ordered inherits"]
+    A["zxfer_transfer_properties()"] --> B{"Eligible batch hit needing no source read?"}
+    B -- "yes" --> K["Resolve child actions against the current parent, then set before inherit"]
+    B -- "no" --> C["Read live source and any -e restore row, then validate and backfill"]
+    C --> G["Check initial -o properties before destination property reads"]
+    G --> I{"Existing destination?"}
+    I -- "no" --> J["Validate create actions, resolve parent overrides and create"]
+    I -- "yes" --> H["Validate a current batch hit or plan this dataset separately"]
+    H --> K
     J --> L{"-k backup mode?"}
     K --> L
     L -- "no" --> O{"Later, did a seed receive require post-seed reconcile?"}

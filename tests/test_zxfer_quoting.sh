@@ -99,10 +99,19 @@ test_is_uint_accepts_only_nonempty_digit_strings() {
 		assertTrue "[$l_value] should be an unsigned integer." \
 			"zxfer_is_uint '$l_value'"
 	done
-	for l_value in "" "-1" "+1" "1.5" " 1" "1 " "a" "1a" "0x1" "1$ZXFER_LF" "*"; do
+	for l_value in "" "-1" "+1" "1.5" " 1" "1 " "a" "1a" "0x1" "1$ZXFER_LF" "*" \
+		"$(printf '\342\206\205')" "1$(printf '\357\274\222')"; do
 		assertFalse "[$l_value] should not be an unsigned integer." \
 			"zxfer_is_uint '$l_value'"
 	done
+	l_utf8_status=0
+	(
+		LC_ALL=en_US.UTF-8
+		export LC_ALL
+		zxfer_is_uint "$(printf '\342\206\205')"
+	) 2>/dev/null || l_utf8_status=$?
+	assertNotEquals "U+2185 must not pass zxfer_is_uint under en_US.UTF-8 collation." \
+		0 "$l_utf8_status"
 }
 
 test_split_begin_and_end_restore_unset_ifs_and_enabled_globbing() {
@@ -225,18 +234,52 @@ test_check_literal_token_string_publishes_only_the_rejection_message() {
 	assertEquals "A literal token string should pass the check." 0 "$?"
 	assertEquals "An accepted token string should publish no message." \
 		"" "$g_zxfer_literal_token_error_result"
+	assertEquals "An accepted token string should publish its split tokens." \
+		"zstd${ZXFER_LF}-3" "$g_zxfer_split_tokens_result"
 
 	for l_value in 'zstd -T0\ -3' 'a "b"' "a 'b'"; do
 		zxfer_check_literal_token_string "$l_value" "compression command" >"$TEST_TMPDIR/check.out" 2>&1
 		assertEquals "Quotes and backslashes should fail the check: [$l_value]." 1 "$?"
 		assertEquals "The check should publish the rejection message." \
 			"compression command $QUOTING_TEST_REJECTION_SUFFIX" "$g_zxfer_literal_token_error_result"
+		assertEquals "Rejected strings should clear split tokens." \
+			"" "$g_zxfer_split_tokens_result"
 		assertFalse "The check should print nothing." "[ -s '$TEST_TMPDIR/check.out' ]"
 	done
 
 	zxfer_check_literal_token_string 'a\b'
 	assertEquals "The check should default its label to command." \
 		"command $QUOTING_TEST_REJECTION_SUFFIX" "$g_zxfer_literal_token_error_result"
+}
+
+test_lc_all_c_begin_and_end_preserve_unset_and_exported_locale_state() {
+	l_lc_state_output=$(
+		(
+			unset LC_ALL
+			zxfer_lc_all_c_begin
+			printf 'unset_inside=%s child=%s active=%s\n' "${LC_ALL-unset}" \
+				"$(sh -c 'printf "%s" "${LC_ALL-unset}"')" "$g_zxfer_lc_all_c_active"
+			zxfer_lc_all_c_end
+			printf 'unset_after=%s child=%s active=%s\n' "${LC_ALL-unset}" \
+				"$(sh -c 'printf "%s" "${LC_ALL-unset}"')" "$g_zxfer_lc_all_c_active"
+			LC_ALL=POSIX
+			export LC_ALL
+			zxfer_lc_all_c_begin
+			printf 'set_inside=%s child=%s active=%s\n' "${LC_ALL-unset}" \
+				"$(sh -c 'printf "%s" "${LC_ALL-unset}"')" "$g_zxfer_lc_all_c_active"
+			zxfer_lc_all_c_end
+			printf 'set_after=%s child=%s active=%s\n' "${LC_ALL-unset}" \
+				"$(sh -c 'printf "%s" "${LC_ALL-unset}"')" "$g_zxfer_lc_all_c_active"
+			zxfer_lc_all_c_begin
+			zxfer_reset_quoting_state
+			printf 'reset_active=%s\n' "$g_zxfer_lc_all_c_active"
+		)
+	)
+	assertEquals "unset_inside=C child=C active=1
+unset_after=unset child=unset active=0
+set_inside=C child=C active=1
+set_after=POSIX child=POSIX active=0
+reset_active=0" "$l_lc_state_output"
 }
 
 test_quote_cli_tokens_quotes_each_literal_token_and_rejects_shell_quoting() {
@@ -276,6 +319,62 @@ test_quote_cli_tokens_quotes_each_literal_token_and_rejects_shell_quoting() {
 	assertEquals "CLI quoting should fail closed on a double-quoted path." 1 "$?"
 	assertEquals "CLI quoting should publish the rejection under the caller's label." \
 		"compression command $QUOTING_TEST_REJECTION_SUFFIX" "$g_zxfer_literal_token_error_result"
+}
+
+test_replace_all_into_result_handles_literals_empty_needle_and_control_bytes() {
+	g_zxfer_replace_all_result="stale"
+	zxfer_replace_all_into_result "a/b/c" "/" ":" >"$TEST_TMPDIR/replace.out"
+	assertEquals "Multiple occurrences should be replaced left to right." \
+		"0:a:b:c" "$?:$g_zxfer_replace_all_result"
+	assertFalse "replace_all_into_result should print nothing." \
+		"[ -s '$TEST_TMPDIR/replace.out' ]"
+
+	zxfer_replace_all_into_result 'a\b\c' "\\" "\\\\"
+	assertEquals "Replacement containing needle should not loop or double-replace." \
+		'0:a\\b\\c' "$?:$g_zxfer_replace_all_result"
+
+	zxfer_replace_all_into_result "100% ok%" "%" "%25"
+	assertEquals "Percent-encoding should expand each percent once." \
+		"0:100%25 ok%25" "$?:$g_zxfer_replace_all_result"
+
+	zxfer_replace_all_into_result "it's a 'test'" "'" "'\"'\"'"
+	assertEquals "Single quotes should be replaced literally." \
+		"0:it'\"'\"'s a '\"'\"'test'\"'\"'" "$?:$g_zxfer_replace_all_result"
+
+	zxfer_replace_all_into_result "a${ZXFER_TAB}b${ZXFER_CR}c${ZXFER_LF}d" "$ZXFER_TAB" '\t'
+	zxfer_replace_all_into_result "$g_zxfer_replace_all_result" "$ZXFER_CR" '\r'
+	zxfer_replace_all_into_result "$g_zxfer_replace_all_result" "$ZXFER_LF" '\n'
+	assertEquals "Control-byte needles should be replaced cleanly." \
+		'a\tb\rc\nd' "$g_zxfer_replace_all_result"
+
+	zxfer_replace_all_into_result "a*b?c[a]d" "*" "STAR"
+	assertEquals "Asterisk needle must match literally, not as a glob." \
+		"aSTARb?c[a]d" "$g_zxfer_replace_all_result"
+	zxfer_replace_all_into_result "a*b?c[a]d" "?" "Q"
+	assertEquals "Question-mark needle must match literally, not as a glob." \
+		"a*bQc[a]d" "$g_zxfer_replace_all_result"
+	zxfer_replace_all_into_result "a*b?c[a]d" "[a]" "BRK"
+	assertEquals "Bracket needle must match literally, not as a character class." \
+		"a*b?cBRKd" "$g_zxfer_replace_all_result"
+
+	zxfer_replace_all_into_result "drop--me--" "--" ""
+	assertEquals "Empty replacement should remove every needle." \
+		"dropme" "$g_zxfer_replace_all_result"
+
+	g_zxfer_replace_all_result="stale"
+	zxfer_replace_all_into_result "keep-me" "" "X"
+	assertEquals "Empty needle must return 0 without looping and leave TEXT unchanged." \
+		"0:keep-me" "$?:$g_zxfer_replace_all_result"
+
+	g_zxfer_replace_all_result="stale"
+	zxfer_replace_all_into_result "unchanged" "missing" "X"
+	assertEquals "Absent needle must publish TEXT unchanged and overwrite stale results." \
+		"0:unchanged" "$?:$g_zxfer_replace_all_result"
+
+	g_zxfer_replace_all_result="stale"
+	zxfer_replace_all_into_result "" "x" "y"
+	assertEquals "Empty TEXT should publish empty string." \
+		"0:" "$?:$g_zxfer_replace_all_result"
 }
 
 test_strip_trailing_slashes_publishes_the_result() {

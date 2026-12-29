@@ -1,31 +1,39 @@
 ---
 name: zxfer-release-docs
-description: Find and plan documentation updates for zxfer behavior changes, public interfaces, release notes, man pages, examples, packaging, CI, and diagrams. Use when a change affects CLI flags, environment variables, defaults, errors, workflows, commands, platform behavior, packaging, tests, release artifacts, or user-facing docs.
+description: Map a zxfer behavior, packaging or workflow change to the operator and contributor documentation it affects.
 ---
 
-# zxfer Release Docs
+# zxfer release docs
 
-## Workflow
+For a proposal or audit, explain the affected surfaces without editing.
+For an authorized update, verify the contract against the launcher, code,
+tests and current docs. Distinguish a proposed change from shipped behavior.
 
-1. Inspect the diff and identify changed public behavior, commands, defaults, dependencies, validation flow, platform expectations, or operator-visible output.
-2. Check the relevant docs surface:
-   - `README.md`
-   - `CHANGELOG.txt`
-   - `CONTRIBUTING.md`
-   - `SECURITY.md`
-   - `KNOWN_ISSUES.md`
-   - `docs/`
-   - `examples/README.md`
-   - `packaging/README.txt`
-   - `man/`
-   - `.github/`
-3. If replication logic, state initialization, or feature flow changes, check the Mermaid diagrams in `docs/architecture.md`; if the validation flow or VM matrix changes, check the two in `docs/testing.md`.
-4. If commands, dependencies, installed paths, test entry points, packaging, or release expectations change, check related packaging and workflow files.
-5. If no docs update is needed, state why in the final summary.
+## Follow the changed contract
 
-## Update Guidance
+- **CLI, defaults, environment, exit status or output** — Check inline help,
+  `README.md`, `man/zxfer.8`, relevant examples, troubleshooting, golden
+  output and `CHANGELOG.txt`. Keep examples safe and clearly label commands
+  that could affect a real pool.
+- **Replication and state** — Follow the operation through
+  `docs/architecture.md` and its diagrams. Check `docs/data-formats.md` for
+  metadata changes and `KNOWN_ISSUES.md` for newly confirmed or resolved risks.
+- **Platform, tooling or trust** — Check `docs/platforms.md`,
+  `docs/external-tools.md` and `SECURITY.md` as applicable. Distinguish the
+  supported platform from the guest, shell or mock used to test it.
+- **Tests and CI** — Check commands, diagrams and guest expectations in
+  `docs/testing.md` against `tests/validate.sh`, the workflow files,
+  `CONTRIBUTING.md` and the PR template.
+- **Release or installation** — Compare the launcher version, changelog,
+  `packaging/zxfer.spec`, `packaging/README.txt` and packaging workflow.
+  Check installed paths and required helpers.
 
-- Keep docs aligned with shipped behavior, not planned behavior.
-- Mention affected platforms explicitly when behavior differs by OpenZFS variant or OS.
-- Keep examples safe and avoid live-pool commands unless clearly marked and justified.
-- Do not add a changelog entry for purely internal agent-instruction or docs-only maintenance unless the user asks.
+## Verify the result
+
+Edit the canonical `man/zxfer.8` and regenerate `man/zxfer.1m` with
+`./tests/generate_solaris_manpage.sh --write` when a manual change is
+authorized. Verify with `./tests/generate_solaris_manpage.sh --check`.
+Inspect links, commands and rendered structure. Use the docs checks in
+`AGENTS.md`. Skip changelog entries for internal instructions or docs-only
+maintenance unless requested. Report any unresolved discrepancy or why a
+reviewed change needs no documentation update.

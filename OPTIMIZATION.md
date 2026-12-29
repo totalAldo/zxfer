@@ -20,21 +20,47 @@ ssh connections and zfs calls on the small micro-bench fixture) and
 
 ## Current Results
 
-Helper spawns counted by `tests/run_microbench.sh` on the default fixture
-(25 children x 4 snapshots), with and without `-V` (2026-09-27, after every
-next-phase item):
+### Simplification scorecard, 2026-12-26
 
-| Scenario | `-V` | Plain | ssh connections |
+Each row includes the preceding waves. Count nonblank lines whose first
+nonspace character is not `#` in `zxfer` and tracked shell and AWK sources
+under `src/` and `tests/`, excluding vendored shunit2. Embedded programs
+count too. The last column counts distinct `g_*` names referenced by runtime
+code, including shared result variables.
+
+| Wave | Runtime eLOC | Test and tooling eLOC | Shared names |
 | --- | ---: | ---: | ---: |
-| No-op | 20 | 11 | 0 |
-| Incremental dry run | 6 | 3 | 0 |
-| Incremental | 104 | 84 | 0 |
-| Remote no-op (`-O localhost -T localhost`) | 32 | 13 | 1 |
-| Remote incremental | 99 | 77 | 1 |
-| `props` (incremental, `-P`, 68 matching properties) | 127 | 113 | 0 |
+| Baseline `d8f07b6` | 9,745 | 50,447 | 346 |
+| 1. Retire obsolete helpers and waits | 9,719 | 50,438 | 346 |
+| 2. Use validated property actions | 9,661 | 50,359 | 343 |
+| 3. Share discovery and bind plans to a pass | 9,562 | 50,291 | 338 |
+| 4. Share SSH dispatch and metadata lookups | 9,484 | 50,174 | 330 |
+| 5. Simplify execution, cleanup and quoting | 9,452 | 50,071 | 330 |
+| 6. Share fixtures and guard rejected scratch paths | 9,456 | 49,903 | 330 |
+| 7. Update guides and cover incomplete planner output | 9,456 | 49,914 | 330 |
+| Follow-up. Share volume fixtures and avoid test PID collisions | 9,456 | 49,870 | 330 |
 
-Each remote run opens one ssh master, shared by both roles. On the small
-fixture (8 x 2) the incremental spawns 70 helpers with `-V` and `props` 76.
+The reductions total 289 runtime lines and 577 test and tooling lines.
+The cleanup guard shares the allocator's file checks. A failed allocation
+must never let cleanup truncate a previously rejected path.
+
+### Helper spawns
+
+The two offline fixtures below use `tests/run_microbench.sh -V -d 8 -s 2`
+and `tests/run_microbench.sh` on macOS arm64. Each remote scenario opens one
+SSH master shared by the two roles. The counts match `d8f07b6`, including
+the small fixture's ZFS call counters, so the existing budgets still apply.
+
+| Scenario | 8 children × 2 snapshots with `-V` | 25 children × 4 snapshots | SSH connections |
+| --- | ---: | ---: | ---: |
+| No-op | 16 | 9 | 0 |
+| Incremental dry run | 5 | 3 | 0 |
+| Incremental | 38 | 43 | 0 |
+| Remote no-op | 19 | 10 | 1 |
+| Remote incremental | 35 | 41 | 1 |
+| Properties | 42 | 50 | 0 |
+
+## Earlier Measurements
 
 Wall clock against `upstream-compat-final` on the canned zfs, macOS
 (`/bin/sh` is bash 3.2), four snapshots per dataset, median seconds of five
@@ -73,10 +99,11 @@ At scale: 200 children x 100 snapshots, incremental, 4.96 s against 15.06 s
 (0.33, `--snapshots 100`); `props` at 100 children under `--shell /bin/dash`,
 3.57 s against 7.27 s (0.49); `-e` at 400 children now costs about the same
 as `-P` (it added 23-25 s under `/bin/sh`); a failing run with
-`ZXFER_ERROR_LOG` set takes 130 ms instead of 386 ms under bash 3.2. The
-`props` fixture's canned zfs scans a manifest of about five lines per dataset
-on every call, which both trees pay: without it the `-P` work at 200 children
-is about 2.2 s in either shell. Which change produced which gain is recorded
+`ZXFER_ERROR_LOG` set takes 130 ms instead of 386 ms under bash 3.2. Static
+canned-zfs fixtures (`tests/mock_toolchain_helper.sh`) pre-index exact manifest
+rules under `.exact/` so large benchmark trees avoid per-call linear manifest
+scans while cloned per-test state directories continue to honor dynamic `once`
+and glob rules. Which change produced which gain is recorded
 per item in `CHANGELOG.txt`.
 
 ## Remaining Candidates
@@ -84,10 +111,6 @@ per item in `CHANGELOG.txt`.
 Unranked, and none is permission to weaken replication correctness, remote
 quoting, structured error reporting, secure `PATH` or cleanup. Measure first.
 
-- `-k` forwarded provenance: with an earlier `-k` hop's alias present, each
-  dataset runs one `awk` over every forwarded row
-  (`zxfer_resolve_forwarded_backup_metadata`); the property row store could
-  serve those rows the way it serves `-e`.
 - Multi-line property values in a recursive read: every dataset listed after
   the first ambiguous record falls back to per-dataset reads (3.9 s instead
   of 1.5 s for one such value in a 25-child `-P -R` run). Restarting the
@@ -99,9 +122,6 @@ quoting, structured error reporting, secure `PATH` or cleanup. Measure first.
   state from a subshell.
 - Wider read-only discovery overlap (C2): overlap the dataset and snapshot
   inventories, keeping empty-on-failure outputs.
-- Dependency-aware dataset scheduler (C5): bounded work items so independent
-  subtrees advance during long transfers, keeping parent-before-child
-  receives and serialized mutations that share ancestry. A large refactor.
 - Property-read scoping: build the minimum property set from the active
   options instead of `zfs get ... all` where completeness can be proven.
 - Remote backup preflight caching per host and path; lazy optional-helper
@@ -115,11 +135,6 @@ quoting, structured error reporting, secure `PATH` or cleanup. Measure first.
 - Serial versus GNU `parallel` source discovery for the changed-source
   fallback: fanout can lose on small remote trees. The clean no-op proof
   stays one serial recursive stream even with `-j`.
-- Harness: the canned zfs (`tests/mock_toolchain_helper.sh`) scans its
-  manifest line by line on every call, and the `props` fixture adds about
-  five rules per dataset, a cost both trees pay, so A/B ratios understate
-  `-P` gains in zxfer itself. An indexed manifest would let
-  `tests/run_perf_ab.sh` show them.
 
 ## Measurement
 
@@ -146,8 +161,8 @@ quoting, structured error reporting, secure `PATH` or cleanup. Measure first.
   `run_perf_tests.sh --baseline-bin` against the archived baseline in the
   same guest. `upstream-compat-final` needs a BSD-userland guest and cannot
   run every property case; see `docs/testing.md`.
-- `-V` profile counters are the first ranking signal. Their keys are stable:
-  deleted machinery's counters read 0 rather than disappear.
+- Use `-V` profile counters to locate the busiest paths. Review the profile
+  contract tests before changing keys or their order.
 
 ## Safety Notes
 

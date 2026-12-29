@@ -1,6 +1,6 @@
 .\" Canonical zxfer command reference; edit this file only.
 .\"
-.\" Copyright (c) 2024-2026 Aldo Gonzalez
+.\" Copyright (c) 2024-2027 Aldo Gonzalez
 .\" Copyright (c) 2013-2016 Allan Jude <allanjude@freebsd.org>
 .\" Copyright (c) 2010,2011 Ivan Nash Dreckman
 .\" Copyright (c) 2007,2008 Constantin Gonzalez
@@ -27,7 +27,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.TH "ZXFER" "8" "September 30, 2026" "zxfer" "System Manager's Manual"
+.TH "ZXFER" "8" "December 28, 2026" "zxfer" "System Manager's Manual"
 .nh
 .if n .ad l
 .SH "NAME"
@@ -47,7 +47,7 @@
 [\fB\-j\fR\ \fIjobs\fR]
 [\fB\-m\fR]
 [\fB\-n\fR]
-{-N\ path/to/src\ |\ -R\ path/to/src}
+{\fB\-N\fR\ \fIsource\fR\ |\ \fB\-R\fR\ \fIsource\fR}
 [\fB\-o\fR\ \fIoption1=value1,option2=value2...\fR]
 [\fB\-O\fR\ \fIuser@host\fR]
 [\fB\-P\fR]
@@ -68,42 +68,41 @@
 \fBzxfer\fR
 [\fB\-h\fR]
 .PD
-.PP
-Where
-\fIdestination\fR
-is a ZFS filesystem e.g.
-\fIpoolname/fsname\fR
 .SH "DESCRIPTION"
-The
 \fBzxfer\fR
-utility replicates ZFS filesystems (including snapshots and properties) using
-zfs(8)
-\fIsend\fR
-to do the heavy lifting. It can transfer dataset properties,
-optionally override them, and create missing descendants so the destination
-matches the source layout. This is desirable when we want parity between
-the source and destination snapshot regimes, or when we need a single
-command that transfers both data and relevant dataset metadata.
-.PP
-The transfer process allows for the properties of each filesystem to be
-replicated and specific properties overridden as necessary. For example,
-\fIcompression\fR,
-\fIreadonly\fR,
+replicates ZFS snapshots with
+\fBzfs send\fR
 and
-\fIcopies\fR
-are properties that are likely to be useful to override if
-we are using this utility to make backups. If the destination filesystems
-do not exist,
-\fBzxfer\fR
-will automatically create them.
+\fBzfs receive\fR.
+Choose
+\fB\-N\fR
+for one dataset (see the
+\fB\-d\fR
+exception below) or
+\fB\-R\fR
+for a dataset and its descendants.
+Specify ZFS dataset names such as
+\fItank/src\fR,
+without a leading slash or a snapshot name.
 .PP
-The script also allows
-the backup and restore of the original filesystem properties so that
-if it is desirable to backup the filesystem(s) for archival purposes
-using
-\fIcompression\fR
-etc. as overrides, the original properties may be restored without the
-user having to make a note of what those original properties were.
+A trailing slash on the source determines where the data lands.
+The rule applies to both modes.
+A trailing slash on the destination has no effect.
+.PP
+.nf
+Source    Destination     Mapped root       Child with \-R
+tank/src  backup/dst      backup/dst/src    backup/dst/src/child
+tank/src/ backup/dst      backup/dst        backup/dst/child
+.fi
+.PP
+Use
+\fB\-P\fR
+to copy eligible properties,
+\fB\-o\fR
+to override values such as compression or copies, and
+\fB\-k\fR
+to save the original settings for later use with
+\fB\-e\fR.
 .PP
 \fBzxfer\fR
 requires privileges sufficient for the requested
@@ -136,18 +135,50 @@ against production data. Keep independent backups and confirm the option
 combination you intend to use, especially when enabling snapshot deletion,
 rollback, migration, or property restore modes.
 .PP
-Modifying an example first is a good way to start using the script, as
-there are some options (e.g. -d and -F) that are in practice
-always used.
+\fBCheck the mapped destination before a live run.\fR
+If it exists but has no snapshots,
+\fBzxfer\fR
+automatically uses
+\fBzfs receive \-F\fR
+for the initial full receive, even if you omit
+\fB\-F\fR.
+This can overwrite unsnapshotted data.
+Prefer a new dataset or verify that the existing one is expendable.
+If snapshot discovery found the mapped root missing and the dataset
+inventory or a later probe finds an unexpected dataset in that tree,
+\fBzxfer\fR
+stops before changing that dataset.
+Inspect its contents and snapshots before retrying.
+.PP
+\fB\-d\fR
+can delete destination snapshots and
+\fB\-F\fR
+can discard destination changes.
+Even with
+\fB\-N\fR,
+\fB\-d\fR
+can select descendants with extra snapshots.
+Review the destination's contents and retention policy before using
+either destructive option.
+A dry run
+(\fB\-n\fR)
+skips live discovery and cannot establish that a destination is safe.
 .SH "SNAPSHOTS"
-\fBzxfer\fR
-as a backup/restore solution is designed to be used
-hand-in-hand with a regular snapshotting
-regime. If there is no regular snapshotting regime in place then the results
-won't be nearly as good.
-\fBzxfer\fR
-would still be useful to reliably and easily copy
-a pool for example, but you would be missing the main point of the program.
+A live run first lists source snapshots.
+If that listing is entirely empty, the run fails before
+\fB\-s\fR
+or
+\fB\-m\fR
+can take a snapshot.
+Create an initial snapshot of the source before the first replication.
+For a tree, take a recursive snapshot to include its descendants.
+.PP
+Transfers include only data captured in snapshots.
+Schedule regular snapshots and keep a common snapshot on both sides
+for incremental transfers.
+Use
+\fB\-s\fR
+to capture more recent changes at the start of a subsequent run.
 .SH "OPTIONS"
 The following options control the
 zfs(8)
@@ -156,22 +187,16 @@ replication workflow managed by
 \fBzxfer\fR.
 Unless noted otherwise the semantics apply uniformly across all invocations.
 .PP
-Please note that an option with an argument (e.g. -R, -N
-and the like) must come last when options are concatenated.
-(e.g. -vFdR
-\fIsource\fR
-\fIdestination\fR
-works, but in -Rv
-\fIsource\fR
-\fIdestination\fR
-getopts takes v as the argument of -R, and
-\fIsource\fR
-becomes the destination.
-Giving such options separately avoids the mistake:
--vFd -R
-\fIsource\fR
-\fIdestination\fR
-)
+When combining short options, put an option that takes an argument last.
+For example, write
+\fB\-vR\fR \fIsource destination\fR
+or
+\fB\-v \-R\fR \fIsource destination\fR.
+In
+\fB\-Rv\fR,
+the shell option parser takes
+\fIv\fR
+as the source.
 .PP
 The options are as follows:
 .TP 8n
@@ -200,39 +225,35 @@ and
 is a usage error (exit status 2).
 .TP 8n
 \fB\-e\fR
-R(e)store property mode. This restores all filesystem properties from the
-backup file that
-[\fB\-k\fR]
-wrote for the same source and destination: after
-\fBzxfer\fR \fB\-k\fR \fB\-R\fR \fItank/src backup/dst\fR,
-\fBzxfer\fR \fB\-e\fR \fB\-R\fR \fItank/src backup/dst\fR
-sets the source properties that run recorded on
+Restore the eligible properties saved by
+\fB\-k\fR
+for the same source and destination.
+For example, the second local run below reapplies the saved settings to
 \fIbackup/dst/src\fR
-and its descendants as
-[\fB\-P\fR]
-would, undoing
-[\fB\-o\fR]
-overrides of the properties
-[\fB\-P\fR]
-transfers. A run with another source or destination does not find that file
-and stops with
-\(lqCannot find backup property file\(rq.
-\fB\-e\fR
-reads the file on the source side (the
-[\fB\-O\fR]
-host with
-[\fB\-O\fR]),
-while
-[\fB\-k\fR]
-writes it on the destination side (the
-[\fB\-T\fR]
-host with
-[\fB\-T\fR]).
+and its descendants, undoing the compression override.
 .sp
-A word of warning:
-In order to allow the restoration of filesystems within the hierarchy,
-\fBzxfer\fR
-will check the exact current keyed metadata path
+.nf
+zxfer \-k \-o compression=lzjb \-R tank/src backup/dst
+zxfer \-e \-R tank/src backup/dst
+.fi
+.sp
+Both commands also replicate snapshots.
+Reversing the source and destination selects a different metadata file.
+If the requested file is absent, the run stops with
+\(lqCannot find backup property file\(rq.
+.sp
+\fB\-k\fR
+writes metadata on the destination host
+(\fB\-T\fR
+if given).
+\fB\-e\fR
+reads it on the source host
+(\fB\-O\fR
+if given).
+For remote runs, ensure that the source can access the saved file in
+the same secure directory layout.
+.sp
+The current metadata path is
 \fI.zxfer_backup_info.v2/h/<id-chunks>/.zxfer_backup_info.v2\fR
 in the hardened metadata directory
 (\fIZXFER_BACKUP_DIR/source/dataset/path/\fR)
@@ -244,12 +265,12 @@ header and a supported
 \(lq#format_version:2\(rq
 marker before
 \fBzxfer\fR
-will consume any v2 source-root-relative restore rows. Older, unversioned, or otherwise unsupported
-backup metadata layouts are not supported; restore the properties only from
-files stored in the hardened directory (which defaults to
+accepts restore rows relative to the source root.
+Unversioned and other unsupported layouts are rejected.
+The metadata directory defaults to
 \fI/var/db/zxfer\fR
 and can be changed by exporting
-\fBZXFER_BACKUP_DIR\fR).
+\fBZXFER_BACKUP_DIR\fR.
 .sp
 \fB\-e\fR
 with
@@ -260,16 +281,16 @@ is a usage error (exit status 2).
 Prints (h)elp.
 .TP 8n
 \fB\-k\fR
-Bac(k)up property mode. This backs up the original filesystem property settings
-to the current keyed metadata path
+Save the original property settings at
 \fI.zxfer_backup_info.v2/h/<id-chunks>/.zxfer_backup_info.v2\fR
 stored inside the hardened metadata directory
 (\fIZXFER_BACKUP_DIR/source/dataset/path/\fR).
 \fB\-k\fR
 also turns on
 [\fB\-P\fR].
-This file lives outside the dataset mountpoints so unprivileged users cannot
-pre-create symlinks. The
+Keep metadata outside the replicated mountpoints in a directory protected
+from untrusted writers.
+The
 \(lq#zxfer property backup file\(rq
 header and
 \(lq#format_version:2\(rq
@@ -295,24 +316,23 @@ For example, if you are backing up
 \fItank/src\fR
 to
 \fIbackup/dst\fR
-and you keep the default
-\fBZXFER_BACKUP_DIR\fR
-of
-\fI/var/db/zxfer\fR,
-the metadata path
-\fI/var/db/zxfer/tank/src/.zxfer_backup_info.v2/h/74616e6b2f7372630a6261636b75702f647374/.zxfer_backup_info.v2\fR
-would hold all the information about the original values of the filesystem
-properties, and some other useful info. Set
-\fBZXFER_BACKUP_DIR\fR
-to point at an alternate secure directory owned by root or the effective UID if you need to relocate the
-metadata.
+using the default
+\fBZXFER_BACKUP_DIR\fR,
+the primary file is under
+\fI/var/db/zxfer/tank/src/.zxfer_backup_info.v2/h/\fR.
+Its remaining path is
 .sp
-This allows us to use the
-[\fB\-o\fR]
-option freely, e.g. specifying
-\fIcopies\fR,
-\fIcompression\fR
-etc. without having to remember what the original options were.
+.nf
+74616e6b2f7372630a6261636b75702f647374/.zxfer_backup_info.v2
+.fi
+.sp
+The key uses the source and destination arguments with trailing slashes
+removed.
+The header records the mapped destination
+\fIbackup/dst/src\fR.
+Use the same mapping for a later
+\fB\-e\fR
+run.
 .sp
 If the current source was itself produced from an earlier
 \fBzxfer\fR
@@ -358,21 +378,19 @@ has a storage directory on that host (for example after an earlier
 hop into it).
 .TP 8n
 \fB\-n\fR
-Dry ru(n) mode, a strict no-exec preview: launcher ssh
-preflight, remote helper validation, live backup-restore checks,
-unsupported-property discovery, snapshot discovery, and
-\fB\-D\fR
-templates that reference
-\(oq%%size%%\(cq
-are all skipped instead of validated against the live source or destination.
-This means dry runs no longer render the eventual send/receive or
-property-reconcile commands, because those require live snapshot state. Use
-this when you need a safe preflight preview rather than live validation.
-The preview commands print only with
+Preview the request without running ZFS or ssh.
+Argument and local dependency checks still apply.
+The preview skips remote helper validation, live restore checks,
+unsupported-property discovery and snapshot discovery.
+It cannot show the eventual sends, receives, deletions or property
+changes, or estimate the stream size for
+\fB\-D\fR.
+Use
 \fB\-v\fR
 or
-\fB\-V\fR;
-without either, a dry run prints nothing and exits 0.
+\fB\-V\fR
+to see preview commands.
+A successful dry run is silent by default.
 When combined with
 \fB\-k\fR,
 \fBzxfer\fR
@@ -394,7 +412,7 @@ service-enable, and unmount commands; it does not execute them or refresh
 cached state as though those actions had already happened.
 .TP 8n
 \fB\-o\fR
-(o)verride property mode. Property overrides are specified with commas to separate.
+Override properties using a comma-separated list.
 .sp
 e.g.
 \fB\-o\fR \fIproperty1=value1,property2=value2...\fR
@@ -438,44 +456,24 @@ by "-P". Invoking this option will also create the destination filesystem(s)
 if they do not already exist.
 .TP 8n
 \fB\-P\fR
-Transfer (P)roperty mode. This causes the destination to have properties explicitly
-\fBset\fR
-(i.e. with property
-\fIsources\fR
-as
-\fIlocal\fR)
-to exactly the same properties as the source. If the destination filesystems do
-not exist, they will be created with the correct properties.
+Copy eligible properties from the source to the destination.
+On the replicated root,
+\fBzxfer\fR
+sets their values locally.
+The exceptions and special cases below also apply to
+\fB\-k\fR
+and
+\fB\-e\fR.
 .sp
-If using recursive modes, child
-filesystems have property
-\fIsources\fR
-(as in, the fourth column of
-\fB# zfs get all pool/filesystem\fR
-) that are made either
-\fIlocal\fR,
-(if the
-\fIsource\fR
-is
-\fIlocal\fR)
-or
-\fIinherited\fR
-(if the
-\fIsource\fR
-is
-\fIdefault\fR
-or
-\fIinherited\fR)
-as per the source filesystem. Note that
-\fIinherited\fR
-behaves in a similar manner to
-\fIdefault\fR.
-If you were to set a given property of the parent of a child filesystem, the
-child would have that same property's source listed as "inherited from..."
-whether that child property source had been
-\fIdefault\fR
-or
-\fIinherited\fR.
+For descendants,
+\fBzxfer\fR
+preserves local settings and uses inheritance where the source inherits
+a value or uses the default.
+A default on the source can therefore appear as
+\(lqinherited from ...\(rq
+in the destination's
+\fBzfs get\fR
+output.
 .sp
 There are several properties that
 must be set (using
@@ -484,13 +482,11 @@ at filesystem creation time. These are:
 \fIcasesensitivity\fR,
 \fInormalization\fR,
 \fIutf8only\fR.
-If you are trying to replicate such a filesystem where one of these properties is
-different from source to destination, destroy the destination
-filesystems before you begin otherwise the utility will fail with an error.
+If one of these differs on an existing destination, the transfer can fail.
+Choose a new destination with compatible creation settings.
 .sp
-There are several other properties that may not be technically readonly
-but it was
-judged that it would not make sense to try and transfer them. They are:
+The following properties are excluded from the normal property transfer.
+.sp
 \fItype\fR,
 \fIcreation\fR,
 \fIused\fR,
@@ -534,11 +530,11 @@ judged that it would not make sense to try and transfer them. They are:
 \fIreceive_resume_token\fR,
 \fIuserrefs\fR,
 \fIobjsetid\fR.
-There are several properties that may be unsupported on FreeBSD and hence will
-not be transferred via
+.sp
+On FreeBSD destinations,
 \fBzxfer\fR
-to a FreeBSD destination,
-they are:
+also skips these properties by default.
+.sp
 \fIaclmode\fR,
 \fIaclinherit\fR,
 \fIdevices\fR,
@@ -566,30 +562,39 @@ or
 is a usage error (exit status 2).
 .TP 8n
 \fB\-d\fR
-(d)elete snapshots on the destination that are absent on the source, for
-datasets present on the source. This may
-be necessary to function properly anyway, in a similar fashion to
-[\fB\-F\fR].
-This will occur if you are using
-\fBzxfer\fR
-for routine backups and in the interim, culling snapshots on the source.
-The snapshot corresponding to the most recent snapshot on the destination
-often gets deleted on the source. Any snapshots on the destination more
-recent than the most recent common snapshot must be deleted for
-\fBzfs send\fR
-to work.
+Delete destination snapshots absent from the source.
+Use this only if the destination should follow the source's retention
+policy.
+With
+\fB\-N\fR,
+cleanup can also select descendants that have extra snapshots.
+Omit
+\fB\-d\fR
+to restrict replication to the named dataset.
 .sp
 \fBzxfer\fR
-deletes a dataset's stale snapshots with one
-zfs(8)
-\fBdestroy\fR
-command and waits for it to finish before it transfers that dataset's
-properties and snapshots. A dataset whose snapshots it deleted is listed again
-before its send, and with
-[\fB\-F\fR],
-when the deleted snapshots were newer than the last common snapshot,
+uses one
+\fBzfs destroy\fR
+command per affected dataset and waits for it to finish before transferring
+that dataset's properties or snapshots.
+A later failure does not undo the deletions.
+.sp
+When a dataset has a common snapshot,
 \fBzxfer\fR
-rolls the destination back to that snapshot before the send.
+reads its creation time and those of the deletion candidates immediately
+before deleting them.
+A failed query or missing creation time stops the run before that
+dataset's destroy.
+These checks and the destroy are separate operations.
+.sp
+After deletion,
+\fBzxfer\fR
+lists that dataset's snapshots again.
+If a send remains pending,
+\fB\-F\fR
+also permits rollback to the last common snapshot when deleted snapshots
+were newer than that snapshot.
+If no send remains, cleanup alone does not trigger a rollback.
 .sp
 In recursive mode, datasets found only on the destination and their snapshots
 are left untouched and do not block synchronization. Before admitting snapshot
@@ -598,6 +603,7 @@ snapshots. A dataset absent from that successful inventory is skipped with
 an informational stderr notice. A failed inventory query still stops the run.
 .TP 8n
 \fB\-D\fR
+Supply a trusted shell command for the progress display.
 \fBzxfer\fR
 will tee the
 zfs(8)
@@ -612,7 +618,14 @@ helper output cannot duplicate or corrupt the receive stream; progress text
 should go to stderr.
 \fBzxfer\fR
 stops if the FIFO cannot be created.
-A number of macros will be replaced with values before the command is executed:
+Before executing the command,
+\fBzxfer\fR
+expands macros from left to right.
+Each percent sign belongs to at most one macro.
+Only an expanded size macro requests an estimate.
+For example, in
+\(oq%%title%%size%%\(cq
+the text following the title stays literal and no estimate is requested.
 .PP
 .RS 8n
 .PD 0
@@ -640,48 +653,54 @@ Example:
 .RE
 .TP 8n
 \fB\-F\fR
-Pass (F) to
-zfs(8)
-\fBreceive\fR
-so the destination side will roll back to the most recent snapshot that
-matches the stream. This forcibly destroys any newer snapshots or data that
-only exist on the destination and allows incremental sends to proceed when
-the target has diverged.
-.sp
-Divergence contract: when a destination snapshot shares a source snapshot's
-name but carries a different GUID, the destination holds diverged data under
-an identical name.
+Pass
+\fB\-F\fR
+to
+\fBzfs receive\fR
+to permit rollback on the destination.
+This can discard changes that exist only there.
+For a full receive into an existing dataset with no snapshots,
 \fBzxfer\fR
-always warns on stderr, naming the dataset, the diverged-snapshot count, and
-up to three example snapshots with both GUIDs. The destructive convergence
-(destroy the diverged destination snapshots, roll back to the last
-GUID-matching common snapshot, and resend the source range) proceeds only when
-BOTH
+enables this flag automatically.
+If snapshots remain on the destination but none share a common GUID
+with the source,
+\fBzxfer\fR
+refuses the full receive.
+.sp
+When a source and destination snapshot share a name but have different
+GUIDs,
+\fBzxfer\fR
+reports the conflict on stderr.
+The report names the dataset, counts conflicting snapshots and shows
+up to three examples with both GUIDs.
+Unless both
 \fB\-d\fR
 and
 \fB\-F\fR
-are active; otherwise the run fails closed with a structured error and plans
-no deletes or sends for the diverged dataset. After a converged dataset's
-receive completes,
+are active, the run stops with a structured error before any delete or
+send for that dataset.
+.sp
+With both options,
 \fBzxfer\fR
-re-checks the live destination listing and aborts with an error naming the
-snapshot if any name-match/GUID-mismatch remains, so an external writer
-re-diverging the destination cannot cause a silent destroy-and-resend loop.
+warns before proceeding.
+It can delete conflicting destination snapshots.
+If it deleted snapshots newer than the last common snapshot and a
+transfer is pending, it can roll back to that snapshot before sending.
+Older gaps before the last common snapshot remain unfilled.
+After a receive,
+\fBzxfer\fR
+checks the live destination again and fails if a conflict remains.
 .TP 8n
-\fB\-g\fR
-(g)randfather protection. Specify a number of days old (relative to the system
-date) at and above which snapshots on the destination won't be deleted. For use
-with
-[\fB\-d\fR].
-This allows a safeguard to protect the "grandfathers" in a
-Grandfather-Father-Son (GFS) snapshot
-collection on a destination. Grandfathers (as defined by
-\fBzxfer\fR)
-are the snapshots that never get
-deleted (often yearly, half yearly or quarterly snapshots).
+\fB\-g\fR \fIdays\fR
+Protect destination snapshots at least
 \fIdays\fR
-must be a whole number of at least 1; anything else is a usage error (exit
-status 2).
+old from deletion by
+\fB\-d\fR.
+This age limit can preserve long-term snapshots in a
+Grandfather-Father-Son rotation.
+Age is measured in complete 24-hour days against the system clock.
+Specify a positive integer.
+Invalid values are a usage error (exit status 2).
 .sp
 With
 [\fB\-d\fR],
@@ -691,8 +710,14 @@ before it sends, receives, or destroys anything on the destination (the
 [\fB\-s\fR]
 or
 [\fB\-m\fR]
-source snapshot is taken first); if one is protected the run exits with
-status 2. Without
+source snapshot is taken first).
+Before each dataset's destroy,
+\fBzxfer\fR
+reads creation times again, then checks the clock after evaluating all
+deletion candidates.
+If either check finds a protected snapshot, the run exits with status 2.
+Changes already made to earlier datasets remain in place.
+Without
 [\fB\-d\fR],
 \fB\-g\fR
 deletes nothing, but
@@ -700,25 +725,15 @@ deletes nothing, but
 still plans every dataset first, so a diverged destination stops the run
 before any send, receive, or destroy.
 .sp
-Note that for
-this to work properly, you must set
-[\fB\-g\fR]
-so that it does not inadvertently protect the "fathers" which will be deleted on
-the source by your snapshot management tool, and hence will need to be deleted
-on the
-destination. If you go a long time between backups with an otherwise well set
-[\fB\-g\fR],
-you may have fathers on the destination that are the age of grandfathers and so
-you will need to either relax the number of days provided for, or manually
-delete those fathers.
-.sp
-For example,
-specifying -g 375 should protect snapshots as old or older than 375 days,
-which could be useful where grandfathers are yearly and monthly fathers are
-kept for a period of a year or less. This gives us 9 days of grace period
-to make a backup without throwing an error, but do note that during
-this grace period grandfathers
-less than 375 days old are not protected.
+Choose a threshold above the usual age of snapshots that expire on the
+source, allowing for time between backups.
+For example, if monthly snapshots expire after 365 days, setting
+\fB\-g 375\fR
+allows time to remove them on the next backup.
+A delayed backup can encounter a monthly snapshot already 375 days old
+and stop.
+The threshold applies to age alone, so it also leaves yearly snapshots
+younger than 375 days unprotected.
 .TP 8n
 \fB\-I\fR \fIproperties,to,ignore\fR
 Do not copy this comma separated list of properties when performing replication.
@@ -729,28 +744,31 @@ An
 override of a listed property is still applied.
 .TP 8n
 \fB\-j\fR \fIjobs\fR
-Run up to this many zfs send/receive jobs concurrently and use the explicit
-per-dataset source snapshot-discovery path when determining the work queue.
+Run up to
 \fIjobs\fR
-must be a whole number of at least 1; anything else is a usage error (exit
-status 2).
-When jobs is greater than 1, zxfer uses a direct per-dataset source listing
-pipeline instead of the single recursive snapshot list. Local-origin and
-remote-origin runs through
-\fB\-O\fR
-require a resolved
+concurrent send/receive jobs.
+The default of 1 uses a serial recursive listing and foreground sends.
+A count other than a positive integer is a usage error (exit status 2).
+.sp
+Above 1, full discovery lists source snapshots per dataset using
 \fBparallel\fR
-helper on the executing origin host; without
-\fB\-O\fR
-the local helper is checked at startup, even for a run with nothing to send.
-zxfer intentionally validates only helper
-existence through the secure-PATH model, then assumes the operator or package
-supplied an implementation compatible with the GNU Parallel-style options used
-by the rendered source-discovery pipeline.
-zxfer does not silently fall back to the serial recursive listing once
-\fB\-j\fR
-is greater than 1. The default is 1, which disables background sends and keeps
-source snapshot discovery on the serial recursive listing path. Raising this
+on the source host.
+The helper must support the GNU Parallel options used by
+\fBzxfer\fR.
+Startup checks its presence on the local secure PATH for a local source,
+even when there is nothing to send.
+.sp
+An eligible recursive run can first compare a single recursive source
+listing with the mapped destination listing.
+If they match, it skips full discovery.
+With
+\fB\-O\fR,
+this lets a matching run finish without checking for
+\fBparallel\fR
+on the origin.
+When full discovery is required, a missing helper stops the run.
+.sp
+Raising this
 value can hide WAN latency or speed up large replications, but will also
 increase memory, CPU and I/O load. Source listing runs as a tracked background
 helper with staged stderr and PID cleanup. The long-lived
@@ -768,24 +786,30 @@ receive concurrently, and its ready queue skips blocked descendants to start
 later independent datasets while job slots remain.
 .TP 8n
 \fB\-m\fR
-(M)igrate the source to the destination filesystem:
-\fBzxfer\fR
-unmounts the source filesystems (every one must be mounted), takes the
-snapshot of
-[\fB\-s\fR],
-sends all snapshots, and changes the new filesystem's
-mountpoint to that of the source. This option includes -s. It also includes
--P. Note that
-\fBzxfer\fR
-does not prevent you from migrating a default mountpoint
-(e.g. pool/filesystem) to something that will be potentially confusing, so
-be sure that this is what you want before executing.
-.sp
-Note also that
-[\fB\-O\fR]
+Migrate local filesystems, including their mountpoints.
+This implies
+\fB\-s\fR
 and
-[\fB\-T\fR]
-(i.e. remote transfers) are not supported with this option enabled.
+\fB\-P\fR
+and cannot be combined with
+\fB\-O\fR
+or
+\fB\-T\fR.
+Stop writers first and verify the intended destination mountpoints.
+A default source mountpoint can still refer to the old pool name.
+.sp
+After initial discovery and any required
+\fB\-U\fR
+checks,
+\fBzxfer\fR
+checks that the selected source filesystems are mounted, unmounts them,
+takes a snapshot, then repeats discovery and transfers pending snapshots
+and properties.
+With
+\fB\-R\fR,
+the unmount list comes from the initial snapshot differences.
+It can omit filesystems that are already in sync.
+Quiesce the entire tree independently before a recursive migration.
 .sp
 With
 [\fB\-Y\fR],
@@ -800,57 +824,59 @@ With
 these migration preflight steps are previewed only.
 .TP 8n
 \fB\-N\fR
-Replicate the listed filesystem. Note the provisos listed under
-[\fB\-R\fR].
-It works similarly but is (N)ot recursive.
-e.g.  specifying -N
-\fItank/tmp\fR
-will transfer only
-\fItank/tmp\fR.
+Replicate the named dataset without recursively selecting descendants.
+The trailing slash rule in DESCRIPTION applies.
+.sp
+\fBWarning:\fR
+With
+\fB\-d\fR,
+a descendant with destination-only snapshots can also be selected
+for snapshot deletion, property transfer and replication.
+Omit
+\fB\-d\fR
+if descendants must remain untouched.
 .TP 8n
 \fB\-x\fR \fIpattern\fR
-Exclude any datasets whose names match the supplied regular expression from
-the recursive replication list. The pattern is passed to
-grep(1)
-\fB\-v\fR
-for dataset lists and matched by
+Exclude matching datasets from recursive replication.
+\fBzxfer\fR
+maps destination names back to the source tree and uses an
 awk(1)
-against the dataset part of each snapshot record,
-so be sure to escape shell metacharacters or provide quotes where appropriate.
-Useful when a recursive send should omit scratch datasets or other prefixes.
-To exclude only
-\fItank/data\fR
-without also matching
-\fItank/data.bob\fR,
-use an anchored pattern such as
-\(lq^tank/data$\(rq.
+extended regular expression against the dataset name, without the
+snapshot suffix.
+Quote the pattern to protect it from the shell.
+.sp
+Use
+\fB\-x\fR \fI'^tank/data$'\fR
+to exclude just that dataset.
+Use
+\fB\-x\fR \fI'^tank/data(/|$)'\fR
+to exclude its descendants too.
+Neither pattern matches
+\fItank/data.bob\fR.
+.sp
+Exclusions do not limit
+\fBzfs snapshot \-r\fR.
+With
+\fB\-R\fR,
+the snapshot taken by
+\fB\-s\fR
+or
+\fB\-m\fR
+also covers excluded descendants.
 .TP 8n
 \fB\-O\fR
-Specify an (O)rigin user@host. This allows transfers FROM a remote host via ssh.
-e.g. Whatever filesystems you specify as the source are taken to exist on that
-remote host.
-.sp
-For this to work, you must have a working ssh
-connection from your local machine to the remote host, using public key based
-authentication (so that you won't have to keep entering a password every time
-a command is sent over ssh). You must have
+Read the source from a remote host over ssh.
+Set up noninteractive authentication and grant the remote account the
+required ZFS privileges.
+Run
 \fBzxfer\fR
-on your local machine. The remote host must support
-zfs(1),
-and
-\fBzxfer\fR
-also requires
-zfs(8)
-on your local machine at startup, even when
-[\fB\-T\fR]
-is also used.
+locally.
+Both the local and remote hosts need
+zfs(8),
+even with a remote destination.
 .sp
-This fork is exercised across current OpenZFS 2.0+ environments on maintained
-FreeBSD branches, Linux with OpenZFS, supported OmniOS/illumos trains, and
-OpenZFS on macOS.
-For releases published after 2026-05-01, the FreeBSD support baseline is
-FreeBSD 14.4+ and 15.0+; FreeBSD 14.3, FreeBSD 13.x, and other end-of-life
-branches are not guaranteed. Remote helper resolution is designed to tolerate
+See COMPATIBILITY for supported platforms.
+Remote helper resolution is designed to tolerate
 different absolute
 zfs(8)
 paths on each host, but property support can still differ across operating
@@ -861,23 +887,21 @@ or
 \fB\-U\fR
 if the destination cannot support every source property.
 .sp
-Note that if at all possible, do not try and be clever
-and run
-\fBzxfer\fR
-with both an origin and a target host. While this may work,
-the transfer will be piped from the remote origin to the local machine and from
-there to the remote target machine, which will be slow as it is
-not a direct path.
+If both
+\fB\-O\fR
+and
+\fB\-T\fR
+are set, the local host relays the stream between the two ssh connections.
+Allow for both inbound and outbound traffic on the local host.
 .sp
-The syntax for this command is -O user@remote_host.
-.sp
-e.g. -O root@192.168.0.1
-.sp
-Please note that if you are using Solaris, you will most likely need to use
-"pfexec" (similar to sudo) and have a suitably privileged user. Copy the
-quotes and spacing exactly:
-.sp
-e.g. -O "user1@192.168.0.1 pfexec"
+Use
+\fB\-O\fR \fIuser@host\fR
+for a direct login.
+If remote ZFS commands require a privilege wrapper, include it in the
+same quoted argument, for example
+\fB\-O\fR \fI'user@host pfexec'\fR
+or
+\fB\-O\fR \fI'user@host doas'\fR.
 .sp
 The
 \fB\-O\fR
@@ -886,32 +910,25 @@ and
 values are treated as literal whitespace-delimited tokens. Outer shell quoting
 is fine, but embedded quote characters or backslash escapes inside the value
 are rejected instead of being silently re-tokenized.
+Each occurrence must pass validation, even if a later value overrides it.
 .sp
-The reason this works is because the commands that are related to
-reading/writing/modifying data will be prefaced with in normal circumstances:
-.sp
-ssh root@192.168.0.1 command ...
-.sp
-So with Solaris, specifying the pfexec at the end results in:
-.sp
-ssh user1@192.168.0.1 pfexec command ...
+The wrapper runs on the remote host before the ZFS command.
 .TP 8n
 \fB\-R\fR
-(R)ecursively replicate all filesystems under the specified source. If not
-specifying
-[\fB\-N\fR],
-you must invoke one and only one of either
-[\fB\-R\fR]
+Replicate one source dataset and its descendants.
+Specify exactly one of
+\fB\-R\fR
 or
-[\fB\-N\fR].
-Note that if you enable this option, you must specify only one filesystem,
-and that it starts without a "/". e.g. specifying -R
-\fItank/tmp\fR
-will transfer
-\fItank/tmp\fR,
-\fItank/tmp/foo,\fR
-\fItank/tmp/foo/bar\fR
-etc.
+\fB\-N\fR.
+Without a trailing slash,
+\fB\-R\fR \fItank/tmp backup\fR
+maps the source to
+\fIbackup/tmp\fR.
+With a trailing slash,
+\fB\-R\fR \fItank/tmp/ backup\fR
+maps it directly to
+\fIbackup\fR
+(see Ex3).
 .sp
 During a live recursive run, confirmed missing destination datasets are
 automatically created. An informational notice is printed to stderr before
@@ -921,21 +938,17 @@ Synchronization continues after successful creation. Missing pools, failed
 existence checks, and creation or receive errors still stop the run with a
 nonzero exit status. Dry runs do not print this creation-attempt notice.
 .sp
-Also note that a trailing slash on the source filesystem has a similar effect
-as it has in
-cp(1).
-This would primarily be used in restoring filesystems, especially pools.
-See Ex3.
+Use
+\fB\-x\fR
+to exclude datasets from this replication.
 .TP 8n
 \fB\-s\fR
-Make a (s)napshot of the source before replication. Note that you might want to
-transfer a current snapshot at the end of a transfer, as the initial transfer
-might take a long time. This would leave you with an old snapshot on the
-destination. To do this you will need to execute your command again
-at the end, and ensure that a current snapshot is taken before or during the
-second execution. e.g. use this option to ensure that a relatively current
-snapshot exists, create it manually, or wait until your own snapshotting
-regime does the job for you (if you have one).
+Take a snapshot after the initial discovery and before replication.
+If the initial source listing contains no snapshots, discovery fails
+before this option takes effect.
+For a long transfer, run again with
+\fB\-s\fR
+to capture changes made during the transfer.
 The snapshot is named
 \fIzxfer_<pid>_<YYYYmmddHHMMSS>\fR
 and is recursive with
@@ -951,29 +964,20 @@ With
 only previews this snapshot command.
 .TP 8n
 \fB\-T\fR
-Specify a (T)arget user@host. This allows transfers TO a remote host via ssh.
-e.g. Whatever filesystem you specify as the destination will be where the
-source filesystems will be sent.
-.sp
-See the section on
-[\fB\-O\fR]
-for notes, usage advice and warnings, as this option is very similar in
-operation.
-.sp
-The syntax for this command is -T user@remote_host. e.g. -T root@192.168.1.2
-.sp
-Again, please note that if you are using Solaris, you will most likely need to use
-"pfexec" (similar to sudo) and have a suitably privileged user. Copy the
-quotes and spacing exactly:
-.sp
-e.g. -T "user1@192.168.0.1 pfexec"
+Send to a remote destination over ssh.
+Use
+\fB\-T\fR \fIuser@host\fR
+or include a remote wrapper, for example
+\fB\-T\fR \fI'user@host pfexec'\fR.
+See
+\fB\-O\fR
+for authentication, quoting and cross-platform considerations.
 .sp
 Destination discovery on the target runs the same
 \fBzfs list\fR
 commands as for a local destination, each over the target's ssh control
-master when the local ssh supports control sockets, so it needs no helper on
-the target but
-zfs(8).
+master when the local ssh supports control sockets.
+No additional discovery program is required on the target.
 If ssh itself fails while the destination's snapshots are listed (exit status
 255, a lost connection included),
 \fBzxfer\fR
@@ -987,6 +991,30 @@ Skip replicating any properties that are not supported by the destination.
 Before replication begins, zxfer probes the current destination within the
 OpenZFS 2.0+ support floor and removes source properties that the destination
 does not accept for the current dataset type.
+With
+[\fB\-N\fR],
+the checks cover the named dataset even when only its children have
+snapshots.
+Before a recursive snapshot with
+\fB\-R\fR
+and either
+\fB\-s\fR
+or
+\fB\-m\fR,
+zxfer lists the source filesystems and volumes so the checks include
+datasets without snapshots, subject to
+[\fB\-x\fR].
+The checks also cover any additional datasets queued for property
+changes by
+[\fB\-d\fR].
+These checks run before stopping services, unmounting filesystems or taking a
+source snapshot with
+\fB\-s\fR
+or
+\fB\-m\fR.
+If the dataset inventory changes after the snapshot,
+\fBzxfer\fR
+repeats the checks.
 This is a current-platform skip mechanism, not a compatibility bridge for
 pre-OpenZFS 2.0 destinations.
 Unsupported properties are dropped even when
@@ -1016,43 +1044,49 @@ the source pool or primary dataset.
 Nonrecursive discovery identifies listed descendants outside the dataset queue.
 .TP 8n
 \fB\-V\fR
-(V)ery verbose mode, prints debugging messages to stderr and emits end-of-run
-profiling counters plus startup latency, trap-cleanup timing, and accumulated
-stage timings for ssh setup, snapshot listing, and diff/sort hot paths, along
-with runtime temp-file counts, command-rendering counts, live destination
-snapshot recheck counts, ssh/zfs invocation counts by role, and direct remote
-helper-probe counters. They print to stderr at exit as
-\(lqzxfer profile: key=value\(rq
-lines, the first being
-\(lqelapsed_seconds\(rq;
-a run that timed or counted nothing prints none. Counter keys and their
-order are stable across
-releases; counters for machinery that no longer exists (socket lock waits,
-capability cache waits and cache bootstraps, cache-object writes and
-readbacks, other-side property reads) still print and always read 0. While
-the run is active it also prints prefixed live
-remote ssh commands, remote probe commands, and each ssh control-master
-open command before it runs (and each close command after it runs), so
-slow startup or remote-probe phases are visible in real time.
-\fB\-V\fR
-also turns on
-[\fB\-v\fR].
+Enable
+\fB\-v\fR
+and print debugging messages to stderr.
+At exit, the profile reports startup and cleanup latency, time spent
+on ssh setup, snapshot listing and comparison, and counts of temporary
+files, command rendering, live destination rechecks, ssh and ZFS calls
+by role, and remote helper probes.
+Each stderr line uses the form
+\(lqzxfer profile: key=value\(rq,
+starting with
+\fIelapsed_seconds\fR.
+There is no summary if nothing was timed or counted.
+Current remote counters include
+\fIremote_capability_bootstrap_live\fR,
+\fIremote_capability_bootstrap_memory\fR
+and
+\fIremote_cli_tool_direct_probes\fR.
+Parse counters by name.
+.sp
+During the run,
+\fBzxfer\fR
+prints remote commands, helper probes and ssh control-master open and
+close commands before execution.
+Treat this output as sensitive.
 .TP 8n
 \fB\-w\fR
-uses zfs ra(w) send mode
+Use raw send mode
+(\fBzfs send \-w\fR).
 .TP 8n
 \fB\-Y\fR
-(Y)ield after no zfs send or zfs destroy commands are executed or 8 iterations
-have been performed, whichever comes first. Each iteration lists the source
-and destination afresh, so a destination that another tool changed after one
-iteration's discovery is seen by the next.
-Only the first iteration takes the
-[\fB\-s\fR]
+Repeat until a pass runs neither
+\fBzfs send\fR
+nor
+\fBzfs destroy\fR,
+or until eight passes have run.
+Each pass lists the source and destination afresh, so changes made by
+another tool after one discovery are visible in the next.
+Only the first pass takes a snapshot if
+\fB\-s\fR
 or
-[\fB\-m\fR]
-snapshot and runs the
-[\fB\-m\fR]
-service stops and unmounts, so a run takes one snapshot.
+\fB\-m\fR
+was requested.
+Only that pass performs migration service handling and unmounts.
 .TP 8n
 \fB\-z\fR
 Pipe the send stream through zstd -3 compression and then decode it on the
@@ -1061,50 +1095,40 @@ receiving side using zstd -d. This option requires either
 or
 [\fB\-T\fR]
 because compression only occurs when traffic flows over ssh.
-This converts:
+For example, a push with
+\fB\-T\fR
+uses a pipeline like the following.
+The quotes keep decompression and receive together on the target.
 .sp
-.RS 14n
-zfs send dataset@snap1 | ssh user@host /sbin/zfs receive destination
-.RE
-.RS 8n
-.sp
-to
-.sp
-.RS 14n
-zfs send dataset@snap1 | zstd -3 | ssh user@host zstd -d | /sbin/zfs receive destination
-.RE
+.nf
+zfs send tank/src@snap1 | zstd \-3 |
+    ssh user@host 'zstd \-d | zfs receive backup/src'
+.fi
 .sp
 With
 \fB\-O\fR,
-the source snapshot listings that run as one remote pipeline, the fast
-no-op proof's recursive listing and the
+the remote source also compresses the recursive listing used for the
+fast snapshot comparison and the per-dataset listing used with
 \fB\-j\fR
-per-dataset listing, are also compressed on the origin and decoded locally;
-the serial listing of a run without
-\fB\-j\fR
-is not.
-.RE
+above 1.
+Full discovery with a single job sends the serial listing uncompressed.
 .TP 8n
 \fB\-Z\fR
-Pass the zstd command to use during compression.
-[\fB\-O\fR]
+Supply a custom zstd compression command.
+This enables
+\fB\-z\fR
+and requires
+\fB\-O\fR
 or
-[\fB\-T\fR]
-must also be provided.
-\fB\-Z\fR
-also turns on
-[\fB\-z\fR].
+\fB\-T\fR.
+For example,
+\fB\-Z\fR \fI'zstd \-T0 \-3'\fR
+changes the push pipeline to the following.
 .sp
-e.g.
-.sp
--Z "zstd -T0 -3"
-.sp
-This will modify the default -z option to
-.sp
-.RS 14n
-zfs send dataset@snap1 | zstd -T0 -3 | ssh user@host zstd -d | /sbin/zfs receive
-.RE
-.RS 8n
+.nf
+zfs send tank/src@snap1 | zstd \-T0 \-3 |
+    ssh user@host 'zstd \-d | zfs receive backup/src'
+.fi
 .sp
 Like
 \fB\-O\fR
@@ -1120,280 +1144,204 @@ Higher custom levels such as
 \fR-9\fR
 can improve compression ratio, but they consume substantially more CPU time and
 are therefore not the default.
-.sp
-.RE
 .SH "EXAMPLES"
-Note that some of these example commands are lengthy, so be sure to fix
-the line wrapping appropriately. Also if you wonder why
-\fBzxfer\fR
-isn't transferring anything, please read the section titled SNAPSHOTS.
-.SS "Ex1 - Backup a pool (including snapshots and properties)"
-We have a pool called
+These examples assume an existing destination pool, appropriate privileges
+and at least one source snapshot.
+Use an unused destination for a first transfer.
+Check the mapped path in DESCRIPTION, especially before restoring to
+a pool root.
+.PP
+To preview an example, add
+\fB\-n \-v\fR.
+A preview skips live discovery, so inspect the actual datasets and
+snapshots separately before proceeding.
+.SS "Ex1 - Back up a pool and its properties"
+Back up
 \fIstorage\fR
-and we want to back it up to
-\fIbackup01/pools\fR,
-along with all its snapshots. Grandfather snapshots are yearly, fathers are
-monthly and are deleted after 365 days.
-The resultant filesystem hierarchy should look like so:
-.RS 6n
-.PD 0
-.TP 4n
-\fB\(bu\fR
-\fIbackup01/pools/storage\fR
-.TP 4n
-\fB\(bu\fR
+to
+\fIbackup01/pools/storage\fR.
+A child such as
+\fIstorage/home\fR
+maps to
+\fIbackup01/pools/storage/home\fR.
+.PP
+.nf
+zxfer \-kv \-R storage backup01/pools
+.fi
+.PP
+\fB\-k\fR
+copies eligible properties and saves their original values in
+\fBZXFER_BACKUP_DIR\fR.
+Run the same command after taking more snapshots to transfer the
+incremental changes.
+.PP
+\fBDestructive retention policy.\fR
+Use the next variant only for a dedicated replica whose extra snapshots
+and local changes you can discard.
+Keep an independent backup.
+.PP
+.nf
+zxfer \-dFkv \-g 375 \-R storage backup01/pools
+.fi
+.PP
+\fB\-d\fR
+removes destination snapshots absent from the source, including those
+that expired there.
+\fB\-F\fR
+permits rollback and, together with
+\fB\-d\fR,
+replacement of same-name snapshots with different GUIDs.
+\fB\-g 375\fR
+stops the run if a planned deletion includes a snapshot at least
+375 days old.
+It does not protect newer snapshots or unsnapshotted changes.
+.SS "Ex2 - Override properties on a backup disk"
+For the layout in Ex1, request two copies of data blocks and enable
+compression on the destination.
+.PP
+.nf
+zxfer \-kv \-o copies=2,compression=lzjb \-R storage backup01/pools
+.fi
+.PP
+Extra copies use more space.
+Copies on one disk cannot protect against failure of that disk.
+.SS "Ex3 - Restore to a new pool"
+Prepare a new, empty pool called
+\fIstorage\fR.
+The trailing slash on the source maps the backup directly to the pool
+root, so
 \fIbackup01/pools/storage/home\fR
-.TP 4n
-\fB\(bu\fR
-\fIbackup01/pools/storage/back\fR
-.TP 4n
-\fB\(bu\fR
-etc.
-.RE
-To back this up while:
-.RS 6n
-.TP 4n
-\fB\(bu\fR
-[\fB\-g\fR]
-protecting (grandfather) snapshots older than 375 days
-.TP 4n
-\fB\(bu\fR
-[\fB\-P\fR]
-copying across the properties of each filesystem
-.TP 4n
-\fB\(bu\fR
-[\fB\-k\fR]
-storing the original filesystem properties in backup metadata under
-\fBZXFER_BACKUP_DIR\fR
-(see
-[\fB\-k\fR])
-.TP 4n
-\fB\(bu\fR
-[\fB\-F\fR]
-forcing a rollback of destination to the most recent snapshot. Given even
-mounting the filesystem will cause a change and hence cause
-\fBzfs receive\fR
-to fail with an error, enabling this
-is the way to go. Otherwise you would be modifying(!) a backup,
-wanting to keep the changes you are making(!?) and also wanting to copy more
-stuff to the backup (hence it's still being used as a backup)... well
-if that's what you want then don't use
-this option.
-.TP 4n
-\fB\(bu\fR
-[\fB\-d\fR]
-deleting stale snapshots that don't exist on the source
-(e.g. if using
-a snapshot management script such as
-zfs-snapshot-mgmt(8),
-snapshots are regularly taken and regularly deleted to leave a range of
-frequencies of snapshots at different vintages. If you are regularly backing
-up to another pool which is stored off-site as is
-\fIhighly\fR
-recommended, you may want
-to delete the stale snapshots on the backup pool without having to manage the
-snapshots there too. This is especially true for those pools that are usually
-not connected to a machine, e.g. if you are using HDD as backup media. Note that
-\fBzfs send\fR
-will also refuse to work if you have newer snapshots on destination than
-the most recent common snapshot on both, so it's easier to just enable it.)
-.TP 4n
-\fB\(bu\fR
-[\fB\-v\fR]
-seeing lots of output (verbose)
-.TP 4n
-\fB\(bu\fR
-[\fB\-V\fR]
-(V)ery verbose output sent to stderr
-.TP 4n
-\fB\(bu\fR
-[\fB\-R\fR]
-copying the source filesystem recursively
-.RE
-use the following command:
-.PD
+becomes
+\fIstorage/home\fR.
+The initial full receive into an existing pool root with no snapshots
+uses
+\fB\-F\fR
+automatically.
 .PP
-\fBzxfer\fR
-\fB-dFkPv -g 375 -R storage backup01/pools\fR
+.nf
+zxfer \-Pv \-R backup01/pools/storage/ storage
+.fi
 .PP
-Note that this same command will work for both the initial replication
-and subsequent replications (which are potentially much faster due to
-incremental transfers being used). Also note that if you don't have any
-snapshots on the source, nothing will be transferred. You can create
-a snapshot for this very occasion by adding the -s option.
-.SS "Ex2 - Backup pool to HDD"
-Using HDDs as backup media was in large part a motivation for writing this
-utility. (Using an e-SATA dock is particularly convenient). The source and
-destination are the same as Ex1.
-.PP
-We will want to increase the number of
-\fIcopies\fR
-to at
-least 2 or more so that we have some protection against bad sectors. We won't
-have protection against a HDD crash so use more than one HDD if you are doing
-this (mirrored or otherwise). We may also want to override the
-\fIcompression\fR
-to make up for the multiplication in disk usage by the number of copies. Here
-is the command:
-.PP
-\fBzxfer\fR
-\fB-dFkPv -o copies=2,compression=lzjb -R storage backup01/pools\fR
-.SS "Ex3 - Restore a pool"
-To restore the pools we have backed up in Examples 1 and 2, we would first
-make sure that there is a new pool named
-\fIstorage\fR
-to copy the backup to. Then we would issue the following command:
-.PP
-\fBzxfer\fR
-\fB-dFPv -R backup01/pools/storage/ storage\fR
-.PP
-Note that the trailing slash enables us to copy the backed-up root filesystem
-directly to the pool level, and then the child filesystems below that, which
-is where we want them. If the pool name is to be changed,
-the command becomes:
-.PP
-\fBzxfer\fR
-\fB-dFPv -R backup01/pools/storage/ newpoolname\fR
-.PP
-This copies the properties of the backup, including overrides such as the
+To restore under a different pool name, substitute that name for the
+last argument.
+\fB\-P\fR
+copies the backup's eligible properties, including overrides such as
 \fIcopies\fR
 and
 \fIcompression\fR
-of Ex2.
-[\fB\-e\fR]
-cannot bring back the original properties that Ex1 recorded here: it reads
-only the file that
-[\fB\-k\fR]
-wrote for the same source and destination (see
-[\fB\-e\fR]).
-.SS "Ex4 - Backup a filesystem"
-We might want to just backup a filesystem within a pool. That is easily done:
-.PP
-\fBzxfer\fR
-\fB-dFkPv -N storage/home backup01/filesystems\fR
-.PP
-The resulting filesystem will be
-\fIbackup01/filesystems/home\fR.
-This example will only replicate that exact filesystem
-(i.e. it is non-recursive). If we wanted to recursively transfer all
-filesystems under
+from Ex2.
+The restore uses a different source and destination pair from Ex1.
+\fB\-e\fR
+therefore cannot restore Ex1's saved properties here.
+.SS "Ex4 - Back up one filesystem"
+Copy
 \fIstorage/home\fR
-at the same time we could do so by changing the
-[\fB\-N\fR]
-to an
-[\fB\-R\fR].
-.SS "Ex5 - Restore a filesystem"
-To restore the filesystem backed up in Ex4, we would do so using the
-following command (see Ex3 about
-[\fB\-e\fR]):
+to
+\fIbackup01/filesystems/home\fR.
 .PP
-\fBzxfer\fR
-\fB-dFPv -N backup01/filesystems/home storage\fR
-.SS "Ex6 - Migrate a filesystem"
-We might want to migrate a filesystem (including properties).
-Note that this is only useful when the original mountpoint is
-not the default (i.e. pool/filesystem);
-\fBzxfer\fR
-does not refuse a default mountpoint (see
-[\fB\-m\fR]).
-In the following example,
-the new filesystem will be located in
+.nf
+zxfer \-kv \-N storage/home backup01/filesystems
+.fi
+.PP
+This leaves descendants untouched.
+To include them, replace
+\fB\-N\fR
+with
+\fB\-R\fR.
+.SS "Ex5 - Restore one filesystem"
+Restore the Ex4 backup into a vacant
+\fIstorage/home\fR
+using the properties of the backup, as in Ex3.
+.PP
+.nf
+zxfer \-Pv \-N backup01/filesystems/home storage
+.fi
+.SS "Ex6 - Migrate a mounted filesystem"
+Stop writers and verify the source mountpoint before migration.
+This example unmounts
+\fIoriginal_pool/fs\fR,
+takes a snapshot and transfers the filesystem to
 \fInew_pool/location/fs\fR.
-If the old mountpoint was
-\fI/path/to/old_fs\fR
-then that will be the mountpoint of the new filesystem.
+If its original mountpoint was
+\fI/path/to/old_fs\fR,
+the new filesystem uses that path.
 .PP
-\fBzxfer\fR
-\fB-PmFdv -N original_pool/fs new_pool/location\fR
-.SS "Ex7 - Compress a filesystem"
-If we want to compress a filesystem, it is not enough to simply
-set a compression setting of some sort on that filesystem. This
-will only cause new files to be compressed. If we want to compress
-a filesystem, what we would want to do is to transfer it to another
-location (where compression is enabled).
+.nf
+zxfer \-mv \-N original_pool/fs new_pool/location
+.fi
 .PP
-\fBzxfer\fR
-\fB-PmFdv -o compression=gzip -N original_pool/fs new_pool/location\fR
-.SS "Ex8 - Compress a filesystem..."
-- and store it in the original location.
-This is probably what you want to do instead of example 7. Usually
-what we want to do when we want to compress
-a filesystem - it is already in the location we want it to be, just
-we haven't realized we wanted it compressed at the time. Or maybe
-we want to do something similar to compression, like dedup, and it was
-not supported at the time we created the filesystem. So it is not enough
-to have the filesystem compressed in a new location, we want it in the
-original location.
+Verify the destination mountpoint and contents before restarting services.
+.SS "Ex7 - Migrate with compression"
+Changing the compression property affects subsequent writes.
+To rewrite existing data with compression, migrate to a new destination
+as in Ex6, adding a compression override.
 .PP
-If so, we will need to migrate the filesystem. Then, if necessary, we would
-need to upgrade the original pool
-to ensure that the new filesystem can do what it is we want it to do
-(e.g. dedup perhaps), and then transfer it back. Here are the steps.
+.nf
+zxfer \-mv \-o compression=gzip \-N original_pool/fs new_pool/location
+.fi
+.SS "Ex8 - Return a migrated filesystem to its original name"
+Plan downtime and maintain a separate, verified backup.
+Use a recovery environment for a filesystem the running system depends on.
+After Ex6, verify the migrated data, snapshots and mountpoint.
+Ensure the original pool supports the desired compression setting.
 .PP
-1. Ensure you have set aside a time where nothing will be reading or writing
-to the filesystem(s) in question. If you are performing this operation on a
-system filesystem (e.g. something like
-\fIzroot/usr\fR)
-then ensure that you are performing these operations from a recovery disk
-(e.g. Fixit # in FreeBSD). Also it is a very good idea to ensure that you
-have made backups of the filesystems you are going to perform this operation
-on.
+Retire or relocate the old filesystem separately, preserving any
+snapshots and dependencies you need.
+Proceed only when
+\fIoriginal_pool/fs\fR
+is vacant and
+\fInew_pool/location/fs\fR
+is mounted with writers stopped.
 .PP
-2. Migrate the filesystems to a new location. e.g.
+.nf
+zxfer \-mv \-o compression=gzip \-N new_pool/location/fs original_pool
+.fi
 .PP
-\fBzxfer\fR
-\fB-PmFdv -N original_pool/fs new_pool/location\fR
+Verify the restored contents, properties and mountpoint before resuming
+normal use.
+.SS "Ex9 - Back up a pool to a remote host"
+Use
+\fB\-T\fR
+to send the Ex2 backup to a remote pool.
+The remote account needs ZFS privileges and access to the backup
+metadata directory.
+See
+\fB\-O\fR
+for wrapper syntax.
 .PP
-3. Triple check that the new filesystems are as they should be. Be very,
-very, very careful here. It is a good idea to have made a backup before
-doing this next step. In fact, it's probably worth practicing on a system
-you don't care about first. And do not, repeat do not, blame me if something
-goes wrong.
-.PP
-4. Destroy the original filesystem. e.g.
-.PP
-zfs destroy original_pool/fs
-.PP
-5. Ensure that the original pool is upgraded to do what you want it to do
-(e.g. dedup perhaps, though you will need to change the option setting
-appropriately).
-.PP
-6. Migrate the filesystem back, but with the overrides you want. e.g.
-.PP
-\fBzxfer\fR
-\fB-PmFdv -o compression=gzip -N new_pool/location/fs original_pool\fR
-.SS "Ex9 - Backup a pool to a remote host"
-Notice this is the same as in Ex2 with the exception of option
-[\fB\-T\fR],
-and uses the same options which
-have been explained in that example. Note that if you use Solaris you will
-most likely need to specify pfexec (refer to the
-[\fB\-O\fR]
-section).
-Here is the command:
-.PP
-\fBzxfer\fR
-\fB-dFkPv -o copies=2,compression=lzjb -T root@192.168.123.1 -R storage backup01/pools\fR
+.nf
+zxfer \-kv \-o copies=2,compression=lzjb \e
+    \-T backup@example.com \-R storage backup01/pools
+.fi
 .SS "Ex10 - Restore a pool from a remote host"
-Use the following command, assuming that you are restoring from a situation as
-in Ex9 (see Ex3 about
-[\fB\-e\fR]).
-Again, if using Solaris refer to
-[\fB\-O\fR].
+Use
+\fB\-O\fR
+to read the Ex9 backup.
+As in Ex3, prepare a new, empty local pool and verify the mapping before
+the initial forced receive.
 .PP
-\fBzxfer\fR
-\fB-dFPv -O root@192.168.123.1 -R backup01/pools/storage/ storage\fR
+.nf
+zxfer \-Pv \-O backup@example.com \-R backup01/pools/storage/ storage
+.fi
 .SH "ENVIRONMENT"
 .TP 37n
 \fBZXFER_BACKUP_DIR\fR
-Secure directory owned by root or the effective UID that holds `.zxfer_backup_info.*` metadata generated by
+Directory owned by root or the effective UID that holds
+\fI.zxfer_backup_info.*\fR
+metadata generated by
 \fB\-k\fR
 and consumed by
 \fB\-e\fR.
 Defaults to
 \fI/var/db/zxfer\fR
-and must be an absolute path without tab, carriage-return, or line-feed
-characters that is not writable by unprivileged users.
+and must be an absolute non-root path without
+\fI.\fR
+or
+\fI..\fR
+path components or tab, carriage-return, or line-feed
+characters.
+Trailing slashes are stripped.
+Protect this directory and its ancestors from untrusted writers.
 .TP 37n
 \fBZXFER_SECURE_PATH\fR
 Overrides the whitelist of directories that zxfer trusts when it resolves
@@ -1482,11 +1430,12 @@ or the effective UID, and not be writable by other users unless the sticky bit
 is set. Any symlinked path component is refused. zxfer creates a missing log
 with mode 0600 and never truncates or replaces an existing file; an existing
 log must be a regular file owned by root or the effective UID, with mode 0600
-and a single link. Each report is appended with one write in append mode, so
-concurrent runs need no lock and leave nothing beside the log. Reports can
-still interleave on NFS, or when one report needs more than one write (a
-report larger than the file system block size, often 4 KiB; a default report
-is a few hundred bytes). If zxfer refuses the log or cannot append the report,
+and a single link.
+Protect the directory and its ancestors from untrusted writers.
+Reports are appended without a lock.
+Concurrent reports can interleave on NFS or if the underlying append
+requires multiple writes.
+If zxfer refuses the log or cannot append the report,
 it emits a warning to
 \fRstderr\fR
 and keeps its exit status and its
@@ -1550,10 +1499,8 @@ pull that the fast no-op proof finds work for probes the origin a second time,
 for
 \fBparallel\fR),
 holds the answers in memory, and removes everything on exit. Nothing is cached,
-locked, or coordinated across concurrent or consecutive invocations;
-\fBZXFER_ERROR_LOG\fR
-appends need no lock because each report is one append-mode write.
-.sp
+locked, or coordinated across concurrent or consecutive invocations.
+.SH "FAILURE REPORTS"
 The repository includes
 \fIexamples/error-log-email-notify.sh\fR,
 which shows how to set
@@ -1629,8 +1576,8 @@ structured failure report with
 \(lqfailure_stage: signal\(rq,
 and exits with 128 plus the signal number (129, 130, 131, or 143).
 .SH "SEE ALSO"
-zfs(1),
-zpool(1)
+zfs(8),
+zpool(8)
 .SH "COMPATIBILITY"
 \fBzxfer\fR
 targets current OpenZFS 2.0+ environments on maintained FreeBSD branches,

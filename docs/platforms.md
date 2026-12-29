@@ -9,31 +9,52 @@ zxfer is intended to work with current OpenZFS 2.0+ environments:
 - currently supported OmniOS / illumos systems
 - current OpenZFS on macOS workflows
 
-For releases published after 2026-05-01, zxfer follows maintained FreeBSD
-branches. The current FreeBSD baseline is 14.4+ on the stable/14 line and
-15.0+ on the stable/15 line. FreeBSD 13.5 and the stable/13 branch reached
-end of life on 2026-04-30, and FreeBSD 14.3 reached upstream end of life on
-2026-06-30. This codebase does not guarantee support for FreeBSD 14.3,
-FreeBSD 13.x, or other end-of-life FreeBSD releases. Reports from EOL systems
-can still be useful historical context, but fixes are prioritized only when
-the issue also affects a maintained branch.
+zxfer's FreeBSD compatibility baseline is 14.4 on stable/14 and 15.0 on
+stable/15. Deploy a release that also receives
+[FreeBSD security support](https://www.freebsd.org/security/#sup). For
+example, 15.0 meets the baseline but has left upstream support. Check that
+list before choosing a release or reporting a platform-specific problem.
 
-As of 2026-06-23, the supported OmniOS trains are `r151054` LTS, `r151056`
-stable, and `r151058` stable. Older OmniOS trains are treated as historical
-compatibility context unless a reported issue also affects a currently
-supported train.
+On OmniOS, follow the [upstream support schedule](https://omnios.org/schedule.html).
+As of 2026-12-26, `r151054` (LTS), `r151058` and `r151060` are supported.
+Support for `r151056` ended on 2026-11-02. Reports from end-of-life releases
+remain useful when the problem also occurs on a maintained release.
 
 The project targets POSIX `/bin/sh`, so portability depends more on shell and
 tool behavior than on GNU-specific scripting features.
-Failure-report and `-v` command quoting prints plain printable tokens without
-spawning `awk` or `sed` only when the shell's `case` patterns support
-`[[:print:]]`; zxfer checks this once at load, and shells without that support
-(such as `posh`) keep the `awk`/`sed` escaping path for every token.
+Failure-report and `-v` command quoting avoids spawning `awk` for plain
+printable ASCII tokens, and for bounded values (at most 4096 bytes under
+`LC_ALL=C`) containing only printable ASCII plus `\`, TAB, CR, or LF.
+Values with other C0 bytes, DEL, or bytes `>= 0x80`, and escaped values over
+4096 bytes keep the `awk` escaping path.
 bash 3.2, macOS's `/bin/sh`, and ksh93 on macOS match a bracket range such
-as `[0-9]` in a `case` pattern by locale collation, so under a UTF-8 locale
-zxfer's digit checks accept some non-ASCII characters (see
-[../KNOWN_ISSUES.md](../KNOWN_ISSUES.md)); dash, bash 5 and zsh compare code
-points. The test tooling spells out its character lists instead.
+as `[0-9]` in a `case` pattern by locale collation under UTF-8, whereas dash,
+bash 5 and zsh compare code points; both `src/` and `tests/` spell out explicit
+ASCII character lists (`[0123456789]`) instead.
+FreeBSD `/bin/sh` ignores an unexported `LC_ALL=C` assignment when `LANG` is
+exported in the environment, so in-shell byte-length and `[[:print:]]` scopes
+export `LC_ALL` for the builtin-only check and restore or unset it before any
+external command runs. FreeBSD `/bin/sh` also aborts a non-interactive shell on
+a failed redirection attached directly to a shell function, so file-backed
+stderr capture pre-opens the target path with the regular builtin `printf`
+before redirecting the role runner.
+Dynamic AWK inputs — including `-x` exclude patterns in
+`ZXFER_SNAPSHOT_RECORD_AWK` — travel through exported `ENVIRON[...]` entries
+rather than `awk -v` so regex backslash escapes (such as `\.`) stay literal
+across BSD, illumos, and GNU `awk`.
+Background process-group teardown trims leading and trailing spaces and tabs
+from `LC_ALL=C ps -o pgid=` output before numeric comparison, preserves any
+pre-existing `set -m` shell option around monitor-mode spawns, and refreshes
+shell child-table zombies with `command jobs` before checking liveness with
+`kill -0`.
+Recursive snapshot discovery intentionally lists only fast-stat properties
+(`zfs list -Hr -o name,guid -t snapshot`) even under `-d`: in OpenZFS,
+requesting non-fast properties such as `creation` disables `ZFS_ITER_SIMPLE` /
+`dsl_dataset_fast_stat()` and forces per-snapshot ZAP property reads across
+the entire destination tree even on no-ops. Creation times are queried lazily
+via batched `zfs get -H -o name,value -p creation` for the deletion candidates
+and the last common snapshot, when present. Only `-g` preflight combines
+requests for multiple datasets.
 Pre-OpenZFS 2.0 behavior, Solaris Express-era property profiles, and older
 backup metadata layouts are intentionally outside the supported platform
 surface.
@@ -59,11 +80,18 @@ supports these host environments:
 Native Windows PowerShell or `cmd.exe` orchestration is intentionally not part
 of the supported host surface.
 
-Current guest targets for the VM matrix are:
+The [local QEMU matrix](../tests/vm/guest_manifest.tsv) uses the
+[Ubuntu 26.10 server cloud images](https://cloud-images.ubuntu.com/releases/stonking/release/).
+The [unit](../.github/workflows/tests.yml) and
+[integration](../.github/workflows/integration.yml) workflows use
+[GitHub-hosted Ubuntu 26.04 runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+FreeBSD uses a ZFS root in both environments.
 
-- Ubuntu 26.04
-- FreeBSD 15.1
-- OmniOS r151058
+| Guest | Local QEMU matrix | GitHub Actions |
+| --- | --- | --- |
+| Ubuntu | 26.10 | 26.04 |
+| FreeBSD | 15.2 | 15.2 |
+| OmniOS | r151060 | r151060 |
 
 The local runner prefers the guest architecture that best matches the host. On
 Linux `amd64` hosts with KVM, and on Intel macOS hosts, the matrix uses the
@@ -123,9 +151,11 @@ whatever `command -v` would report on the host shell.
 Both secure-PATH inputs are rejected in full if they contain a tab, carriage
 return, or line feed; resolved local and remote helper paths must satisfy the
 same byte-shape rule. `ZXFER_BACKUP_DIR` is likewise rejected before any path
-derivation if it contains one of those three bytes. This validation happens
-before readable remote programs are converted to their one-line transport
-form, so login-shell compatibility cannot translate configured path bytes.
+derivation if it contains one of those three bytes, is not an absolute
+non-root path, or contains `.` or `..` path components; trailing slashes are
+stripped once during validation. This validation happens before readable remote
+programs are converted to their one-line transport form, so login-shell
+compatibility cannot translate configured path bytes.
 
 ## Path Checks
 
@@ -144,9 +174,15 @@ on every platform, so a backup metadata file or `ZXFER_ERROR_LOG` that is
 root under a set-group-ID `TMPDIR` (mode 2700) is accepted. The
 `ZXFER_ERROR_LOG` link-count check uses field 3 of the same `ls -ldin` record
 as its owner and mode checks; newly created logs get a fresh mode read after
-`chmod`. Local backup files likewise share one owner/mode read. The
-remote backup programs read the owner from field 3 of `ls -ldn` on the
-remote host.
+`chmod`. Local backup files likewise share one owner/mode read. Both local
+`zxfer_ensure_local_backup_dir` and the remote backup directory prep builder
+(`zxfer_build_remote_backup_dir_prepare_cmd`) strip trailing slashes and refuse
+empty paths, the filesystem root, and `.`/`..` path components before any
+filesystem check or remote rendering; both then reject a target symlink
+(`[ -L ]`, including stripped top-level symlinks such as macOS `/tmp/` or
+`/var/`). Before `chmod 700`, the local check reads the owner UID from
+field 4 of `ls -ldin`. The remote check uses field 3 of `ls -ldn`, which
+omits the inode.
 
 ## Remote Hosts
 
@@ -160,7 +196,10 @@ matters especially when:
   writes for `-k` use `cat` on the target, and `-k` over `-O` lists the
   origin's backup storage directories once per run, with `find` when the
   source dataset already has a storage directory there, and reads each
-  forwarded alias found there with the origin's `cat`
+  forwarded alias found there with the origin's `cat` (when `g_cmd_cat` is not
+  pre-resolved, the remote read prelude checks `cat` in the secure `PATH` and
+  exits `99` so missing remote `cat` is reported as a `dependency` failure
+  rather than a transport error)
 - `-j` uses explicit per-dataset source discovery on the executing origin host
   in the changed-source/full discovery path whenever `jobs > 1`. The clean
   recursive no-op proof uses one recursive `name,guid` source stream and never
@@ -191,9 +230,10 @@ matters especially when:
 
 Current releases keep ssh control sockets and remote capability state
 strictly per-run. Each invocation creates its own short `ssh-<role>.sock`
-path under the private 0700 temp root (or, when a long `TMPDIR` would push
-that path past the `sun_path` limit, in a private `zxfer.ssh.XXXXXX`
-directory under the default temp root) and opens the master before its
+path under the private 0700 temp root (or, when a long or multibyte `TMPDIR`
+would push that path past the 104-byte `sun_path` limit measured under
+`LC_ALL=C`, in a private `zxfer.ssh.XXXXXX` directory under the default temp
+root) and opens the master before its
 first remote command, reuses that socket only for its own remote commands
 (a `-T` spec equal to the `-O` spec shares the origin master), and closes it
 before removing the temp root and that directory. There are no
@@ -209,12 +249,14 @@ backup-metadata guard/staging scripts run, so their auxiliary lookups
 Capability probes and secure remote-backup directory/write/read and
 storage-listing protocols are maintained as readable multiline POSIX `sh`
 programs and pinned by focused golden tests. At the SSH boundary zxfer retains the established rendering for
-short, single-line scripts. Long or multiline scripts are split into bounded,
-quoted positional arguments on one physical login-shell command line; a fixed
-POSIX `sh` bootstrap reassembles the original bytes before an explicit
-`sh -c`. This keeps every word below the illumos csh lexical limit while
-preserving the program, standard input, exit status, and protocol fields on
-remote accounts whose login shell is csh or tcsh.
+short, single-line scripts. Long or multiline scripts — and remote `zfs`
+commands with a newline or any single rendered argument exceeding 768 bytes
+(measured under `LC_ALL=C`) — are split into bounded, quoted positional
+arguments on one physical login-shell command line; a fixed POSIX `sh`
+bootstrap reassembles the original bytes before an explicit `sh -c`. This keeps
+every word below the illumos csh 1020-byte lexical limit while preserving the
+program, standard input, exit status, and protocol fields on remote accounts
+whose login shell is csh or tcsh.
 
 Remote target (`-T`) destination discovery runs no target-side script. Like
 every other destination `zfs` command, each discovery listing (the
@@ -246,11 +288,16 @@ because illumos lacks it. A property read alone passes its name after `--`
 (`zfs get -H[p]o property,value,source -- PROP DS`), since user property names
 may start with `-`. OpenZFS 2.4.1 (Ubuntu) and 2.4.2 (FreeBSD) accept it, and
 illumos `zfs get` also parses its options with getopt, which the OmniOS lane
-has yet to confirm. `zfs set` and `zfs inherit` do not get `--` (see
-`KNOWN_ISSUES.md`). A lone read of a user property removed since the name list
+has yet to confirm. `zfs inherit` passes `--` before dash-leading (`-*`)
+property names; `zfs set` does not (see `KNOWN_ISSUES.md`). A lone read of a user property removed since the name list
 prints `PROP<TAB>-<TAB>-` and exits 0 on OpenZFS 2.4.1 (Ubuntu) and FreeBSD,
 and zxfer leaves such a property out; `hostile_property_record_shaped_value_test`
 checks that answer, which the OmniOS lane has yet to confirm.
+Batch property planning (`ZXFER_PROPERTY_PLAN_AWK` in batch mode) opens and closes each
+prefetched row file and per-dataset plan file sequentially with checked
+`close()` calls (at most one open file descriptor at a time for illumos/BSD
+`awk` FD limits) inside a command substitution with `umask 077` so `0600` plan
+files are created without mutating the parent shell's `umask`.
 
 zxfer-managed ssh transports pass `BatchMode=yes` and
 `StrictHostKeyChecking=yes` by default. `ZXFER_SSH_BATCH_MODE` and

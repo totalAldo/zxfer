@@ -2,7 +2,7 @@
 # BSD HEADER START
 # This file is part of zxfer project.
 
-# Copyright (c) 2024-2026 Aldo Gonzalez
+# Copyright (c) 2024-2027 Aldo Gonzalez
 # Copyright (c) 2013-2019 Allan Jude <allanjude@freebsd.org>
 # Copyright (c) 2010,2011 Ivan Nash Dreckman
 # Copyright (c) 2007,2008 Constantin Gonzalez
@@ -37,18 +37,17 @@
 ################################################################################
 
 # Module contract:
-# owns globals: g_backup_storage_root (validated once per session), the
-#   buffered -k rows in g_backup_file_contents ("<source-relative path>TAB
-#   <properties>" lines), the -e roots and row index
-#   (g_zxfer_backup_restore_*), the forwarded
-#   provenance memo g_zxfer_backup_forwarded_*, reusable read staging
-#   g_zxfer_backup_read_file, and the checked g_zxfer_backup_view_result.
-#   Row lookups publish g_zxfer_property_row_payload_result;
-#   dry-run previews publish quoting's g_zxfer_shell_command_result directly.
+# owns globals: validated g_backup_storage_root, buffered -k rows in
+#   g_backup_file_contents, the -e restore view (g_zxfer_backup_restore_*),
+#   -k alias memo (g_zxfer_backup_forwarded_*), staged read file, path and
+#   key results. Lookups use property state's g_zxfer_property_row_payload_result.
+# mutates caches: replace the restore view each pass and retain alias rows
+#   in independent private directories for the session.
 # reads globals: backup options, source and destination roots, -O/-T host
-#   specs, g_zxfer_secure_path, path-security helpers, the ssh transport, and
-#   the property state module's row writer and reader. Each metadata view
-#   owns a private directory, independent of per-pass property tables.
+#   specs, g_zxfer_secure_path, g_zxfer_run_tmp_root, path-security helpers,
+#   the ssh transport, and the property state module's row writer and reader.
+#   Each metadata view owns a private directory, independent of per-pass
+#   property tables.
 # returns via stdout: metadata filenames, validated write-buffer rows, and
 #   rendered remote sh programs. Read payloads stay in private row files.
 #
@@ -65,7 +64,8 @@
 # file). Each rename is atomic; the pair is not a crash-atomic transaction.
 #
 # Protections, enforced locally and in the rendered remote programs: an
-# absolute single-line ZXFER_BACKUP_DIR; no symlinked path component (a
+# absolute single-line non-root ZXFER_BACKUP_DIR without '.'/'..' components;
+# no symlinked path component (a
 # symlink directly under / such as macOS /var is trusted since only root can
 # create entries there); directories 0700 and owned by root or the effective
 # uid; files written 0600 and read only when they are regular 0600 files with
@@ -79,7 +79,8 @@ ZXFER_BACKUP_METADATA_HEADER_LINE="#zxfer property backup file"
 ZXFER_BACKUP_METADATA_FORMAT_VERSION="2"
 # Lookup statuses, one vocabulary for the file check, the candidate lookup,
 # the forwarded rows and the -e row lookup (the messages are in
-# zxfer_throw_backup_candidate_failure and zxfer_transfer_properties):
+# zxfer_throw_backup_candidate_failure and
+# zxfer_require_restored_backup_properties):
 #   0  one row for the dataset pair      6  header missing or not first
 #   1  no metadata file                  7  unsupported #format_version
 #   3  the pair does not resolve         8  valid file, no row for the pair
@@ -104,19 +105,206 @@ function validate_properties(properties, item_count, i, field_count) {
 	return 1
 }'
 
+# Single-pass metadata validator, index builder, and row-store writer; runs
+# behind ZXFER_PROPERTY_AWK_LIB and ZXFER_BACKUP_METADATA_PROPERTIES_AWK.
+# Expected roots and optional alias root arrive via ENVIRON[...] so backslashes
+# in dataset names stay literal. When ZXFER_AWK_ROW_DIR is set, the first row
+# of each key is written to r1..rN in the same pass; leaving ZXFER_AWK_ROW_DIR
+# empty validates without writing so format errors retain priority over
+# row-directory allocation failures.
+# shellcheck disable=SC2016  # awk program should see literal field references.
+ZXFER_BACKUP_METADATA_VALIDATE_AWK='
+BEGIN {
+	expected_source = ENVIRON["ZXFER_AWK_EXPECTED_SOURCE"]
+	expected_destination = ENVIRON["ZXFER_AWK_EXPECTED_DESTINATION"]
+	alias_root = ENVIRON["ZXFER_AWK_ALIAS_ROOT"]
+	row_dir = ENVIRON["ZXFER_AWK_ROW_DIR"]
+}
+function relative_path(root, dataset, prefix) {
+	if (root == "" || dataset == "")
+		return ""
+	if (dataset == root)
+		return "."
+	prefix = root "/"
+	if (substr(dataset, 1, length(prefix)) == prefix)
+		return substr(dataset, length(prefix) + 1)
+	return "__ZXFER_NO_MATCH__"
+}
+# An "exit" in a rule still runs END, which checks write_pending and
+# format_status first.
+NR == 1 {
+	if ($0 != expected_header) {
+		format_status = 6
+		exit
+	}
+	next
+}
+$0 == expected_header {
+	format_status = 6
+	exit
+}
+index($0, "#format_version:") == 1 {
+	if (format_seen || substr($0, length("#format_version:") + 1) != expected_format_version) {
+		format_status = 7
+		exit
+	}
+	format_seen = 1
+	next
+}
+{
+	if (index($0, "#source_root:") == 1) {
+		source_root_count++
+		source_root = substr($0, length("#source_root:") + 1)
+		next
+	}
+	if (index($0, "#destination_root:") == 1) {
+		destination_root_count++
+		destination_root = substr($0, length("#destination_root:") + 1)
+		next
+	}
+	if ($0 == "" || substr($0, 1, 1) == "#")
+		next
+	# A row before #format_version reads as a file without the header.
+	if (!format_seen) {
+		format_status = 6
+		exit
+	}
+
+	tab = index($0, "\t")
+	if (tab <= 0) {
+		malformed_count++
+		next
+	}
+	row_key = substr($0, 1, tab - 1)
+	props = substr($0, tab + 1)
+	if (row_key == "" || row_key ~ /^\// || row_key ~ /\/$/ || !validate_properties(props)) {
+		malformed_count++
+		next
+	}
+	if (!(row_key in row_count)) {
+		keys[++key_count] = row_key
+		if (row_dir != "" && !malformed_count) {
+			write_pending = 1
+			store_row(props)
+			write_pending = 0
+		}
+	}
+	row_count[row_key]++
+}
+END {
+	if (write_pending)
+		exit 5
+	if (NR == 0)
+		exit 6
+	if (format_status)
+		exit format_status
+	if (!format_seen)
+		exit 7
+	if (source_root_count != 1 || destination_root_count != 1 || source_root == "" || destination_root == "")
+		exit 4
+	expected_source_key = relative_path(source_root, expected_source)
+	expected_destination_key = relative_path(destination_root, expected_destination)
+	if (expected_source_key == "" || expected_destination_key == "" ||
+		expected_source_key == "__ZXFER_NO_MATCH__" ||
+		expected_destination_key == "__ZXFER_NO_MATCH__" ||
+		expected_source_key != expected_destination_key)
+		exit 3
+	if (malformed_count > 0)
+		exit 4
+	if (row_count[expected_source_key] > 1)
+		exit 9
+	print source_root
+	print destination_root
+	for (i = 1; i <= key_count; i++) {
+		row = (row_count[keys[i]] > 1) ? "-" : ("r" i)
+		if (alias_root == "")
+			print row "\t" keys[i]
+		else {
+			dataset = (keys[i] == ".") ? source_root : (source_root "/" keys[i])
+			print row "\t" alias_root "@" dataset
+		}
+	}
+	exit (row_count[expected_source_key] == 0) ? 8 : 0
+}'
+
+# Purpose: Normalize a backup directory path and check its lexical safety.
+# Usage: zxfer_validate_backup_dir_path PATH [dir|root]; strips trailing
+# slashes into g_zxfer_stripped_path_result and refuses empty paths, the
+# filesystem root, and '.'/'..' components with the operator message in
+# g_zxfer_backup_dir_error_result. When KIND is "root" (for ZXFER_BACKUP_DIR),
+# also requires a single-line absolute path.
+zxfer_validate_backup_dir_path() {
+	g_zxfer_backup_dir_error_result=""
+	g_zxfer_stripped_path_result=""
+	l_validate_dir_input=$1
+	l_validate_dir_kind=${2:-dir}
+	if [ "$l_validate_dir_kind" = root ]; then
+		zxfer_value_is_single_line "$l_validate_dir_input" || {
+			g_zxfer_backup_dir_error_result="Refusing to use ZXFER_BACKUP_DIR because the backup metadata root must be a single-line absolute path without control whitespace."
+			return 1
+		}
+		case $l_validate_dir_input in
+		/*) ;;
+		*)
+			g_zxfer_backup_dir_error_result="Refusing to use backup metadata root \"$l_validate_dir_input\" because ZXFER_BACKUP_DIR must be an absolute path."
+			return 1
+			;;
+		esac
+	fi
+	zxfer_strip_trailing_slashes "$l_validate_dir_input"
+	case $g_zxfer_stripped_path_result in
+	'')
+		g_zxfer_backup_dir_error_result="Refusing to use empty backup directory."
+		g_zxfer_stripped_path_result=""
+		return 1
+		;;
+	*[!/]*) ;;
+	*)
+		if [ "$l_validate_dir_kind" = root ]; then
+			g_zxfer_backup_dir_error_result="Refusing to use backup metadata root \"$l_validate_dir_input\" because ZXFER_BACKUP_DIR must not be the filesystem root."
+		else
+			g_zxfer_backup_dir_error_result="Refusing to use backup directory $l_validate_dir_input because it must not be the filesystem root."
+		fi
+		g_zxfer_stripped_path_result=""
+		return 1
+		;;
+	esac
+	if zxfer_path_has_dot_component "$g_zxfer_stripped_path_result"; then
+		if [ "$l_validate_dir_kind" = root ]; then
+			g_zxfer_backup_dir_error_result="Refusing to use backup metadata root \"$l_validate_dir_input\" because ZXFER_BACKUP_DIR must not contain '.' or '..' path components."
+		else
+			g_zxfer_backup_dir_error_result="Refusing to use backup directory $l_validate_dir_input because it must not contain '.' or '..' path components."
+		fi
+		g_zxfer_stripped_path_result=""
+		return 1
+	fi
+}
+
 # Purpose: Validate ZXFER_BACKUP_DIR (default /var/db/zxfer) once per session
 # into g_backup_storage_root, ignoring any inherited internal value.
 # Usage: zxfer_init_backup_storage_root, from session bootstrap; throws unless
-# the root is a single-line absolute path. A dataset's storage directory is
+# the root is a single-line absolute non-root path without '.' or '..'
+# components, and strips trailing slashes. A dataset's storage directory is
 # "$g_backup_storage_root/<dataset>".
 zxfer_init_backup_storage_root() {
-	l_init_backup_root=${ZXFER_BACKUP_DIR:-/var/db/zxfer}
-	zxfer_value_is_single_line "$l_init_backup_root" ||
-		zxfer_throw_error "Refusing to use ZXFER_BACKUP_DIR because the backup metadata root must be a single-line absolute path without control whitespace."
-	case $l_init_backup_root in
-	/*) g_backup_storage_root=$l_init_backup_root ;;
-	*) zxfer_throw_error "Refusing to use backup metadata root \"$l_init_backup_root\" because ZXFER_BACKUP_DIR must be an absolute path." ;;
-	esac
+	zxfer_validate_backup_dir_path "${ZXFER_BACKUP_DIR:-/var/db/zxfer}" root ||
+		zxfer_throw_error "$g_zxfer_backup_dir_error_result"
+	g_backup_storage_root=$g_zxfer_stripped_path_result
+}
+
+# Purpose: Discard a previous lookup before reading a candidate. Alias reads
+# never invalidate the separate restore view or the memo of earlier aliases.
+# Usage: zxfer_clear_backup_view [ALIAS_ROOT]
+zxfer_clear_backup_view() {
+	if [ -n "${1:-}" ]; then
+		g_zxfer_backup_forwarded_alias_dir=""
+		g_zxfer_backup_forwarded_alias_path=""
+	else
+		g_zxfer_backup_restore_index=""
+		g_zxfer_backup_restore_source_root=""
+		g_zxfer_backup_restore_destination_root=""
+		g_zxfer_backup_restore_row_dir=""
+	fi
 }
 
 # Purpose: Reset the buffered rows, restore cache, forwarded memo, and result
@@ -124,16 +312,14 @@ zxfer_init_backup_storage_root() {
 # Usage: zxfer_reset_backup_metadata_state, from session bootstrap.
 zxfer_reset_backup_metadata_state() {
 	g_backup_file_contents=""
-	g_zxfer_backup_restore_index=""
-	g_zxfer_backup_restore_source_root=""
-	g_zxfer_backup_restore_destination_root=""
-	g_zxfer_backup_restore_row_dir=""
+	g_zxfer_backup_dir_error_result=""
+	g_zxfer_backup_relative_key_result=""
 	g_zxfer_backup_read_file=""
 	g_zxfer_backup_restore_candidate_path_result=""
-	g_zxfer_backup_view_result=""
+	zxfer_clear_backup_view
+	zxfer_clear_backup_view alias
 	g_zxfer_backup_forwarded_roots=""
 	g_zxfer_backup_forwarded_rows=""
-	g_zxfer_backup_forwarded_properties=""
 	g_zxfer_backup_forwarded_listed=0
 	g_zxfer_backup_forwarded_listing=""
 }
@@ -192,8 +378,7 @@ END {
 # malformed row.
 zxfer_validate_backup_metadata_record_list() {
 	# shellcheck disable=SC2016  # awk program should see literal field references.
-	printf '%s\n' "$1" |
-		"${g_cmd_awk:-awk}" "$ZXFER_BACKUP_METADATA_PROPERTIES_AWK"'
+	"${g_cmd_awk:-awk}" "$ZXFER_BACKUP_METADATA_PROPERTIES_AWK"'
 {
 	if ($0 == "")
 		next
@@ -215,31 +400,33 @@ END {
 	if (!row_count) print ""
 	for (i = 1; i <= row_count; i++)
 		print row_keys[i] "\t" row_properties[row_keys[i]]
-}' || return 1
+}' <<EOF || return 1
+$1
+EOF
+}
+
+# Purpose: Map DATASET to "." or its relative path below ROOT.
+# Usage: zxfer_get_backup_relative_key ROOT DATASET; publishes
+# g_zxfer_backup_relative_key_result, or returns 1 when DATASET lies outside
+# ROOT.
+zxfer_get_backup_relative_key() {
+	g_zxfer_backup_relative_key_result=""
+	[ -n "$1" ] || return 1
+	case $2 in
+	"$1") g_zxfer_backup_relative_key_result=. ;;
+	"$1"/?*) g_zxfer_backup_relative_key_result=${2#"$1"/} ;;
+	*) return 1 ;;
+	esac
 }
 
 # Purpose: Append one source-root-relative row to the in-memory buffer.
 # Usage: Called by the capture helper (and directly by tests). Duplicate keys
 # are legitimate transient state; they collapse at the write boundary.
 zxfer_append_backup_metadata_record() {
-	l_append_metadata_source=$1
-	l_append_metadata_properties=$2
-	l_append_metadata_root=${g_initial_source:-$l_append_metadata_source}
-
-	if [ "$l_append_metadata_source" = "$l_append_metadata_root" ]; then
-		l_append_metadata_key=.
-	else
-		case "$l_append_metadata_source" in
-		"$l_append_metadata_root"/*)
-			l_append_metadata_key=${l_append_metadata_source#"$l_append_metadata_root"/}
-			;;
-		*)
-			zxfer_throw_error "Backup metadata source dataset [$l_append_metadata_source] is outside source root [$l_append_metadata_root]."
-			;;
-		esac
-	fi
-	g_backup_file_contents="${g_backup_file_contents:+$g_backup_file_contents
-}$l_append_metadata_key	$l_append_metadata_properties"
+	l_append_metadata_root=${g_initial_source:-$1}
+	zxfer_get_backup_relative_key "$l_append_metadata_root" "$1" ||
+		zxfer_throw_error "Backup metadata source dataset [$1] is outside source root [$l_append_metadata_root]."
+	g_backup_file_contents="${g_backup_file_contents:+$g_backup_file_contents$ZXFER_LF}$g_zxfer_backup_relative_key_result$ZXFER_TAB$2"
 }
 
 # Purpose: Buffer the backup row of a dataset whose property pass succeeded.
@@ -251,7 +438,7 @@ zxfer_capture_backup_metadata_for_completed_transfer() {
 	[ "${g_option_k_backup_property_mode:-0}" -eq 1 ] || return 0
 
 	if zxfer_resolve_forwarded_backup_metadata "$1"; then
-		zxfer_append_backup_metadata_record "$1" "$g_zxfer_backup_forwarded_properties"
+		zxfer_append_backup_metadata_record "$1" "$g_zxfer_property_row_payload_result"
 	else
 		zxfer_append_backup_metadata_record "$1" "$2"
 	fi
@@ -260,18 +447,16 @@ zxfer_capture_backup_metadata_for_completed_transfer() {
 # Purpose: Find the forwarded provenance row of one dataset: the nearest
 # alias at or above it that has a row for it wins.
 # Usage: zxfer_resolve_forwarded_backup_metadata DATASET; returns 0 with the
-# row in g_zxfer_backup_forwarded_properties, 1 when no alias has one. A
+# row in g_zxfer_property_row_payload_result, 1 when no alias has one. A
 # duplicate row fails closed.
 zxfer_resolve_forwarded_backup_metadata() {
-	g_zxfer_backup_forwarded_properties=""
+	g_zxfer_property_row_payload_result=""
 	l_forwarded_root=$1
 	while :; do
-		l_forwarded_key=$l_forwarded_root$ZXFER_TAB$1$ZXFER_TAB
-		if zxfer_load_forwarded_backup_alias "$l_forwarded_root"; then
-			# An alias without a row for the dataset lets the walk go on.
-			case $ZXFER_LF$g_zxfer_backup_forwarded_rows in
-			*"$ZXFER_LF$l_forwarded_key"*) break ;;
-			esac
+		if zxfer_load_forwarded_backup_alias "$l_forwarded_root" &&
+			zxfer_find_property_row "$ZXFER_LF$g_zxfer_backup_forwarded_rows$ZXFER_LF" \
+				"$l_forwarded_root@$1"; then
+			break
 		fi
 		case $l_forwarded_root in
 		*/*) l_forwarded_root=${l_forwarded_root%/*} ;;
@@ -279,60 +464,32 @@ zxfer_resolve_forwarded_backup_metadata() {
 		esac
 	done
 
-	# Split each compact memo once, as the property index reader does.
-	# Trimming a whole index at a key costs bash the square of its length.
-	# Keep DATASET as the first argument for diagnostics after either split.
-	zxfer_split_begin "$ZXFER_LF"
-	# shellcheck disable=SC2086  # Intentional line splitting, globbing disabled.
-	set -- "$1" $g_zxfer_backup_forwarded_rows
-	zxfer_split_end
-	for l_forwarded_row; do
-		case $l_forwarded_row in
-		"$l_forwarded_key"*)
-			l_forwarded_row=${l_forwarded_row#"$l_forwarded_key"}
-			break
-			;;
-		esac
-	done
-	zxfer_split_begin "$ZXFER_LF"
-	# shellcheck disable=SC2086  # Intentional line splitting, globbing disabled.
-	set -- "$1" $g_zxfer_backup_forwarded_roots
-	zxfer_split_end
-	for l_forwarded_path; do
-		case $l_forwarded_path in
-		"$l_forwarded_root$ZXFER_TAB"*)
-			l_forwarded_path=${l_forwarded_path#"$l_forwarded_root$ZXFER_TAB"}
-			break
-			;;
-		esac
-	done
 	l_forwarded_status=9
-	if [ "$l_forwarded_row" != - ]; then
-		if zxfer_read_property_row "$l_forwarded_row" "${l_forwarded_path#*"$ZXFER_TAB"}"; then
-			g_zxfer_backup_forwarded_properties=$g_zxfer_property_row_payload_result
-			return 0
-		fi
+	if [ "$g_zxfer_property_row_result" != - ]; then
+		zxfer_read_property_row "$g_zxfer_property_row_result" \
+			"$g_zxfer_backup_forwarded_alias_dir" && return 0
 		l_forwarded_status=5
 	fi
-	zxfer_throw_backup_candidate_failure "$l_forwarded_status" "${l_forwarded_path%%"$ZXFER_TAB"*}" \
-		"$1" "Forwarded backup property file"
+	zxfer_throw_backup_candidate_failure "$l_forwarded_status" \
+		"$g_zxfer_backup_forwarded_alias_path" "$1" "Forwarded backup property file"
 }
 
 # Purpose: Load ROOT's forwarded alias (the file keyed by ROOT/ROOT on the
 # source side, -O host or local) into the run's memo, once per run.
 # Usage: zxfer_load_forwarded_backup_alias ROOT; returns 0 when ROOT has an
-# alias, 1 when it has none. Every root looked up is remembered in
-# g_zxfer_backup_forwarded_roots ("ROOT<TAB>ALIAS_PATH<TAB>ROW_DIRECTORY"
-# lines, or "ROOT<TAB>" without an alias), and every alias's row references
-# in g_zxfer_backup_forwarded_rows ("ROOT<TAB>DATASET<TAB>ROW" lines,
-# ROW is "-" for a dataset with more than one row), so each root is
-# read at most once. A root without a storage directory is ruled out without
-# a read; an unreadable or invalid alias fails closed.
+# alias (publishing g_zxfer_backup_forwarded_alias_dir and _path), 1 when it
+# has none. Both g_zxfer_backup_forwarded_roots ("LEAF<CR>PATH<TAB>ROOT" or
+# "-<TAB>ROOT", where LEAF lives under g_zxfer_run_tmp_root) and
+# g_zxfer_backup_forwarded_rows ("ROW<TAB>ROOT@DATASET") use the shared
+# zxfer_find_property_row index layout.
 zxfer_load_forwarded_backup_alias() {
-	case $ZXFER_LF$g_zxfer_backup_forwarded_roots$ZXFER_LF in
-	*"$ZXFER_LF$1$ZXFER_TAB$ZXFER_LF"*) return 1 ;;
-	*"$ZXFER_LF$1$ZXFER_TAB"*) return 0 ;;
-	esac
+	zxfer_clear_backup_view "$1"
+	if zxfer_find_property_row "$ZXFER_LF$g_zxfer_backup_forwarded_roots$ZXFER_LF" "$1"; then
+		[ "$g_zxfer_property_row_result" != - ] || return 1
+		g_zxfer_backup_forwarded_alias_dir=$g_zxfer_run_tmp_root/${g_zxfer_property_row_result%%"$ZXFER_CR"*}
+		g_zxfer_backup_forwarded_alias_path=${g_zxfer_property_row_result#*"$ZXFER_CR"}
+		return 0
+	fi
 
 	l_alias_dir=$g_backup_storage_root/$1
 	l_alias_status=1
@@ -347,8 +504,7 @@ zxfer_load_forwarded_backup_alias() {
 		l_alias_status=0
 	fi
 	if [ "$l_alias_status" -eq 0 ]; then
-		zxfer_try_backup_restore_candidate "$l_alias_dir" "$1" "$1" "$1" "$1" \
-			"$g_option_O_origin_host" source "$1"
+		zxfer_try_backup_restore_candidate alias "$1"
 		l_alias_status=$?
 	fi
 	l_alias_path=$g_zxfer_backup_restore_candidate_path_result
@@ -357,20 +513,14 @@ zxfer_load_forwarded_backup_alias() {
 	case $l_alias_status in
 	0 | 8) ;;
 	1)
-		g_zxfer_backup_forwarded_roots=${g_zxfer_backup_forwarded_roots:+$g_zxfer_backup_forwarded_roots$ZXFER_LF}$1$ZXFER_TAB
+		g_zxfer_backup_forwarded_roots=${g_zxfer_backup_forwarded_roots:+$g_zxfer_backup_forwarded_roots$ZXFER_LF}-$ZXFER_TAB$1
 		return 1
 		;;
 	*) zxfer_throw_backup_candidate_failure "$l_alias_status" "$l_alias_path" "$1" "Forwarded backup property file" ;;
 	esac
 
-	# The same validated view serves -e and forwarding. Its private directory
-	# survives property-pass resets; the memo holds row names, not payloads.
-	l_alias_dir=${g_zxfer_backup_view_result%%"$ZXFER_LF"*}
-	l_alias_rows=${g_zxfer_backup_view_result#*"$ZXFER_LF"}
-	l_alias_rows=${l_alias_rows#*"$ZXFER_LF"}
-	l_alias_rows=${l_alias_rows#*"$ZXFER_LF"}
-	g_zxfer_backup_forwarded_rows=${g_zxfer_backup_forwarded_rows:+$g_zxfer_backup_forwarded_rows$ZXFER_LF}$l_alias_rows
-	g_zxfer_backup_forwarded_roots=${g_zxfer_backup_forwarded_roots:+$g_zxfer_backup_forwarded_roots$ZXFER_LF}$1$ZXFER_TAB$l_alias_path$ZXFER_TAB$l_alias_dir
+	g_zxfer_backup_forwarded_roots=${g_zxfer_backup_forwarded_roots:+$g_zxfer_backup_forwarded_roots$ZXFER_LF}${g_zxfer_backup_forwarded_alias_dir##*/}$ZXFER_CR$l_alias_path$ZXFER_TAB$1
+	g_zxfer_backup_forwarded_alias_path=$l_alias_path
 	zxfer_echoV "Forwarding backup provenance from $l_alias_path"
 	return 0
 }
@@ -385,11 +535,9 @@ zxfer_list_remote_backup_storage_dirs() {
 	l_listing_script=$(zxfer_build_remote_backup_storage_listing_cmd \
 		"$g_initial_source" "$g_option_O_origin_host") ||
 		zxfer_throw_error "Failed to render the backup metadata listing for $g_option_O_origin_host." "$?"
-	zxfer_run_remote_backup_script "$g_option_O_origin_host" "$l_listing_script" source \
+	if ! zxfer_run_remote_backup_script "$g_option_O_origin_host" "$l_listing_script" source \
 		"listing backup metadata under $g_backup_storage_root/$g_initial_source" \
-		backup-metadata '9[27]'
-	l_listing_status=$?
-	if [ "$l_listing_status" -ne 0 ]; then
+		backup-metadata '9[27]'; then
 		zxfer_emit_remote_probe_failure_message >&2
 		zxfer_throw_error "Failed to list backup metadata under $g_backup_storage_root/$g_initial_source on $g_option_O_origin_host."
 	fi
@@ -397,50 +545,59 @@ zxfer_list_remote_backup_storage_dirs() {
 	g_zxfer_backup_forwarded_listed=1
 }
 
-# Purpose: Try the current and then the retired cksum-keyed filename for one
-# source/destination pair and validate what is found.
-# Usage: zxfer_try_backup_restore_candidate DIR FILENAME_SOURCE
-# FILENAME_DESTINATION EXPECTED_SOURCE EXPECTED_DESTINATION [HOST]
-# [PROFILE_SIDE] [ALIAS_ROOT]. Returns 0 with a checked view, or 8 when the
-# pair has no row (aliases still publish a view on 8). The view is in
-# g_zxfer_backup_view_result. Returns 1 when neither file exists; the file check's 3, 4, 6, 7 or 9; 5 for a read failure or any
-# other check status; 11 when no filename can be derived. The path examined
-# last is published in g_zxfer_backup_restore_candidate_path_result for error
-# messages.
+# Purpose: Read and validate backup metadata on the source side. Try the
+# retired cksum-keyed filename only when the current file is absent.
+# Usage: zxfer_try_backup_restore_candidate restore|alias SOURCE_ROOT
+# Restore keys the filename by the CLI destination and validates rows against
+# the mapped destination. An alias uses SOURCE_ROOT for both ends of the pair.
+# Returns 0 with a checked view, or 8 if the pair has no row (aliases still
+# publish a view on 8). Other statuses follow the module's lookup vocabulary.
+# Publishes the restore or alias view and the path for diagnostics in
+# g_zxfer_backup_restore_candidate_path_result.
 zxfer_try_backup_restore_candidate() {
 	g_zxfer_backup_restore_candidate_path_result=""
-	g_zxfer_backup_view_result=""
+	l_candidate_source=$2
+	case $1 in
+	restore)
+		l_candidate_filename_destination=$g_destination
+		zxfer_map_destination_dataset "$l_candidate_source"
+		l_candidate_expected_destination=$g_zxfer_destination_dataset_result
+		l_candidate_alias_root=""
+		;;
+	alias)
+		l_candidate_filename_destination=$l_candidate_source
+		l_candidate_expected_destination=$l_candidate_source
+		l_candidate_alias_root=$l_candidate_source
+		;;
+	*) return 5 ;;
+	esac
 
+	zxfer_clear_backup_view "$l_candidate_alias_root"
 	for l_candidate_kind in current legacy; do
 		if ! l_candidate_name=$(zxfer_get_backup_metadata_filename \
-			"$2" "$3" "$l_candidate_kind"); then
+			"$l_candidate_source" "$l_candidate_filename_destination" "$l_candidate_kind"); then
 			[ "$l_candidate_kind" = legacy ] || return 11
 			break
 		fi
-		l_candidate_path=$1/$l_candidate_name
+		l_candidate_path=$g_backup_storage_root/$l_candidate_source/$l_candidate_name
 		if [ "$l_candidate_kind" = current ]; then
 			g_zxfer_backup_restore_candidate_path_result=$l_candidate_path
 			zxfer_ensure_runtime_artifact_file "$g_zxfer_backup_read_file" backup-read || return 5
 			g_zxfer_backup_read_file=$g_zxfer_runtime_artifact_path_result
-			l_candidate_file=$g_zxfer_backup_read_file
 		fi
-		if [ "${6:-}" = "" ]; then
-			zxfer_read_local_backup_file "$l_candidate_path" "$l_candidate_file"
+		if [ -z "$g_option_O_origin_host" ]; then
+			zxfer_read_local_backup_file "$l_candidate_path" "$g_zxfer_backup_read_file"
 		else
-			zxfer_read_remote_backup_file "${6:-}" "$l_candidate_path" \
-				"${7:-}" "$l_candidate_file"
+			zxfer_read_remote_backup_file "$g_option_O_origin_host" "$l_candidate_path" \
+				source "$g_zxfer_backup_read_file"
 		fi
 		l_candidate_read_status=$?
-		if [ "$l_candidate_kind" = current ] || [ "$l_candidate_read_status" -ne 4 ]; then
-			g_zxfer_backup_restore_candidate_path_result=$l_candidate_path
-		fi
-		case $l_candidate_read_status in
-		0) ;;
-		4) continue ;;
-		*) return 5 ;;
-		esac
-		zxfer_load_backup_metadata_view "$l_candidate_file" \
-			"$4" "$5" "${8:-}"
+		[ "$l_candidate_read_status" -ne 4 ] || continue
+		g_zxfer_backup_restore_candidate_path_result=$l_candidate_path
+		[ "$l_candidate_read_status" -eq 0 ] || return 5
+
+		zxfer_load_backup_metadata_view "$g_zxfer_backup_read_file" \
+			"$l_candidate_source" "$l_candidate_expected_destination" "$l_candidate_alias_root"
 		l_candidate_match_status=$?
 		case $l_candidate_match_status in
 		0 | 3 | 4 | 6 | 7 | 8 | 9) return "$l_candidate_match_status" ;;
@@ -471,7 +628,14 @@ exists under the source-dataset-relative tree inside ZXFER_BACKUP_DIR." ;;
 	6) l_candidate_failure_message="$l_candidate_failure_label $l_candidate_failure_path does not start with the required zxfer backup metadata header." ;;
 	7) l_candidate_failure_message="$l_candidate_failure_label $l_candidate_failure_path does not declare supported zxfer backup metadata format version #format_version:$ZXFER_BACKUP_METADATA_FORMAT_VERSION." ;;
 	11) zxfer_throw_error "Failed to derive backup metadata filename for source dataset [$l_candidate_failure_dataset]." ;;
-	*) zxfer_throw_error "Failed to read $(printf '%s' "$l_candidate_failure_label" | tr '[:upper:]' '[:lower:]') $l_candidate_failure_path." ;;
+	*)
+		case $l_candidate_failure_label in
+		"Backup property file") l_candidate_failure_lower="backup property file" ;;
+		"Forwarded backup property file") l_candidate_failure_lower="forwarded backup property file" ;;
+		*) l_candidate_failure_lower=$l_candidate_failure_label ;;
+		esac
+		zxfer_throw_error "Failed to read $l_candidate_failure_lower $l_candidate_failure_path."
+		;;
 	esac
 	if [ -n "$l_candidate_failure_usage" ]; then
 		zxfer_throw_error_with_usage "$l_candidate_failure_message"
@@ -488,30 +652,14 @@ exists under the source-dataset-relative tree inside ZXFER_BACKUP_DIR." ;;
 zxfer_get_backup_properties() {
 	zxfer_set_failure_stage "backup metadata read"
 
-	zxfer_map_destination_dataset "$g_initial_source"
-	l_restore_destination_root=$g_zxfer_destination_dataset_result
-	l_restore_status=0
-	zxfer_try_backup_restore_candidate "$g_backup_storage_root/$g_initial_source" \
-		"$g_initial_source" "$g_destination" \
-		"$g_initial_source" "$l_restore_destination_root" "$g_option_O_origin_host" source ||
-		l_restore_status=$?
-	if [ "$l_restore_status" -eq 0 ]; then
-		# Retire only the previous restore view; forwarded aliases have session
-		# lifetimes and use separate directories. Keep repeated -Y passes bounded.
-		zxfer_cleanup_runtime_artifact_path "$g_zxfer_backup_restore_row_dir" ||
-			zxfer_throw_backup_candidate_failure 5 "$g_zxfer_backup_restore_candidate_path_result" \
-				"$g_initial_source" "Backup property file" usage
-		g_zxfer_backup_restore_row_dir=${g_zxfer_backup_view_result%%"$ZXFER_LF"*}
-		l_restore_view=${g_zxfer_backup_view_result#*"$ZXFER_LF"}
-		g_zxfer_backup_restore_source_root=${l_restore_view%%"$ZXFER_LF"*}
-		l_restore_view=${l_restore_view#*"$ZXFER_LF"}
-		g_zxfer_backup_restore_destination_root=${l_restore_view%%"$ZXFER_LF"*}
-		g_zxfer_backup_restore_index=$ZXFER_LF${l_restore_view#*"$ZXFER_LF"}$ZXFER_LF
-	fi
-	[ "$l_restore_status" -eq 0 ] ||
-		zxfer_throw_backup_candidate_failure "$l_restore_status" \
-			"$g_zxfer_backup_restore_candidate_path_result" "$g_initial_source" \
-			"Backup property file" usage
+	# Retire only the previous restore view. Alias directories live until exit.
+	l_restore_previous=$g_zxfer_backup_restore_row_dir
+	zxfer_try_backup_restore_candidate restore "$g_initial_source" ||
+		zxfer_throw_backup_candidate_failure "$?" "$g_zxfer_backup_restore_candidate_path_result" \
+			"$g_initial_source" "Backup property file" usage
+	zxfer_cleanup_runtime_artifact_path "$l_restore_previous" ||
+		zxfer_throw_backup_candidate_failure 5 "$g_zxfer_backup_restore_candidate_path_result" \
+			"$g_initial_source" "Backup property file" usage
 }
 
 # Purpose: Find the -e row of one source/destination pair; both datasets
@@ -523,181 +671,106 @@ zxfer_get_backup_properties() {
 # 8 (no row), 9 (more than one row) or 5 (the row cannot be read).
 zxfer_find_restored_backup_properties() {
 	g_zxfer_property_row_payload_result=""
-	[ -n "$g_zxfer_backup_restore_source_root" ] &&
-		[ -n "$g_zxfer_backup_restore_destination_root" ] || return 3
-	case $1 in
-	"$g_zxfer_backup_restore_source_root") l_restore_key=. ;;
-	"$g_zxfer_backup_restore_source_root"/?*)
-		l_restore_key=${1#"$g_zxfer_backup_restore_source_root"/}
-		;;
-	*) return 3 ;;
-	esac
-	case $2 in
-	"$g_zxfer_backup_restore_destination_root") l_restore_destination_key=. ;;
-	"$g_zxfer_backup_restore_destination_root"/?*)
-		l_restore_destination_key=${2#"$g_zxfer_backup_restore_destination_root"/}
-		;;
-	*) return 3 ;;
-	esac
-	[ "$l_restore_key" = "$l_restore_destination_key" ] || return 3
+	zxfer_get_backup_relative_key "$g_zxfer_backup_restore_source_root" "$1" || return 3
+	l_restore_key=$g_zxfer_backup_relative_key_result
+	zxfer_get_backup_relative_key "$g_zxfer_backup_restore_destination_root" "$2" || return 3
+	[ "$l_restore_key" = "$g_zxfer_backup_relative_key_result" ] || return 3
 
 	zxfer_find_property_row "$g_zxfer_backup_restore_index" "$l_restore_key" || return 8
 	[ "$g_zxfer_property_row_result" != - ] || return 9
 	zxfer_read_property_row "$g_zxfer_property_row_result" "$g_zxfer_backup_restore_row_dir" || return 5
 }
 
-# Purpose: Validate a staged metadata file, then materialize a private row
-# view shared by -e and forwarded aliases. The first pass retains only keys
-# and counts; the second writes one payload at a time after validation.
-# Usage: zxfer_load_backup_metadata_view FILE SOURCE DESTINATION [ALIAS_ROOT].
-# Publishes g_zxfer_backup_view_result: directory, source root, destination
-# root, then index lines, terminated by LF. Restore lines are ROW<TAB>KEY;
-# alias lines are ALIAS_ROOT<TAB>DATASET<TAB>ROW. Duplicates use "-".
-# Returns the lookup
-# status; publishes on 0, or on 8 for an alias without its requested row.
-# A read/write/allocation failure is 5.
-zxfer_load_backup_metadata_view() {
-	g_zxfer_backup_view_result=""
-	[ -r "$1" ] || return 5
-	# shellcheck disable=SC2016
-	l_view_index=$(ZXFER_AWK_ALIAS_ROOT=${4:-} "${g_cmd_awk:-awk}" \
-		-v expected_header="$ZXFER_BACKUP_METADATA_HEADER_LINE" \
-		-v expected_format_version="$ZXFER_BACKUP_METADATA_FORMAT_VERSION" \
-		-v expected_source="$2" \
-		-v expected_destination="$3" \
-		"$ZXFER_BACKUP_METADATA_PROPERTIES_AWK"'
-BEGIN { alias_root = ENVIRON["ZXFER_AWK_ALIAS_ROOT"] }
-function relative_path(root, dataset, prefix) {
-	if (root == "" || dataset == "")
-		return ""
-	if (dataset == root)
-		return "."
-	prefix = root "/"
-	if (substr(dataset, 1, length(prefix)) == prefix)
-		return substr(dataset, length(prefix) + 1)
-	return "__ZXFER_NO_MATCH__"
-}
-# An "exit" in a rule still runs END, which reports format_status first.
-NR == 1 {
-	if ($0 != expected_header) {
-		format_status = 6
-		exit
-	}
-	next
-}
-$0 == expected_header {
-	format_status = 6
-	exit
-}
-index($0, "#format_version:") == 1 {
-	if (format_seen || substr($0, length("#format_version:") + 1) != expected_format_version) {
-		format_status = 7
-		exit
-	}
-	format_seen = 1
-	next
-}
-{
-	if (index($0, "#source_root:") == 1) {
-		source_root_count++
-		source_root = substr($0, length("#source_root:") + 1)
-		next
-	}
-	if (index($0, "#destination_root:") == 1) {
-		destination_root_count++
-		destination_root = substr($0, length("#destination_root:") + 1)
-		next
-	}
-	if ($0 == "" || substr($0, 1, 1) == "#")
-		next
-	# A row before #format_version reads as a file without the header.
-	if (!format_seen) {
-		format_status = 6
-		exit
-	}
-
-	tab = index($0, "\t")
-	if (tab <= 0) {
-		malformed_count++
-		next
-	}
-	row_key = substr($0, 1, tab - 1)
-	props = substr($0, tab + 1)
-	if (row_key == "" || row_key ~ /^\// || row_key ~ /\/$/ || !validate_properties(props)) {
-		malformed_count++
-		next
-	}
-	if (!(row_key in row_count))
-		keys[++key_count] = row_key
-	row_count[row_key]++
-}
-END {
-	if (NR == 0)
-		exit 6
-	if (format_status)
-		exit format_status
-	if (!format_seen)
-		exit 7
-	if (source_root_count != 1 || destination_root_count != 1 || source_root == "" || destination_root == "")
-		exit 4
-	expected_source_key = relative_path(source_root, expected_source)
-	expected_destination_key = relative_path(destination_root, expected_destination)
-	if (expected_source_key == "" || expected_destination_key == "" ||
-		expected_source_key == "__ZXFER_NO_MATCH__" ||
-		expected_destination_key == "__ZXFER_NO_MATCH__" ||
-		expected_source_key != expected_destination_key)
-		exit 3
-	if (malformed_count > 0)
-		exit 4
-	if (row_count[expected_source_key] > 1)
-		exit 9
-	print source_root
-	print destination_root
-	for (i = 1; i <= key_count; i++) {
-		row = (row_count[keys[i]] > 1) ? "-" : ("r" i)
-		if (alias_root == "")
-			print row "\t" keys[i]
-		else {
-			dataset = (keys[i] == ".") ? source_root : (source_root "/" keys[i])
-			print alias_root "\t" dataset "\t" row
-		}
-	}
-	exit (row_count[expected_source_key] == 0) ? 8 : 0
-}' "$1")
-	l_view_status=$?
-	case $l_view_status in
-	0 | 8) ;;
-	3 | 4 | 6 | 7 | 9) return "$l_view_status" ;;
-	*) return 5 ;;
+# Purpose: Load the -e restored properties for SOURCE and DESTINATION, or throw
+# the matching usage error when the pair is missing, duplicated, or unreadable.
+# Usage: zxfer_require_restored_backup_properties SOURCE DESTINATION; publishes
+# g_zxfer_property_row_payload_result.
+zxfer_require_restored_backup_properties() {
+	zxfer_find_restored_backup_properties "$1" "$2" && return 0
+	case $? in
+	3 | 8)
+		zxfer_throw_usage_error "Can't find the properties for the filesystem $1 and destination $2"
+		;;
+	9)
+		zxfer_throw_usage_error "Multiple restored property entries matched filesystem $1 and destination $2"
+		;;
+	*)
+		zxfer_throw_usage_error "Failed to parse the restored properties for the filesystem $1 and destination $2"
+		;;
 	esac
-	# -e rejects a missing requested row before any row-store work. Aliases
-	# may omit their root row and still forward children, so materialize those.
-	[ "$l_view_status" -ne 8 ] || [ -n "${4:-}" ] || return 8
-	# Restore used to prepare property scratch here, before discovery and -d.
-	# Keep that allocation failure boundary even though its rows are separate.
-	if [ -z "${4:-}" ]; then
-		zxfer_prepare_property_read_files || return 5
+}
+
+# Purpose: Validate a staged metadata file and materialize a private row view
+# shared by -e and forwarded aliases in one awk pass. On non-publish statuses,
+# removes the temporary row directory and leaves all view results empty.
+# Usage: zxfer_load_backup_metadata_view FILE SOURCE DESTINATION [ALIAS_ROOT].
+# Restore replaces its ROW<TAB>KEY index. An alias appends ROW<TAB>ROOT@DATASET
+# entries to the session memo, even on status 8 (a missing root row). Duplicate
+# keys use "-". A read/write/allocation failure is 5.
+zxfer_load_backup_metadata_view() {
+	zxfer_clear_backup_view "${4:-}"
+	[ -r "$1" ] || return 5
+	l_view_dir=""
+	if zxfer_create_private_temp_dir backup-rows; then
+		l_view_dir=$g_zxfer_runtime_artifact_path_result
 	fi
-	zxfer_create_private_temp_dir backup-rows || return 5
-	l_view_dir=$g_zxfer_runtime_artifact_path_result
 	# Files stay private even when the caller's run umask is permissive. The
 	# shared row writer checks close(), including delayed disk-full failures.
-	# shellcheck disable=SC2016
-	(
+	l_view_index=$(
 		umask 077
-		ZXFER_AWK_ROW_DIR=$l_view_dir ZXFER_AWK_ROW_PREFIX=r \
-			ZXFER_AWK_ROW_BASE=0 "${g_cmd_awk:-awk}" "$ZXFER_PROPERTY_AWK_LIB"'
-$0 == "" || substr($0, 1, 1) == "#" { next }
-{
-	tab = index($0, "\t")
-	key = substr($0, 1, tab - 1)
-	if (!(key in seen)) {
-		seen[key] = 1
-		store_row(substr($0, tab + 1))
-	}
-}' "$1"
-	) || return 5
-	g_zxfer_backup_view_result=$l_view_dir$ZXFER_LF$l_view_index$ZXFER_LF
+		ZXFER_AWK_EXPECTED_SOURCE=$2
+		ZXFER_AWK_EXPECTED_DESTINATION=$3
+		ZXFER_AWK_ALIAS_ROOT=${4:-}
+		ZXFER_AWK_ROW_DIR=$l_view_dir
+		ZXFER_AWK_ROW_PREFIX=r
+		ZXFER_AWK_ROW_BASE=0
+		export ZXFER_AWK_EXPECTED_SOURCE ZXFER_AWK_EXPECTED_DESTINATION \
+			ZXFER_AWK_ALIAS_ROOT ZXFER_AWK_ROW_DIR ZXFER_AWK_ROW_PREFIX \
+			ZXFER_AWK_ROW_BASE
+		"${g_cmd_awk:-awk}" \
+			-v expected_header="$ZXFER_BACKUP_METADATA_HEADER_LINE" \
+			-v expected_format_version="$ZXFER_BACKUP_METADATA_FORMAT_VERSION" \
+			"$ZXFER_PROPERTY_AWK_LIB$ZXFER_BACKUP_METADATA_PROPERTIES_AWK$ZXFER_BACKUP_METADATA_VALIDATE_AWK" "$1"
+	)
+	l_view_status=$?
+	case $l_view_status in
+	0 | 8)
+		case $l_view_index in
+		*"$ZXFER_LF"*) ;;
+		*) l_view_status=5 ;;
+		esac
+		;;
+	3 | 4 | 6 | 7 | 9) ;;
+	*) l_view_status=5 ;;
+	esac
+	# Only aliases can forward children without a row for the requested root.
+	if [ "$l_view_status" -ne 0 ] &&
+		{ [ "$l_view_status" -ne 8 ] || [ -z "${4:-}" ]; }; then
+		zxfer_cleanup_runtime_artifact_path "$l_view_dir" || :
+		return "$l_view_status"
+	fi
+	[ -n "$l_view_dir" ] || return 5
+	# Restore used to prepare property scratch here, before discovery and -d.
+	# Keep that allocation failure boundary even though its rows are separate.
+	if [ -z "${4:-}" ] && ! zxfer_prepare_property_read_files; then
+		zxfer_cleanup_runtime_artifact_path "$l_view_dir" || :
+		return 5
+	fi
+	l_view_rest=${l_view_index#*"$ZXFER_LF"}
+	l_view_rows=""
+	case $l_view_rest in
+	*"$ZXFER_LF"*) l_view_rows=${l_view_rest#*"$ZXFER_LF"} ;;
+	esac
+	if [ -n "${4:-}" ]; then
+		g_zxfer_backup_forwarded_alias_dir=$l_view_dir
+		[ -z "$l_view_rows" ] ||
+			g_zxfer_backup_forwarded_rows=${g_zxfer_backup_forwarded_rows:+$g_zxfer_backup_forwarded_rows$ZXFER_LF}$l_view_rows
+	else
+		g_zxfer_backup_restore_row_dir=$l_view_dir
+		g_zxfer_backup_restore_source_root=${l_view_index%%"$ZXFER_LF"*}
+		g_zxfer_backup_restore_destination_root=${l_view_rest%%"$ZXFER_LF"*}
+		g_zxfer_backup_restore_index=$ZXFER_LF$l_view_rows$ZXFER_LF
+	fi
 	return "$l_view_status"
 }
 
@@ -721,7 +794,7 @@ zxfer_check_backup_storage_dir_if_needed() {
 	fi
 
 	l_check_script=$(zxfer_build_remote_backup_dir_prepare_cmd \
-		"$g_backup_storage_root" "$g_option_T_target_host") || return "$?"
+		"$g_option_T_target_host" directory "$g_backup_storage_root") || return "$?"
 	if [ "$g_option_n_dryrun" -eq 1 ]; then
 		zxfer_render_remote_backup_dry_run_shell_command "$g_option_T_target_host" \
 			"$l_check_script" || return "$?"
@@ -774,10 +847,13 @@ zxfer_write_backup_properties() {
 		"#backup_date:$l_write_date" \
 		"$g_backup_file_contents")
 
+	l_write_primary_dir=${l_write_primary_path%/*}
+	l_write_forwarded_dir=${l_write_forwarded_path%/*}
 	l_write_status=0
 	if [ "$g_option_T_target_host" = "" ]; then
-		zxfer_ensure_local_backup_dir "${l_write_primary_path%/*}"
-		zxfer_ensure_local_backup_dir "${l_write_forwarded_path%/*}"
+		zxfer_ensure_local_backup_dir "$l_write_primary_dir"
+		[ "$l_write_forwarded_dir" = "$l_write_primary_dir" ] ||
+			zxfer_ensure_local_backup_dir "$l_write_forwarded_dir"
 		l_write_script=$(zxfer_build_backup_pair_write_cmd \
 			"$l_write_primary_path" "$l_write_forwarded_path" \
 			"$l_write_destination_root" cat) || return "$?"
@@ -788,16 +864,16 @@ EOF
 	else
 		zxfer_resolve_cli_command_safe "$g_option_T_target_host" cat cat destination ||
 			zxfer_throw_dependency_error "$g_zxfer_resolved_cli_command_result"
-		l_write_remote_cat=$g_zxfer_resolved_cli_command_result
-		# One program prepares both directories and then publishes the pair;
-		# the file contents travel on stdin.
+		# One program prepares both directories (with one prelude) and then
+		# publishes the pair; the file contents travel on stdin.
 		l_write_script=$(
-			for l_write_dir in "${l_write_primary_path%/*}" "${l_write_forwarded_path%/*}"; do
-				zxfer_build_remote_backup_dir_prepare_cmd "$l_write_dir" \
-					"$g_option_T_target_host" mktemp mv rm || exit
-			done
-			zxfer_build_backup_pair_write_cmd "$l_write_primary_path" \
-				"$l_write_forwarded_path" "$l_write_destination_root" "$l_write_remote_cat"
+			set -- "$l_write_primary_dir"
+			[ "$l_write_forwarded_dir" = "$l_write_primary_dir" ] ||
+				set -- "$@" "$l_write_forwarded_dir"
+			zxfer_build_remote_backup_dir_prepare_cmd \
+				"$g_option_T_target_host" publish "$@" &&
+				zxfer_build_backup_pair_write_cmd "$l_write_primary_path" \
+					"$l_write_forwarded_path" "$l_write_destination_root" "$g_zxfer_resolved_cli_command_result"
 		) || return "$?"
 		zxfer_run_remote_backup_script "$g_option_T_target_host" "$l_write_script" destination \
 			"writing backup metadata $l_write_primary_path" backup-write '9[28]' <<EOF || l_write_status=$?
@@ -813,21 +889,17 @@ EOF
 }
 
 # Purpose: Create or validate one local backup directory.
-# Usage: Refuses symlinked components, non-directories, and owners other
-# than root or the effective uid; creates missing directories 0700 and
-# re-applies 0700 so an operator-created directory is private too.
+# Usage: Strips trailing slashes and refuses empty paths, the filesystem
+# root, '.' or '..' path components, symlinked components, non-directories,
+# and owners other than root or the effective uid; creates missing
+# directories 0700 and re-applies 0700 so an operator-created directory is
+# private too.
 zxfer_ensure_local_backup_dir() {
-	l_ensure_local_backup_dir=$1
-	if l_ensure_local_backup_symlink=$(zxfer_find_symlink_path_component \
-		"$l_ensure_local_backup_dir"); then
-		if [ "$l_ensure_local_backup_symlink" = "$l_ensure_local_backup_dir" ]; then
-			zxfer_throw_error "Refusing to use backup directory $l_ensure_local_backup_dir because it is a symlink."
-		fi
-		zxfer_throw_error "Refusing to use backup directory $l_ensure_local_backup_dir because path component $l_ensure_local_backup_symlink is a symlink."
-	fi
-	if [ -L "$l_ensure_local_backup_dir" ]; then
-		zxfer_throw_error "Refusing to use backup directory $l_ensure_local_backup_dir because it is a symlink."
-	fi
+	zxfer_validate_backup_dir_path "$1" ||
+		zxfer_throw_error "$g_zxfer_backup_dir_error_result"
+	l_ensure_local_backup_dir=$g_zxfer_stripped_path_result
+	zxfer_check_path_without_symlinks "$l_ensure_local_backup_dir" "backup directory" ||
+		zxfer_throw_error "$g_zxfer_symlink_refusal_result"
 	if [ -e "$l_ensure_local_backup_dir" ] && [ ! -d "$l_ensure_local_backup_dir" ]; then
 		zxfer_throw_error "Refusing to use backup directory $l_ensure_local_backup_dir because it is not a directory."
 	fi
@@ -835,17 +907,10 @@ zxfer_ensure_local_backup_dir() {
 		(umask 077 && mkdir -p "$l_ensure_local_backup_dir") ||
 			zxfer_throw_error "Error creating secure backup directory $l_ensure_local_backup_dir."
 	fi
-	if ! l_ensure_local_backup_owner_uid=$(zxfer_get_path_owner_uid \
-		"$l_ensure_local_backup_dir"); then
-		zxfer_throw_error "Cannot determine the owner of backup directory $l_ensure_local_backup_dir."
-	fi
-	if ! zxfer_backup_owner_uid_is_allowed "$l_ensure_local_backup_owner_uid"; then
-		l_ensure_local_backup_expected_owner=$(zxfer_describe_expected_backup_owner)
-		zxfer_throw_error "Refusing to use backup directory $l_ensure_local_backup_dir because it is owned by UID $l_ensure_local_backup_owner_uid instead of $l_ensure_local_backup_expected_owner."
-	fi
-	if ! chmod 700 "$l_ensure_local_backup_dir"; then
+	zxfer_check_trusted_path_owner "$l_ensure_local_backup_dir" ||
+		zxfer_throw_error "$(zxfer_format_backup_path_error "backup directory" "$l_ensure_local_backup_dir")"
+	chmod 700 "$l_ensure_local_backup_dir" ||
 		zxfer_throw_error "Error securing backup directory $l_ensure_local_backup_dir."
-	fi
 }
 
 # Purpose: Read one local metadata file after the security checks.
@@ -860,18 +925,15 @@ zxfer_read_local_backup_file() {
 	l_read_local_path=$1
 
 	zxfer_require_backup_metadata_path_without_symlinks "$l_read_local_path" || return 1
-	if [ ! -f "$l_read_local_path" ]; then
-		return 4
+	[ -f "$l_read_local_path" ] || return 4
+	zxfer_check_trusted_regular_file "$l_read_local_path" 0 0 ||
+		zxfer_throw_error "$(zxfer_format_backup_path_error "backup metadata" "$l_read_local_path")"
+	if ! zxfer_check_trusted_parent_path "$l_read_local_path" 0 0; then
+		if [ "$g_zxfer_path_security_reason_result" = dot_component ]; then
+			zxfer_throw_error "Refusing to use backup metadata $l_read_local_path $g_zxfer_path_security_message_result"
+		fi
+		zxfer_throw_error "Refusing to use backup metadata $l_read_local_path because its directory $g_zxfer_path_parent_dir_result is not a private directory owned by root or the current user."
 	fi
-	if ! l_read_local_error=$(zxfer_check_secure_backup_file "$l_read_local_path"); then
-		zxfer_throw_error "$l_read_local_error"
-	fi
-	case $l_read_local_path in
-	?*/*) l_read_local_parent=${l_read_local_path%/*} ;;
-	*) l_read_local_parent=/ ;;
-	esac
-	zxfer_validate_temp_root_candidate "$l_read_local_parent" >/dev/null ||
-		zxfer_throw_error "Refusing to use backup metadata $l_read_local_path because its directory $l_read_local_parent is not a private directory owned by root or the current user."
 	cat "$l_read_local_path" >|"$2"
 }
 
@@ -890,7 +952,7 @@ zxfer_read_remote_backup_file() {
 		"$l_read_remote_host") || return "$?"
 	zxfer_run_remote_backup_script "$l_read_remote_host" "$l_read_remote_script" \
 		"$l_read_remote_profile_side" "reading backup metadata $l_read_remote_path" \
-		backup-metadata '9[1-8]' "$4"
+		backup-metadata '9[12345678]' "$4"
 	l_read_remote_status=$?
 	case $l_read_remote_status in
 	0)
@@ -920,34 +982,26 @@ zxfer_read_remote_backup_file() {
 # OWN_STATUS_GLOB for the caller to interpret; a capture failure, a missing
 # remote helper (99), or any other failure with stderr output throws here.
 zxfer_run_remote_backup_script() {
-	l_run_remote_host=$1
-	l_run_remote_script=$2
-	l_run_remote_profile_side=$3
-	l_run_remote_action=$4
-	l_run_remote_label=$5
-	l_run_remote_own_statuses=$6
-
-	zxfer_build_remote_sh_c_command "$l_run_remote_script"
-	zxfer_capture_remote_probe_output "$l_run_remote_host" \
-		"$g_zxfer_shell_command_result" "$l_run_remote_profile_side" "${7:-}"
+	zxfer_build_remote_sh_c_command "$2"
+	zxfer_capture_remote_probe_output "$1" "$g_zxfer_shell_command_result" "$3" "${7:-}"
 	l_run_remote_status=$?
 	if [ "${g_zxfer_remote_probe_capture_failed:-0}" -eq 1 ]; then
 		zxfer_emit_remote_probe_failure_message >&2
-		zxfer_throw_error "Failed to reload local remote helper capture while $l_run_remote_action on host $l_run_remote_host."
+		zxfer_throw_error "Failed to reload local remote helper capture while $4 on host $1."
 	fi
 	# shellcheck disable=SC2254  # the caller's status set is a glob on purpose.
 	case $l_run_remote_status in
-	0 | $l_run_remote_own_statuses)
+	0 | $6)
 		return "$l_run_remote_status"
 		;;
 	99)
 		zxfer_emit_remote_probe_failure_message >&2
-		zxfer_throw_dependency_error "Required remote $l_run_remote_label helper dependency not found on host $l_run_remote_host in secure PATH ($g_zxfer_secure_path). Review prior stderr for the missing tool name."
+		zxfer_throw_dependency_error "Required remote $5 helper dependency not found on host $1 in secure PATH ($g_zxfer_secure_path). Review prior stderr for the missing tool name."
 		;;
 	esac
 	if [ -n "${g_zxfer_remote_probe_stderr:-}" ]; then
 		zxfer_emit_remote_probe_failure_message >&2
-		zxfer_throw_error "Failed to contact host $l_run_remote_host while $l_run_remote_action. Review prior stderr for the transport or authentication error."
+		zxfer_throw_error "Failed to contact host $1 while $4. Review prior stderr for the transport or authentication error."
 	fi
 	return "$l_run_remote_status"
 }
@@ -963,8 +1017,9 @@ zxfer_print_backup_script_body() {
 
 # Purpose: Render the shared prelude of every remote backup program: the
 # secure PATH, the helper check zxfer_require_remote_backup_tool (exit 99)
-# run on each TOOL, and the symlink walk over GUARD_PATH (exit 92 for a
-# directory, 98 for a metadata file).
+# run on each TOOL, the ls -ldn metadata reader zxfer_read_remote_ls_meta, and
+# the symlink walk zxfer_scan_remote_backup_path (exit 92 for a directory, 98
+# for a metadata file), run immediately when GUARD_PATH is non-empty.
 # Usage: zxfer_build_remote_backup_script_prelude HOST GUARD_PATH
 # directory|metadata [TOOL...]; every rendered line ends a command so the
 # program stays valid after newline collapsing.
@@ -985,8 +1040,9 @@ zxfer_build_remote_backup_script_prelude() {
 	printf '%s;\n' "$g_zxfer_shell_command_result"
 	# The quoted body runs on the backup host. Only the argv prefix above
 	# contains caller values; read/printf emits it without spawning cat.
-	# The walk trusts symlinks directly under /: only root can create them,
-	# and macOS keeps /var and /tmp there.
+	# The walk matches local zxfer_find_symlink_path_component: a top-level
+	# /* symlink is skipped only when traversed as an ancestor and proven
+	# root-owned under a root-owned, safely permissioned /.
 	zxfer_print_backup_script_body <<-'EOF'
 		PATH=$1;
 		export PATH;
@@ -1006,94 +1062,138 @@ zxfer_build_remote_backup_script_prelude() {
 		for l_required_tool in "$@"; do
 		  zxfer_require_remote_backup_tool "$l_required_tool";
 		done;
-
-		l_scan_rest=$l_scan_path;
-		l_scan_candidate='';
-		case "$l_scan_rest" in
-		/*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
-		esac;
-		while [ -n "$l_scan_rest" ]; do
-		  l_scan_component=${l_scan_rest%%/*};
+		zxfer_remote_is_uint() {
+		  [ -n "$1" ] || return 1;
+		  l_uint_rest=$1;
+		  while [ -n "$l_uint_rest" ]; do
+		    case "$l_uint_rest" in
+		    [0123456789]*) l_uint_rest=${l_uint_rest#?} ;;
+		    *) return 1 ;;
+		    esac;
+		  done;
+		};
+		zxfer_read_remote_ls_meta() {
+		  l_ls_perms=''; l_ls_uid='';
+		  case "$1" in -*) set -- "./$1" ;; esac;
+		  l_ls_line=$(ls -ldn "$1" 2>/dev/null) || return 1;
+		  l_ls_pair=$(printf '%s\n' "$l_ls_line" | { unset IFS; read -r l_ls_p l_ls_l l_ls_u l_ls_r && printf '%s %s\n' "$l_ls_p" "$l_ls_u"; }) || return 1;
+		  l_ls_perms=${l_ls_pair%% *}; l_ls_uid=${l_ls_pair#* };
+		  zxfer_remote_is_uint "$l_ls_uid" || return 1;
+		  case "$l_ls_perms" in ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT] | ?[-r][-w][-xsS][-r][-w][-xsSl][-r][-w][-xtT]?) ;; *) return 1 ;; esac;
+		};
+		zxfer_scan_remote_backup_path() {
+		  l_scan_target=$1;
+		  l_scan_rest=$l_scan_target;
+		  l_scan_candidate='';
 		  case "$l_scan_rest" in
-		  */*) l_scan_rest=${l_scan_rest#*/} ;;
-		  *) l_scan_rest='' ;;
+		  /*) l_scan_candidate=/; l_scan_rest=${l_scan_rest#/} ;;
 		  esac;
-		  [ -n "$l_scan_component" ] || continue;
-		  case "$l_scan_candidate" in
-		  '') l_scan_candidate=$l_scan_component ;;
-		  /) l_scan_candidate=/$l_scan_component ;;
-		  *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
-		  esac;
-		  [ -L "$l_scan_candidate" ] || continue;
-		  case "$l_scan_candidate" in
-		  /*/*) ;;
-		  /*) continue ;;
-		  esac;
-		  case "$l_scan_kind:$l_scan_candidate" in
-		  directory:"$l_scan_path")
-		    echo 'Refusing to use symlinked zxfer backup directory.' >&2;
-		    ;;
-		  metadata:"$l_scan_path")
-		    echo "Refusing to use backup metadata $l_scan_path because it is a symlink." >&2;
-		    ;;
-		  *)
-		    if [ "$l_scan_kind" = directory ]; then
-		      echo "Refusing to use backup directory $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
-		    else
-		      echo "Refusing to use backup metadata $l_scan_path because path component $l_scan_candidate is a symlink." >&2;
+		  while [ -n "$l_scan_rest" ]; do
+		    l_scan_component=${l_scan_rest%%/*};
+		    case "$l_scan_rest" in
+		    */*) l_scan_rest=${l_scan_rest#*/} ;;
+		    *) l_scan_rest='' ;;
+		    esac;
+		    [ -n "$l_scan_component" ] || continue;
+		    case "$l_scan_candidate" in
+		    '') l_scan_candidate=$l_scan_component ;;
+		    /) l_scan_candidate=/$l_scan_component ;;
+		    *) l_scan_candidate=$l_scan_candidate/$l_scan_component ;;
+		    esac;
+		    [ -L "$l_scan_candidate" ] || continue;
+		    l_scan_trim=$l_scan_rest;
+		    while [ "${l_scan_trim#/}" != "$l_scan_trim" ]; do
+		      l_scan_trim=${l_scan_trim#/};
+		    done;
+		    if [ -n "$l_scan_trim" ]; then
+		      case "$l_scan_candidate" in
+		      /*/* | /) ;;
+		      /*)
+		        if zxfer_read_remote_ls_meta "$l_scan_candidate" && [ "$l_ls_uid" = 0 ] && zxfer_read_remote_ls_meta / && [ "$l_ls_uid" = 0 ]; then
+		          case "$l_ls_perms" in
+		          ?????????[tT]*) continue ;;
+		          ?????w* | ????????w*) ;;
+		          *) continue ;;
+		          esac;
+		        fi;
+		        ;;
+		      esac;
 		    fi;
-		    ;;
-		  esac;
-		  exit "$l_scan_status";
-		done;
+		    case "$l_scan_kind:$l_scan_candidate" in
+		    directory:"$l_scan_target")
+		      printf '%s\n' 'Refusing to use symlinked zxfer backup directory.' >&2;
+		      ;;
+		    metadata:"$l_scan_target")
+		      printf '%s\n' "Refusing to use backup metadata $l_scan_target because it is a symlink." >&2;
+		      ;;
+		    *)
+		      if [ "$l_scan_kind" = directory ]; then
+		        printf '%s\n' "Refusing to use backup directory $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+		      else
+		        printf '%s\n' "Refusing to use backup metadata $l_scan_target because path component $l_scan_candidate is a symlink." >&2;
+		      fi;
+		      ;;
+		    esac;
+		    exit "$l_scan_status";
+		  done;
+		};
+		[ -z "$l_scan_path" ] || zxfer_scan_remote_backup_path "$l_scan_path";
 	EOF
 }
 
-# Purpose: Render the remote program that creates or validates one backup
-# directory: symlink walk, not-a-directory check, mkdir -p under umask 077,
-# chmod 700, and the root-or-ssh-user owner check.
-# Usage: zxfer_build_remote_backup_dir_prepare_cmd DIR HOST [EXTRA_TOOL...];
-# the program exits 99 for a missing helper and 92 for any other refusal.
+# Purpose: Render one remote program that validates and prepares one or more
+# backup directories with a single shared prelude: symlink walk, not-a-dir
+# check, mkdir -p under umask 077, root-or-ssh-user owner check, and chmod 700.
+# Usage: zxfer_build_remote_backup_dir_prepare_cmd HOST directory|publish
+# DIR...; strips trailing slashes and refuses empty, filesystem-root, or
+# '.'/'..' path-component DIRs (status 1 before rendering). The rendered
+# program exits 99 for a missing helper and 92 for any other refusal.
 zxfer_build_remote_backup_dir_prepare_cmd() {
-	l_prepare_dir=$1
-	l_prepare_host=$2
+	[ $# -ge 3 ] || return 1
+	l_prepare_host=$1
+	l_prepare_operation=$2
 	shift 2
 
-	# ls must not read a leading dash as an option.
-	l_prepare_ls_path=$l_prepare_dir
-	case $l_prepare_dir in
-	-*) l_prepare_ls_path=./$l_prepare_dir ;;
-	esac
-	zxfer_build_remote_backup_script_prelude "$l_prepare_host" "$l_prepare_dir" \
-		directory mkdir chmod id ls awk "$@" || return "$?"
+	# Validate and normalize every DIR in place, keeping exact argv boundaries.
+	l_prepare_dir_count=$#
+	l_prepare_dir_idx=0
+	while [ "$l_prepare_dir_idx" -lt "$l_prepare_dir_count" ]; do
+		l_prepare_raw_dir=$1
+		shift
+		zxfer_validate_backup_dir_path "$l_prepare_raw_dir" || {
+			printf '%s\n' "$g_zxfer_backup_dir_error_result" >&2
+			return 1
+		}
+		set -- "$@" "$g_zxfer_stripped_path_result"
+		l_prepare_dir_idx=$((l_prepare_dir_idx + 1))
+	done
 
-	zxfer_render_shell_command_from_argv set -- "$l_prepare_dir" "$l_prepare_ls_path"
-	printf '%s;\n' "$g_zxfer_shell_command_result"
+	zxfer_render_shell_command_from_argv set -- "$@"
+	l_prepare_dirs_set=$g_zxfer_shell_command_result
+	case $l_prepare_operation in
+	directory) set -- mkdir chmod id ls ;;
+	publish) set -- mkdir chmod id ls awk mktemp mv rm ;;
+	*) return 1 ;;
+	esac
+	zxfer_build_remote_backup_script_prelude "$l_prepare_host" "" directory "$@" || return
+
+	printf '%s;\n' "$l_prepare_dirs_set"
 	zxfer_print_backup_script_body <<-'EOF'
-		l_prepare_dir=$1;
-		l_prepare_ls_path=$2;
-		if [ -e "$l_prepare_dir" ] && [ ! -d "$l_prepare_dir" ]; then
-		  echo 'Backup path exists but is not a directory.' >&2;
-		  exit 92;
-		fi;
+		zxfer_fail_remote_dir() { printf '%s\n' "$1" >&2; exit 92; };
+		l_prepare_uid='';
 		umask 077;
-		if ! mkdir -p "$l_prepare_dir"; then
-		  echo 'Error creating secure backup directory.' >&2;
-		  exit 92;
-		fi;
-		if ! chmod 700 "$l_prepare_dir"; then
-		  echo 'Error securing backup directory.' >&2;
-		  exit 92;
-		fi;
-		l_dir_uid=$(ls -ldn "$l_prepare_ls_path" 2>/dev/null | awk '$3 ~ /^[0-9]+$/ { print $3 }');
-		if [ "$l_dir_uid" = '' ]; then
-		  echo 'Unable to determine backup directory owner.' >&2;
-		  exit 92;
-		fi;
-		if [ "$l_dir_uid" != 0 ] && [ "$l_dir_uid" != "$(id -u)" ]; then
-		  echo 'Backup directory must be owned by root or the ssh user.' >&2;
-		  exit 92;
-		fi;
+		for l_prepare_dir in "$@"; do
+		  zxfer_scan_remote_backup_path "$l_prepare_dir";
+		  [ ! -e "$l_prepare_dir" ] || [ -d "$l_prepare_dir" ] || zxfer_fail_remote_dir 'Backup path exists but is not a directory.';
+		  mkdir -p "$l_prepare_dir" || zxfer_fail_remote_dir 'Error creating secure backup directory.';
+		  zxfer_read_remote_ls_meta "$l_prepare_dir" || zxfer_fail_remote_dir 'Unable to determine backup directory owner.';
+		  if [ "$l_ls_uid" != 0 ]; then
+		    [ -n "$l_prepare_uid" ] || l_prepare_uid=$(id -u 2>/dev/null);
+		    zxfer_remote_is_uint "$l_prepare_uid" || zxfer_fail_remote_dir 'Unable to determine backup directory owner.';
+		    [ "$l_ls_uid" = "$l_prepare_uid" ] || zxfer_fail_remote_dir 'Backup directory must be owned by root or the ssh user.';
+		  fi;
+		  chmod 700 "$l_prepare_dir" || zxfer_fail_remote_dir 'Error securing backup directory.';
+		done;
 	EOF
 }
 
@@ -1190,55 +1290,37 @@ zxfer_build_remote_backup_read_cmd() {
 	l_read_cmd_path=$1
 	l_read_cmd_host=$2
 
-	case $l_read_cmd_path in
-	?*/*) l_read_cmd_parent=${l_read_cmd_path%/*} ;;
-	*) l_read_cmd_parent=/ ;;
-	esac
-	# ls must not read a leading dash as an option.
-	l_read_cmd_ls_path=$l_read_cmd_path
-	case $l_read_cmd_path in
-	-*) l_read_cmd_ls_path=./$l_read_cmd_path ;;
-	esac
-	case $l_read_cmd_parent in
-	-*) l_read_cmd_parent=./$l_read_cmd_parent ;;
-	esac
+	zxfer_get_path_parent_dir_into_result "$l_read_cmd_path"
+	set -- id ls
+	[ -n "${g_cmd_cat:-}" ] || set -- "$@" cat
 	zxfer_build_remote_backup_script_prelude "$l_read_cmd_host" "$l_read_cmd_path" \
-		metadata id ls awk || return "$?"
+		metadata "$@" || return "$?"
 
 	zxfer_render_shell_command_from_argv set -- "$l_read_cmd_path" \
-		"$l_read_cmd_ls_path" "$l_read_cmd_parent" "${g_cmd_cat:-cat}"
+		"$g_zxfer_path_parent_dir_result" "${g_cmd_cat:-cat}"
 	printf '%s;\n' "$g_zxfer_shell_command_result"
 	zxfer_print_backup_script_body <<-'EOF'
 		l_read_cmd_path=$1;
-		l_read_cmd_ls_path=$2;
-		l_read_cmd_parent=$3;
-		l_read_cmd_cat=$4;
+		l_read_cmd_parent=$2;
+		l_read_cmd_cat=$3;
 		if [ ! -f "$l_read_cmd_path" ]; then
 		  exit 94;
 		fi;
-		l_expected_uid=$(id -u 2>/dev/null | awk '/^[0-9]+$/');
-		[ "$l_expected_uid" != '' ] || exit 97;
-		l_parent_line=$(ls -ldn "$l_read_cmd_parent" 2>/dev/null) || exit 97;
-		l_parent_uid=$(printf '%s\n' "$l_parent_line" | awk '$3 ~ /^[0-9]+$/ { print $3 }');
-		[ "$l_parent_uid" != '' ] || exit 97;
-		if [ "$l_parent_uid" != 0 ] && [ "$l_parent_uid" != "$l_expected_uid" ]; then
+		l_expected_uid=$(id -u 2>/dev/null);
+		zxfer_remote_is_uint "$l_expected_uid" || exit 97;
+		zxfer_read_remote_ls_meta "$l_read_cmd_parent" || exit 97;
+		if [ "$l_ls_uid" != 0 ] && [ "$l_ls_uid" != "$l_expected_uid" ]; then
 		  exit 91;
 		fi;
-		case "$l_parent_line" in
-		?????w* | ????????w*)
-		  case "$l_parent_line" in
-		  ?????????[tT]*) ;;
-		  *) exit 91 ;;
-		  esac;
-		  ;;
+		case "$l_ls_perms" in
+		?????????[tT]*) ;;
+		?????w* | ????????w*) exit 91 ;;
 		esac;
-		l_file_line=$(ls -ldn "$l_read_cmd_ls_path" 2>/dev/null) || exit 97;
-		l_file_uid=$(printf '%s\n' "$l_file_line" | awk '$3 ~ /^[0-9]+$/ { print $3 }');
-		[ "$l_file_uid" != '' ] || exit 97;
-		if [ "$l_file_uid" != 0 ] && [ "$l_file_uid" != "$l_expected_uid" ]; then
+		zxfer_read_remote_ls_meta "$l_read_cmd_path" || exit 97;
+		if [ "$l_ls_uid" != 0 ] && [ "$l_ls_uid" != "$l_expected_uid" ]; then
 		  exit 95;
 		fi;
-		case "$l_file_line" in
+		case "$l_ls_perms" in
 		-rw-------*) ;;
 		*) exit 96 ;;
 		esac;
@@ -1299,8 +1381,6 @@ zxfer_build_remote_backup_storage_listing_cmd() {
 # line ends a command) and publishes the prepared ssh command in
 # g_zxfer_shell_command_result; failures leave it empty with their status.
 zxfer_render_remote_backup_dry_run_shell_command() {
-	l_dry_run_host=$1
-	l_dry_run_script=$2
 	g_zxfer_shell_command_result=""
 
 	l_dry_run_line=""
@@ -1308,9 +1388,8 @@ zxfer_render_remote_backup_dry_run_shell_command() {
 		[ -n "$l_dry_run_script_line" ] || continue
 		l_dry_run_line="${l_dry_run_line:+$l_dry_run_line }$l_dry_run_script_line"
 	done <<EOF
-$l_dry_run_script
+$2
 EOF
 	[ -n "$l_dry_run_line" ] || return 1
-	zxfer_publish_prepared_ssh_shell_command_for_host_or_throw "$l_dry_run_host" \
-		"$l_dry_run_line" || return "$?"
+	zxfer_publish_prepared_ssh_shell_command_for_host_or_throw "$1" "$l_dry_run_line"
 }

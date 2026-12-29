@@ -74,17 +74,6 @@ test_canonical_module_name_validator_rejects_unknown_name() {
 		1 "$status"
 }
 
-test_canonical_module_loader_rejects_unknown_boundary() {
-	set +e
-	output=$(zxfer_load_modules not-a-module.sh 2>&1)
-	status=$?
-
-	assertEquals "The canonical loader should reject an unknown boundary before sourcing." \
-		2 "$status"
-	assertContains "The canonical loader should identify the invalid boundary." \
-		"$output" "unknown source module boundary: not-a-module.sh"
-}
-
 test_module_loader_stops_after_a_valid_boundary() {
 	capture_case() {
 		unset -f zxfer_split_begin zxfer_set_failure_stage
@@ -280,6 +269,17 @@ main -x -h -R tank/src backup/dst" "$(sed 's/ prescan=.*//' "$log_path")"
 		assertContains "zxfer $l_help_args must print the usage." "$l_help_out" "usage:"
 		assertEquals "zxfer $l_help_args must stop before zxfer_main." "" "$(cat "$log_path")"
 	done
+
+	for l_bad_args in "-Q -h" "--host origin -R tank/src backup/dst"; do
+		: >"$log_path"
+		# shellcheck disable=SC2086 # One argument per word on purpose.
+		l_bad_out=$(ZXFER_TEST_LOG=$log_path "$fixture_dir/zxfer" $l_bad_args 2>&1)
+		assertEquals "Invalid args ($l_bad_args) with h must reach zxfer_main rather than exiting 0 in prescan." \
+			0 "$?"
+		assertNotContains "Invalid args ($l_bad_args) must not emit prescan usage." "$l_bad_out" "usage:"
+		assertContains "Invalid args ($l_bad_args) must be forwarded to zxfer_main for CLI error handling." \
+			"$(cat "$log_path")" "main $l_bad_args"
+	done
 }
 
 # The prescan knows which options take a value only through its option
@@ -288,7 +288,7 @@ test_launcher_help_prescan_uses_the_cli_option_string() {
 	l_prescan_spec=$(sed -n 's/^[[:space:]]*while getopts ":\([^"]*\)" l_opt "\$@"; do$/\1/p' \
 		"$ZXFER_ROOT/zxfer")
 	l_cli_spec=$(sed -n 's/^[[:space:]]*while getopts \([^ ]*\) l_cli_option; do$/\1/p' \
-		"$ZXFER_ROOT/src/zxfer_cli.sh")
+		"$ZXFER_ROOT/src/zxfer_session.sh")
 
 	assertNotEquals "The launcher's prescan option string must be found." "" "$l_prescan_spec"
 	assertEquals "The -h prescan and the CLI parser must use the same option string." \

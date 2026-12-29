@@ -1,6 +1,6 @@
 # Roadmap
 
-Last reviewed: 2026-09-28
+Last reviewed on 2026-12-26.
 
 This document tracks the main feature additions, refactors, and compatibility
 decisions that remain after the current reliability and maintainability work.
@@ -32,12 +32,9 @@ supported-platform set or upstream OpenZFS support policy changes.
   OpenZFS behavior.
 - Stop carrying compatibility paths whose only purpose is to support operating
   systems or OpenZFS release lines that have already reached end of support.
-- For illumos and OmniOS, define the effective compatibility floor by the
-  oldest currently supported OmniOS train instead of preserving behavior for
-  ended trains. As of 2026-06-23, the official OmniOS release schedule shows
-  `r151054` as the supported LTS train through 2028-05-01, `r151056` as the
-  old stable train through 2026-11-02, and `r151058` as the current stable
-  train through 2027-05-03.
+- Follow the [OmniOS release schedule](https://omnios.org/schedule.html)
+  for supported stable and LTS trains. See [platform support](./platforms.md)
+  for the current releases and the versions exercised by CI and QEMU.
 - When the floor rises, follow through by removing old property, send/receive,
   and dependency-compatibility branches that only exist for legacy behavior.
 

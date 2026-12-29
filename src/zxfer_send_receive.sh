@@ -2,7 +2,7 @@
 # BSD HEADER START
 # This file is part of zxfer project.
 
-# Copyright (c) 2024-2026 Aldo Gonzalez
+# Copyright (c) 2024-2027 Aldo Gonzalez
 # Copyright (c) 2013-2019 Allan Jude <allanjude@freebsd.org>
 # Copyright (c) 2010,2011 Ivan Nash Dreckman
 # Copyright (c) 2007,2008 Constantin Gonzalez
@@ -36,13 +36,14 @@
 ################################################################################
 
 # Module contract:
-# owns globals: the progress estimate and progress command results; the
+# owns globals: the progress macro, estimate and progress command results; the
 # send-job registry g_zxfer_send_jobs (job_id, pid, dest, status_file, snapshot,
-# scope), g_count_zfs_send_jobs, job sequence,
-# polling/abort knobs, conflict destination and abort diagnostic.
+# scope), unpacked row fields g_zxfer_send_job_row_*, g_count_zfs_send_jobs,
+# job sequence, abort grace knob, conflict destination and abort diagnostic.
 # Wrapped transfers publish quoting's g_zxfer_shell_command_result directly.
 # reads globals: send options (-D, -F, -j, -O, -T, -V, -w, -z), local and
-# endpoint zfs paths, safe codecs, and background-shell spawn helpers.
+# endpoint zfs paths, safe codecs, and background-shell spawn, polling, and
+# teardown-grace helpers from zxfer_exec.sh.
 # mutates caches: destination snapshot/property state after successful
 # receives, through zxfer_finish_destination_receive. Sets replication's
 # per-pass g_is_performed_send_destroy marker when a send is scheduled;
@@ -69,20 +70,45 @@ zxfer_reset_send_receive_state() {
 	g_count_zfs_send_jobs=0
 	g_zxfer_send_jobs=""
 	g_zxfer_send_job_sequence=0
+	g_zxfer_send_job_row_id=""
+	g_zxfer_send_job_row_pid=""
+	g_zxfer_send_job_row_dest=""
+	g_zxfer_send_job_row_status_file=""
+	g_zxfer_send_job_row_snapshot=""
+	g_zxfer_send_job_row_scope=""
 	g_zxfer_send_job_conflict_dest_dataset=""
 	g_zxfer_send_job_abort_grace_seconds=1
-	g_zxfer_send_job_poll_seconds=""
 	g_zxfer_send_job_abort_failure_message=""
+	g_zxfer_progress_macro_result=""
 	g_zxfer_progress_size_estimate_result=""
 	g_zxfer_progress_bar_command_result=""
+}
+
+# Purpose: Find the first complete macro in the remaining -D template.
+# Usage: zxfer_next_progress_macro TEXT; publishes the matched token in
+# g_zxfer_progress_macro_result or returns 1 when only literal text remains.
+zxfer_next_progress_macro() {
+	l_progress_size_head=${1%%"%%size%%"*}
+	l_progress_title_head=${1%%"%%title%%"*}
+	# Compare start positions because two matches can share percent signs.
+	if [ "${#l_progress_size_head}" -lt "${#l_progress_title_head}" ]; then
+		g_zxfer_progress_macro_result='%%size%%'
+	elif [ "$l_progress_title_head" != "$1" ]; then
+		g_zxfer_progress_macro_result='%%title%%'
+	else
+		g_zxfer_progress_macro_result=""
+		return 1
+	fi
 }
 
 # Purpose: Return 0 when the -D template uses the %%size%% macro.
 # Usage: zxfer_progress_dialog_uses_size_estimate; prints nothing.
 zxfer_progress_dialog_uses_size_estimate() {
-	case ${g_option_D_display_progress_bar:-} in
-	*%%size%%*) return 0 ;;
-	esac
+	l_progress_probe_rest=${g_option_D_display_progress_bar:-}
+	while zxfer_next_progress_macro "$l_progress_probe_rest"; do
+		[ "$g_zxfer_progress_macro_result" != '%%size%%' ] || return 0
+		l_progress_probe_rest=${l_progress_probe_rest#*"$g_zxfer_progress_macro_result"}
+	done
 	return 1
 }
 
@@ -107,12 +133,12 @@ zxfer_calculate_size_estimate() {
 	if [ -n "${g_option_O_origin_host:-}" ] || [ -n "${g_option_T_target_host:-}" ] ||
 		[ "${g_option_j_jobs:-1}" -gt 1 ]; then
 		if [ -n "$l_size_previous" ]; then
-			l_size_output=$(zxfer_run_source_zfs_cmd get -Hpo value \
-				"written@${l_size_previous#*@}" "${l_size_current%@*}" 2>&1) ||
-				l_size_output=""
+			l_size_output=$(zxfer_run_zfs_cmd_capturing_stderr source merge \
+				get -Hpo value "written@${l_size_previous#*@}" \
+				"${l_size_current%@*}") || l_size_output=""
 		else
-			l_size_output=$(zxfer_run_source_zfs_cmd list -Hp -o referenced \
-				"$l_size_current" 2>&1) || l_size_output=""
+			l_size_output=$(zxfer_run_zfs_cmd_capturing_stderr source merge \
+				list -Hp -o referenced "$l_size_current") || l_size_output=""
 		fi
 		# The property value is the last line of the probe output.
 		l_size_output=${l_size_output##*"$ZXFER_LF"}
@@ -126,20 +152,29 @@ zxfer_calculate_size_estimate() {
 	fi
 
 	l_size_status=0
-	if [ -n "$l_size_previous" ]; then
-		l_size_output=$(zxfer_run_source_zfs_cmd send -nPv -I "$l_size_previous" \
-			"$l_size_current" 2>&1) || l_size_status=$?
-	else
-		l_size_output=$(zxfer_run_source_zfs_cmd send -nPv "$l_size_current" 2>&1) ||
-			l_size_status=$?
-	fi
+	set -- send -nPv
+	[ -z "$l_size_previous" ] || set -- "$@" -I "$l_size_previous"
+	set -- "$@" "$l_size_current"
+	l_size_output=$(zxfer_run_zfs_cmd_capturing_stderr source merge "$@") ||
+		l_size_status=$?
 	# The size is the -P "size" row, or a bare number on the last line. A
 	# failed probe that still printed a size is accepted.
-	# shellcheck disable=SC2016  # $0/$1/$2 are awk fields.
-	l_size_value=$(printf '%s\n' "$l_size_output" | "${g_cmd_awk:-awk}" '
-		{ sub(/\r$/, ""); last = $0 }
-		$1 == "size" { size = $2 }
-		END { print (size != "" ? size : last) }')
+	l_size_parsed=""
+	l_size_last=""
+	while IFS=" $ZXFER_TAB" read -r l_size_f1 l_size_f2 l_size_f3; do
+		if [ -z "$l_size_f2" ] && [ -z "$l_size_f3" ]; then
+			l_size_last=${l_size_f1%"$ZXFER_CR"}
+		else
+			l_size_last=""
+		fi
+		l_size_f1=${l_size_f1%"$ZXFER_CR"}
+		if [ "$l_size_f1" = size ]; then
+			l_size_parsed=${l_size_f2%"$ZXFER_CR"}
+		fi
+	done <<EOF
+$l_size_output
+EOF
+	l_size_value=${l_size_parsed:-$l_size_last}
 	if zxfer_is_uint "$l_size_value"; then
 		g_zxfer_progress_size_estimate_result=$l_size_value
 		return 0
@@ -164,30 +199,25 @@ zxfer_handle_progress_bar_option() {
 	l_progress_snapshot=$1
 	g_zxfer_progress_bar_command_result=""
 
-	l_progress_size=""
-	if zxfer_progress_dialog_uses_size_estimate; then
-		zxfer_calculate_size_estimate "$l_progress_snapshot" "${2:-}" || return
-		l_progress_size=$g_zxfer_progress_size_estimate_result
-	fi
-
 	# Replace each %%size%% and %%title%% in template order. Parameter
 	# expansion keeps any metacharacters in the values literal.
+	l_progress_size=""
 	l_progress_dialog=""
 	l_progress_rest=$g_option_D_display_progress_bar
-	while [ -n "$l_progress_rest" ]; do
-		l_progress_size_head=${l_progress_rest%%"%%size%%"*}
-		l_progress_title_head=${l_progress_rest%%"%%title%%"*}
-		if [ "${#l_progress_size_head}" -lt "${#l_progress_title_head}" ]; then
-			l_progress_dialog=$l_progress_dialog$l_progress_size_head$l_progress_size
-			l_progress_rest=${l_progress_rest#"$l_progress_size_head%%size%%"}
-		elif [ "$l_progress_title_head" != "$l_progress_rest" ]; then
-			l_progress_dialog=$l_progress_dialog$l_progress_title_head$l_progress_snapshot
-			l_progress_rest=${l_progress_rest#"$l_progress_title_head%%title%%"}
+	while zxfer_next_progress_macro "$l_progress_rest"; do
+		l_progress_dialog=$l_progress_dialog${l_progress_rest%%"$g_zxfer_progress_macro_result"*}
+		l_progress_rest=${l_progress_rest#*"$g_zxfer_progress_macro_result"}
+		if [ "$g_zxfer_progress_macro_result" = '%%size%%' ]; then
+			if [ -z "$l_progress_size" ]; then
+				zxfer_calculate_size_estimate "$l_progress_snapshot" "${2:-}" || return
+				l_progress_size=$g_zxfer_progress_size_estimate_result
+			fi
+			l_progress_dialog=$l_progress_dialog$l_progress_size
 		else
-			l_progress_dialog=$l_progress_dialog$l_progress_rest
-			l_progress_rest=""
+			l_progress_dialog=$l_progress_dialog$l_progress_snapshot
 		fi
 	done
+	l_progress_dialog=$l_progress_dialog$l_progress_rest
 
 	# One FIFO per send, so concurrent -j jobs never share one. The 0700
 	# directory lives under the run root, whose removal cleans it up.
@@ -370,6 +400,24 @@ zxfer_zfs_send_receive() {
 # JOB SCHEDULING
 ################################################################################
 
+# Purpose: Unpack one tab-delimited g_zxfer_send_jobs record into
+# g_zxfer_send_job_row_*.
+# Usage: zxfer_unpack_send_job_row ROW; returns 1 on empty ID rows.
+zxfer_unpack_send_job_row() {
+	l_unpack_job_row=$1
+	g_zxfer_send_job_row_id=${l_unpack_job_row%%"$ZXFER_TAB"*}
+	[ -n "$g_zxfer_send_job_row_id" ] || return 1
+	l_unpack_job_row=${l_unpack_job_row#*"$ZXFER_TAB"}
+	g_zxfer_send_job_row_pid=${l_unpack_job_row%%"$ZXFER_TAB"*}
+	l_unpack_job_row=${l_unpack_job_row#*"$ZXFER_TAB"}
+	g_zxfer_send_job_row_dest=${l_unpack_job_row%%"$ZXFER_TAB"*}
+	l_unpack_job_row=${l_unpack_job_row#*"$ZXFER_TAB"}
+	g_zxfer_send_job_row_status_file=${l_unpack_job_row%%"$ZXFER_TAB"*}
+	l_unpack_job_row=${l_unpack_job_row#*"$ZXFER_TAB"}
+	g_zxfer_send_job_row_snapshot=${l_unpack_job_row%%"$ZXFER_TAB"*}
+	g_zxfer_send_job_row_scope=${l_unpack_job_row#*"$ZXFER_TAB"}
+}
+
 # Purpose: Detect an active send job whose destination equals, contains, or
 # lies inside DEST (every job in one run targets the same host).
 # Usage: zxfer_send_job_conflicts_with_destination DEST; publishes the
@@ -380,36 +428,26 @@ zxfer_send_job_conflicts_with_destination() {
 	g_zxfer_send_job_conflict_dest_dataset=""
 	[ -n "$l_conflict_dest" ] || return 1
 	[ -n "${g_zxfer_send_jobs:-}" ] || return 1
-	while IFS='	' read -r l_conflict_job_id l_conflict_pid l_conflict_job_dest l_conflict_rest; do
-		[ -n "$l_conflict_job_id" ] || continue
+	zxfer_split_begin "$ZXFER_LF"
+	# shellcheck disable=SC2086 # Newline-delimited job rows; noglob active.
+	set -- $g_zxfer_send_jobs
+	zxfer_split_end
+	for l_conflict_row in "$@"; do
+		zxfer_unpack_send_job_row "$l_conflict_row" || continue
 		case $l_conflict_dest in
-		"$l_conflict_job_dest" | "$l_conflict_job_dest"/*) ;;
+		"$g_zxfer_send_job_row_dest" | "$g_zxfer_send_job_row_dest"/*) ;;
 		*)
-			case $l_conflict_job_dest in
+			case $g_zxfer_send_job_row_dest in
 			"$l_conflict_dest"/*) ;;
 			*) continue ;;
 			esac
 			;;
 		esac
-		g_zxfer_send_job_conflict_dest_dataset=$l_conflict_job_dest
+		g_zxfer_send_job_conflict_dest_dataset=$g_zxfer_send_job_row_dest
 		return 0
-	done <<EOF
-$g_zxfer_send_jobs
-EOF
+	done
 
 	return 1
-}
-
-# Purpose: Probe once whether sleep(1) accepts sub-second intervals.
-# Usage: Called before the first job-limit wait; suites may pre-set
-# $g_zxfer_send_job_poll_seconds.
-zxfer_init_send_job_poll_interval() {
-	[ -z "${g_zxfer_send_job_poll_seconds:-}" ] || return 0
-	if sleep 0.001 2>/dev/null; then
-		g_zxfer_send_job_poll_seconds=0.2
-	else
-		g_zxfer_send_job_poll_seconds=1
-	fi
 }
 
 # Purpose: Start one rendered send/receive pipeline as a supervised job.
@@ -444,35 +482,13 @@ exit \"\$zxfer_job_status\""
 		zxfer_throw_error "Failed to start the send/receive job for [$l_spawn_send_job_snapshot -> $l_spawn_send_job_dest]." "$l_spawn_send_job_status"
 		return "$l_spawn_send_job_status"
 	fi
-	g_zxfer_send_jobs=${g_zxfer_send_jobs:+$g_zxfer_send_jobs
-}"$l_spawn_send_job_id	$g_last_background_pid	$l_spawn_send_job_dest	$l_spawn_send_job_status_file	$l_spawn_send_job_snapshot	$g_zxfer_background_shell_scope"
+	g_zxfer_send_jobs=${g_zxfer_send_jobs:+$g_zxfer_send_jobs$ZXFER_LF}$l_spawn_send_job_id$ZXFER_TAB$g_last_background_pid$ZXFER_TAB$l_spawn_send_job_dest$ZXFER_TAB$l_spawn_send_job_status_file$ZXFER_TAB$l_spawn_send_job_snapshot$ZXFER_TAB$g_zxfer_background_shell_scope
 	g_count_zfs_send_jobs=$((g_count_zfs_send_jobs + 1))
 }
 
 ################################################################################
 # JOB COMPLETION
 ################################################################################
-
-# Purpose: Remove one job row from the list.
-# Usage: zxfer_unregister_send_job JOB_ID; called after the job was reaped.
-zxfer_unregister_send_job() {
-	l_unregister_send_job_id=$1
-	l_unregister_send_job_remaining=""
-
-	while IFS= read -r l_unregister_send_job_row; do
-		[ -n "$l_unregister_send_job_row" ] || continue
-		case $l_unregister_send_job_row in
-		"$l_unregister_send_job_id	"*) continue ;;
-		esac
-		l_unregister_send_job_remaining=${l_unregister_send_job_remaining:+$l_unregister_send_job_remaining
-}$l_unregister_send_job_row
-	done <<EOF
-${g_zxfer_send_jobs:-}
-EOF
-	g_zxfer_send_jobs=$l_unregister_send_job_remaining
-	[ "${g_count_zfs_send_jobs:-0}" -le 0 ] ||
-		g_count_zfs_send_jobs=$((g_count_zfs_send_jobs - 1))
-}
 
 # Purpose: Record one successful receive into DEST in the destination caches.
 # Usage: zxfer_finish_destination_receive DEST; runs in the main shell after
@@ -503,17 +519,34 @@ zxfer_reap_send_job() {
 			l_reap_send_job_status=""
 	fi
 	case $l_reap_send_job_status in
-	0 | [1-9] | [1-9][0-9] | 1[0-9][0-9] | 2[0-4][0-9] | 25[0-5]) ;;
-	*)
-		# The job shell died before recording its status.
+	0) ;;
+	0* | '' | ????* | *[!0123456789]*)
+		# The job shell died before recording a valid exit status.
 		l_reap_send_job_status=125
+		;;
+	*)
+		[ "$l_reap_send_job_status" -le 255 ] || l_reap_send_job_status=125
 		;;
 	esac
 	if [ "$l_reap_send_job_status" -eq 0 ]; then
 		# jobs may discard a completed child's wait entry (notably dash).
 		# The private status file is the pipeline result; wait only reaps.
 		wait "$l_reap_send_job_pid" 2>/dev/null || :
-		zxfer_unregister_send_job "$l_reap_send_job_id"
+		l_reap_remaining_jobs=""
+		zxfer_split_begin "$ZXFER_LF"
+		# shellcheck disable=SC2086 # Newline-delimited job rows; noglob active.
+		set -- ${g_zxfer_send_jobs:-}
+		zxfer_split_end
+		for l_reap_job_row in "$@"; do
+			[ -n "$l_reap_job_row" ] || continue
+			case $l_reap_job_row in
+			"$l_reap_send_job_id$ZXFER_TAB"*) continue ;;
+			esac
+			l_reap_remaining_jobs=${l_reap_remaining_jobs:+$l_reap_remaining_jobs$ZXFER_LF}$l_reap_job_row
+		done
+		g_zxfer_send_jobs=$l_reap_remaining_jobs
+		[ "${g_count_zfs_send_jobs:-0}" -le 0 ] ||
+			g_count_zfs_send_jobs=$((g_count_zfs_send_jobs - 1))
 		zxfer_finish_destination_receive "$l_reap_send_job_dest"
 		return 0
 	fi
@@ -542,36 +575,35 @@ zxfer_reap_send_job() {
 # Usage: zxfer_wait_for_any_send_job REASON; called when the job limit or a
 # destination-ancestry conflict blocks the next transfer.
 zxfer_wait_for_any_send_job() {
-	l_wait_any_send_job_reason=$1
+	l_wait_job_reason=$1
 
 	[ -n "${g_zxfer_send_jobs:-}" ] || return 0
-	[ -z "$l_wait_any_send_job_reason" ] ||
-		zxfer_echoV "Waiting for zfs send/receive jobs ($l_wait_any_send_job_reason)."
+	[ -z "$l_wait_job_reason" ] ||
+		zxfer_echoV "Waiting for zfs send/receive jobs ($l_wait_job_reason)."
 	while :; do
 		# Some shells keep dead children as zombies until jobs/wait updates
 		# their table; kill -0 alone would then mistake SIGKILL for liveness.
-		if command -v jobs >/dev/null 2>&1; then
-			command jobs >/dev/null 2>&1 || :
-		fi
-		l_wait_any_send_job_reaped=0
-		while IFS='	' read -r l_wait_any_send_job_id l_wait_any_send_job_pid l_wait_any_send_job_dest l_wait_any_send_job_status_file l_wait_any_send_job_snapshot l_wait_any_send_job_scope; do
-			[ -n "$l_wait_any_send_job_id" ] || continue
-			if [ -s "$l_wait_any_send_job_status_file" ] ||
-				! kill -s 0 "$l_wait_any_send_job_pid" 2>/dev/null; then
-				# The -T convergence check runs ssh, which must not read
-				# the remaining rows from this loop's stdin.
-				zxfer_reap_send_job "$l_wait_any_send_job_id" \
-					"$l_wait_any_send_job_pid" "$l_wait_any_send_job_dest" \
-					"$l_wait_any_send_job_status_file" "$l_wait_any_send_job_snapshot" \
+		command jobs >/dev/null 2>&1 || :
+		l_wait_job_reaped=0
+		zxfer_split_begin "$ZXFER_LF"
+		# shellcheck disable=SC2086 # Newline-delimited job rows; noglob active.
+		set -- ${g_zxfer_send_jobs:-}
+		zxfer_split_end
+		for l_wait_job_row in "$@"; do
+			zxfer_unpack_send_job_row "$l_wait_job_row" || continue
+			if [ -s "$g_zxfer_send_job_row_status_file" ] ||
+				! kill -s 0 "$g_zxfer_send_job_row_pid" 2>/dev/null; then
+				# The -T convergence check runs ssh, which must not read caller stdin.
+				zxfer_reap_send_job "$g_zxfer_send_job_row_id" \
+					"$g_zxfer_send_job_row_pid" "$g_zxfer_send_job_row_dest" \
+					"$g_zxfer_send_job_row_status_file" "$g_zxfer_send_job_row_snapshot" \
 					</dev/null || return "$?"
-				l_wait_any_send_job_reaped=1
+				l_wait_job_reaped=1
 			fi
-		done <<EOF
-$g_zxfer_send_jobs
-EOF
-		[ "$l_wait_any_send_job_reaped" -eq 0 ] || return 0
-		zxfer_init_send_job_poll_interval
-		sleep "$g_zxfer_send_job_poll_seconds"
+		done
+		[ "$l_wait_job_reaped" -eq 0 ] || return 0
+		zxfer_init_poll_interval
+		sleep "$g_zxfer_poll_interval_seconds"
 	done
 }
 
@@ -616,6 +648,24 @@ zxfer_signal_send_job() {
 		"$l_signal_job_signal"
 }
 
+# Purpose: Return 0 while any send/receive job without a status file is live.
+# Usage: Passed as the poll check to zxfer_wait_for_teardown_grace from
+# zxfer_abort_all_send_jobs. Jobs with a status file have exited, so their
+# bare PIDs are never probed.
+zxfer_has_live_send_job() {
+	[ -n "${g_zxfer_send_jobs:-}" ] || return 1
+	zxfer_split_begin "$ZXFER_LF"
+	# shellcheck disable=SC2086 # Newline-delimited job rows; noglob active.
+	set -- $g_zxfer_send_jobs
+	zxfer_split_end
+	for l_live_job_row in "$@"; do
+		zxfer_unpack_send_job_row "$l_live_job_row" || continue
+		[ ! -s "$g_zxfer_send_job_row_status_file" ] || continue
+		kill -s 0 "$g_zxfer_send_job_row_pid" 2>/dev/null && return 0
+	done
+	return 1
+}
+
 # Purpose: Stop every active job: TERM each job scope, wait up to the grace
 # window for the job shells to go away, KILL survivors, reap, and clear.
 # Usage: Called from trap exit before the run root is removed and before a
@@ -624,59 +674,44 @@ zxfer_signal_send_job() {
 zxfer_abort_all_send_jobs() {
 	g_zxfer_send_job_abort_failure_message=""
 	[ -n "${g_zxfer_send_jobs:-}" ] || return 0
-	l_abort_send_jobs_rows=$g_zxfer_send_jobs
-	l_abort_send_jobs_status=0
+	zxfer_split_begin "$ZXFER_LF"
+	# shellcheck disable=SC2086 # Newline-delimited job rows; noglob active.
+	set -- $g_zxfer_send_jobs
+	zxfer_split_end
+	l_abort_job_status=0
 
-	while IFS='	' read -r l_abort_send_jobs_id l_abort_send_jobs_pid l_abort_send_jobs_dest l_abort_send_jobs_status_file l_abort_send_jobs_snapshot l_abort_send_jobs_scope; do
-		[ -n "$l_abort_send_jobs_id" ] || continue
-		zxfer_signal_send_job "$l_abort_send_jobs_pid" "$l_abort_send_jobs_scope" \
-			"$l_abort_send_jobs_status_file" TERM || :
-	done <<EOF
-$l_abort_send_jobs_rows
-EOF
+	for l_abort_job_row in "$@"; do
+		zxfer_unpack_send_job_row "$l_abort_job_row" || continue
+		zxfer_signal_send_job "$g_zxfer_send_job_row_pid" "$g_zxfer_send_job_row_scope" \
+			"$g_zxfer_send_job_row_status_file" TERM || :
+	done
 
 	# Poll rather than sleep the whole grace window so an interrupted run
 	# exits as soon as the running job shells are gone.
-	zxfer_init_send_job_poll_interval
-	# Keep only a plain number before it reaches arithmetic.
-	l_abort_send_jobs_ticks=${g_zxfer_send_job_abort_grace_seconds##*[!0-9]*}
-	l_abort_send_jobs_ticks=${l_abort_send_jobs_ticks:-1}
-	[ "$g_zxfer_send_job_poll_seconds" != 0.2 ] ||
-		l_abort_send_jobs_ticks=$((l_abort_send_jobs_ticks * 5))
-	while [ "$l_abort_send_jobs_ticks" -gt 0 ]; do
-		l_abort_send_jobs_live=0
-		while IFS='	' read -r l_abort_send_jobs_id l_abort_send_jobs_pid l_abort_send_jobs_dest l_abort_send_jobs_status_file l_abort_send_jobs_snapshot l_abort_send_jobs_scope; do
-			[ -n "$l_abort_send_jobs_id" ] || continue
-			[ ! -s "$l_abort_send_jobs_status_file" ] || continue
-			if kill -s 0 "$l_abort_send_jobs_pid" 2>/dev/null; then
-				l_abort_send_jobs_live=1
-				break
-			fi
-		done <<EOF
-$l_abort_send_jobs_rows
-EOF
-		[ "$l_abort_send_jobs_live" -eq 1 ] || break
-		sleep "$g_zxfer_send_job_poll_seconds"
-		l_abort_send_jobs_ticks=$((l_abort_send_jobs_ticks - 1))
-	done
+	zxfer_wait_for_teardown_grace \
+		"${g_zxfer_send_job_abort_grace_seconds:-1}" 1 \
+		zxfer_has_live_send_job
 
-	while IFS='	' read -r l_abort_send_jobs_id l_abort_send_jobs_pid l_abort_send_jobs_dest l_abort_send_jobs_status_file l_abort_send_jobs_snapshot l_abort_send_jobs_scope; do
-		[ -n "$l_abort_send_jobs_id" ] || continue
-		l_abort_send_jobs_signal_status=0
-		zxfer_signal_send_job "$l_abort_send_jobs_pid" "$l_abort_send_jobs_scope" \
-			"$l_abort_send_jobs_status_file" KILL || l_abort_send_jobs_signal_status=$?
-		if [ "$l_abort_send_jobs_signal_status" -ne 0 ]; then
-			if [ "$l_abort_send_jobs_status" -eq 0 ]; then
-				l_abort_send_jobs_status=$l_abort_send_jobs_signal_status
-				g_zxfer_send_job_abort_failure_message="Failed to stop send/receive job [$l_abort_send_jobs_snapshot -> $l_abort_send_jobs_dest] (PID $l_abort_send_jobs_pid)."
+	l_abort_surviving_rows=""
+	l_abort_surviving_count=0
+	for l_abort_job_row in "$@"; do
+		zxfer_unpack_send_job_row "$l_abort_job_row" || continue
+		l_abort_job_signal_status=0
+		zxfer_signal_send_job "$g_zxfer_send_job_row_pid" "$g_zxfer_send_job_row_scope" \
+			"$g_zxfer_send_job_row_status_file" KILL || l_abort_job_signal_status=$?
+		if [ "$l_abort_job_signal_status" -ne 0 ]; then
+			if [ "$l_abort_job_status" -eq 0 ]; then
+				l_abort_job_status=$l_abort_job_signal_status
+				g_zxfer_send_job_abort_failure_message="Failed to stop send/receive job [$g_zxfer_send_job_row_snapshot -> $g_zxfer_send_job_row_dest] (PID $g_zxfer_send_job_row_pid)."
 			fi
+			l_abort_surviving_rows=${l_abort_surviving_rows:+$l_abort_surviving_rows$ZXFER_LF}$l_abort_job_row
+			l_abort_surviving_count=$((l_abort_surviving_count + 1))
 			continue
 		fi
-		wait "$l_abort_send_jobs_pid" 2>/dev/null || :
-		zxfer_unregister_send_job "$l_abort_send_jobs_id"
-	done <<EOF
-$l_abort_send_jobs_rows
-EOF
+		wait "$g_zxfer_send_job_row_pid" 2>/dev/null || :
+	done
+	g_zxfer_send_jobs=$l_abort_surviving_rows
+	g_count_zfs_send_jobs=$l_abort_surviving_count
 
-	return "$l_abort_send_jobs_status"
+	return "$l_abort_job_status"
 }

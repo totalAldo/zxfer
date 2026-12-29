@@ -1,35 +1,36 @@
-# zxfer Documentation
+# zxfer documentation
 
-These guides supplement the main [README.md](../README.md) and the man pages
-with operator and contributor reference material.
+## Run a replication
 
-## Start Here
+Start with the [quick start](../README.md#quick-start). Check the
+[destination mapping](./cli-examples.md#choose-the-destination) before
+running a live command. A trailing slash on the source changes which
+dataset receives the data. A dry run skips discovery and cannot tell you
+what will be overwritten.
 
-- [../README.md](../README.md): project overview and quick start
-- [../CONTRIBUTING.md](../CONTRIBUTING.md): contributor workflow and validation profiles
-- [developer-walkthrough.md](./developer-walkthrough.md): follow one replication operation through the source and offline tests
-- [data-formats.md](./data-formats.md): snapshot identities, dataset mappings, property rows, plans, and backup metadata
-- [../man/zxfer.8](../man/zxfer.8): canonical command reference
-- [../man/zxfer.1m](../man/zxfer.1m): generated Solaris/illumos rendering
+| Task | Guide |
+| --- | --- |
+| Prepare a host | [Supported platforms](./platforms.md) and [required tools](./external-tools.md#installed-zxfer-runtime) |
+| Choose options | [CLI examples](./cli-examples.md), [section 8 manual](../man/zxfer.8) and [Solaris/illumos manual](../man/zxfer.1m) |
+| Review rollback, deletion and retention | [Snapshot safeguards](./cli-examples.md#snapshot-cleanup-and-safety) |
+| Save or restore properties | [Property options](./cli-examples.md#property-handling) and [metadata format](./data-formats.md#property-backup-metadata) |
+| Automate a job or send failure alerts | [Shell templates](../examples/README.md) |
+| Diagnose a failure | [Troubleshooting by symptom](./troubleshooting.md) and [known issues](../KNOWN_ISSUES.md) |
+| Upgrade an installation | [Changes since v1.1.7](./whats-new-since-v1.1.7.md) and [release history](../CHANGELOG.txt) |
+| Review trust boundaries or report a vulnerability | [Security policy](../SECURITY.md) |
 
-## Guides
+## Contribute or package zxfer
 
-- [whats-new-since-v1.1.7.md](./whats-new-since-v1.1.7.md): operator-focused upgrade guide from the legacy 2019 release
-- [platforms.md](./platforms.md): supported platforms, caveats, and path layouts
-- [external-tools.md](./external-tools.md): runtime, optional, and test tool inventory for packaging and ports work
-- [cli-examples.md](./cli-examples.md): one-page CLI example reference covering every current option
-- [testing.md](./testing.md): validation profiles, unit and contract suites, fuzz, performance tools, coverage, VM matrix, integration harness, and CI
-- [coding-style.md](./coding-style.md): project-specific shell and module style guide
-- [agent-skill-evaluations.md](./agent-skill-evaluations.md): manual skill-selection, authorization, and safety evaluation cases for coding agents
-- [troubleshooting.md](./troubleshooting.md): common failures and debugging hints
-- [architecture.md](./architecture.md): module layout, high-level execution flow, and Mermaid lifecycle diagrams
-- [roadmap.md](./roadmap.md): planned feature work, compatibility-floor direction, and remaining refactors
-- [upstream-history.md](./upstream-history.md): historical context and removed features
-- [../examples/README.md](../examples/README.md): command templates for common zxfer workflows
+Follow one run through the [developer walkthrough](./developer-walkthrough.md).
+Its [behavior and test map](./developer-walkthrough.md#find-the-owner-and-its-tests)
+points to the module and tests responsible for each step.
 
-## Additional References
-
-- [../KNOWN_ISSUES.md](../KNOWN_ISSUES.md): open issues
-- [../SECURITY.md](../SECURITY.md): security model and vulnerability reporting
-- [../OPTIMIZATION.md](../OPTIMIZATION.md): current performance results, remaining candidates, and how to measure
-- [../CHANGELOG.txt](../CHANGELOG.txt): release history
+- [Contributor workflow](../CONTRIBUTING.md), [coding style](./coding-style.md)
+  and [coding agent evaluations](./agent-skill-evaluations.md)
+- [Architecture and lifecycle diagrams](./architecture.md) and
+  [internal data formats](./data-formats.md)
+- [Validation, coverage and CI](./testing.md) and
+  [performance measurements](../OPTIMIZATION.md)
+- [Packaging instructions](../packaging/README.txt) and
+  [external tool inventory](./external-tools.md)
+- [Roadmap](./roadmap.md) and [upstream history](./upstream-history.md)

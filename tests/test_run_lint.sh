@@ -100,6 +100,18 @@ EOF
 		"$output" "isolated budget passed"
 	assertNotContains "A dependency-free target should never try to create the configured lint cache." \
 		"$output" "not a directory"
+
+	l_copied_root="$TEST_TMPDIR/copied-root"
+	mkdir -p "$l_copied_root/tests"
+	cp "$RUN_LINT_BIN" "$l_copied_root/tests/run_lint.sh"
+	chmod +x "$l_copied_root/tests/run_lint.sh"
+	copied_status=0
+	copied_output=$("$l_copied_root/tests/run_lint.sh" --help 2>&1) ||
+		copied_status=$?
+	assertEquals "A standalone copy without runner_common.sh should exit 1 cleanly." \
+		1 "$copied_status"
+	assertContains "Missing runner_common.sh should emit an explicit diagnostic." \
+		"$copied_output" "Unable to locate tests/helpers/runner_common.sh"
 }
 
 test_run_lint_shell_targets_include_existing_sources_once_and_skip_deletions() {
@@ -248,6 +260,101 @@ EOF
 		"$EVAL_POLICY_OUTPUT" "tests/helpers/process_capture.sh:7: eval in a shared test helper"
 	assertContains "An eval in another helper should be named." \
 		"$EVAL_POLICY_OUTPUT" "tests/helpers/new_capture.sh:2: eval in a shared test helper"
+}
+
+test_run_lint_sha256_file_distinguishes_missing_tool_from_unreadable_file() {
+	l_sha_fake_bin="$TEST_TMPDIR/sha-fake-bin"
+	l_sha_tool_root="$TEST_TMPDIR/sha-tool-root"
+	write_fake_lint_host_uname "$l_sha_fake_bin"
+	printf '#!/bin/sh\nexit 0\n' >"$l_sha_fake_bin/curl"
+	chmod +x "$l_sha_fake_bin/curl"
+
+	l_missing_status=0
+	l_missing_file_out=$(
+		PATH="$l_sha_fake_bin:${PATH:-/usr/bin:/bin}" \
+			ZXFER_LINT_TOOL_DIR="$l_sha_tool_root" \
+			"$RUN_LINT_BIN" --bootstrap-only shfmt 2>&1
+	) || l_missing_status=$?
+	assertEquals "Missing downloaded files must fail sha256_file." 1 "$l_missing_status"
+	assertContains "Missing downloaded files must report checksum failure rather than missing tool." \
+		"$l_missing_file_out" "Failed to compute SHA-256 checksum for"
+
+	l_vm_status=0
+	l_vm_out=$(
+		sh -c '
+			. "$1/tests/helpers/runner_common.sh"
+			. "$1/tests/vm/common.sh"
+			zxfer_vm_sha256_file "$2/does-not-exist"
+		' sh "$ZXFER_ROOT" "$TEST_TMPDIR" 2>&1
+	) || l_vm_status=$?
+	assertEquals "Missing files must fail zxfer_vm_sha256_file." 1 "$l_vm_status"
+	assertContains "zxfer_vm_sha256_file must report checksum failure rather than missing tool." \
+		"$l_vm_out" "Failed to compute SHA-256 checksum for"
+}
+
+test_run_lint_download_retries_http2_errors_over_http11() {
+	l_dl_fake_bin="$TEST_TMPDIR/dl-fake-bin"
+	l_dl_tool_root="$TEST_TMPDIR/dl-tool-root"
+	l_dl_log="$TEST_TMPDIR/dl-curl.log"
+	write_fake_lint_host_uname "$l_dl_fake_bin"
+	cat >"$l_dl_fake_bin/sha256sum" <<'EOF'
+#!/bin/sh
+printf '%s  -\n' 70aa99784703a8d6569bbf0b1e43e1a91906a4166bf1a79de42050a6d0de7551
+EOF
+	cat >"$l_dl_fake_bin/curl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${FAKE_CURL_LOG:?}"
+l_http11=0
+l_out=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--http1.1) l_http11=1 ;;
+	-o)
+		shift
+		l_out=${1:-}
+		;;
+	esac
+	shift
+done
+if [ "$l_http11" -eq 1 ]; then
+	printf '%s\n' '#!/bin/sh' >"$l_out"
+	exit 0
+fi
+printf 'partial' >"$l_out"
+exit "${FAKE_CURL_FAIL_CODE:-92}"
+EOF
+	chmod +x "$l_dl_fake_bin/sha256sum" "$l_dl_fake_bin/curl"
+
+	: >"$l_dl_log"
+	l_dl_status=0
+	(
+		PATH="$l_dl_fake_bin:${PATH:-/usr/bin:/bin}" \
+			ZXFER_LINT_TOOL_DIR="$l_dl_tool_root" \
+			FAKE_CURL_LOG="$l_dl_log" \
+			FAKE_CURL_FAIL_CODE=92 \
+			"$RUN_LINT_BIN" --bootstrap-only shfmt >/dev/null 2>&1
+	) || l_dl_status=$?
+	assertEquals "HTTP/2 stream reset (exit 92) should recover via HTTP/1.1 fallback." 0 "$l_dl_status"
+	assertEquals "HTTP/2 fallback should call curl twice." 2 "$(wc -l <"$l_dl_log" | tr -d ' ')"
+	assertContains "Second curl attempt must pass --http1.1." "$(sed -n '2p' "$l_dl_log")" "--http1.1"
+	l_dl_exec_status=0
+	[ -x "$l_dl_tool_root/shfmt/3.13.0/linux-amd64/shfmt" ] || l_dl_exec_status=$?
+	assertEquals "Recovered tool binary must be executable." 0 "$l_dl_exec_status"
+
+	: >"$l_dl_log"
+	l_dl_fail_root="$TEST_TMPDIR/dl-tool-root-fail"
+	l_dl_fail_status=0
+	(
+		PATH="$l_dl_fake_bin:${PATH:-/usr/bin:/bin}" \
+			ZXFER_LINT_TOOL_DIR="$l_dl_fail_root" \
+			FAKE_CURL_LOG="$l_dl_log" \
+			FAKE_CURL_FAIL_CODE=22 \
+			"$RUN_LINT_BIN" --bootstrap-only shfmt >/dev/null 2>&1
+	) || l_dl_fail_status=$?
+	assertEquals "Non-HTTP/2 curl errors must fail closed with curl's exit status." 22 "$l_dl_fail_status"
+	assertEquals "Non-HTTP/2 errors must not retry with --http1.1." 1 "$(wc -l <"$l_dl_log" | tr -d ' ')"
+	assertEquals "Failed downloads must remove temporary partial files." "" \
+		"$(find "$l_dl_fail_root/downloads" -name '*.tmp.*' 2>/dev/null)"
 }
 
 # shellcheck source=tests/shunit2/shunit2
